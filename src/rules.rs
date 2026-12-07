@@ -94,8 +94,36 @@ fn regex(p: &Pat, rule: &str) -> Result<Regex> {
     Regex::new(&p.0).with_context(|| format!("rule '{rule}': invalid regex {:?}", p.0))
 }
 
+thread_local! {
+    /// The first regex that failed while matching on this thread (it ran out
+    /// of its backtracking budget, say). Such a pattern can't say whether it
+    /// matches, so `evaluate` fails instead of passing the rule. Only ever
+    /// taken, never cleared: another rule may be part-way through on this
+    /// thread.
+    static MATCH_ERROR: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A match result, with a failure recorded for `match_error` and read as "no
+/// match" until `evaluate` reports it.
+fn matched<T: Default>(re: &Regex, s: &str, result: fancy_regex::Result<T>) -> T {
+    result.unwrap_or_else(|e| {
+        MATCH_ERROR.with_borrow_mut(|slot| {
+            slot.get_or_insert_with(|| format!("regex {:?} failed on {s:?}: {e}", re.as_str()));
+        });
+        T::default()
+    })
+}
+
+/// Fails with the regex failure recorded on this thread, if any.
+fn match_error(rule: &str) -> Result<()> {
+    match MATCH_ERROR.take() {
+        Some(e) => anyhow::bail!("rule '{rule}': {e}"),
+        None => Ok(()),
+    }
+}
+
 fn matches(re: &Regex, s: &str) -> bool {
-    re.is_match(s).unwrap_or(false)
+    matched(re, s, re.is_match(s))
 }
 
 /// `path` / `path_not` on the source side; yields captures.
@@ -120,7 +148,7 @@ impl Source {
         }
         let Some(re) = &self.path else { return Some(vec![]) };
         names.iter().find_map(|s| {
-            let c = re.captures(s).ok().flatten()?;
+            let c = matched(re, s, re.captures(s))?;
             Some((0..c.len()).map(|i| c.get(i).map_or(String::new(), |m| m.as_str().to_string())).collect())
         })
     }
@@ -799,7 +827,9 @@ pub fn evaluate(g: &Graph, cfg: &Config) -> Result<Vec<Violation>> {
                     Scope::Group => group_cx.get_or_insert_with(|| Ctx::groups(g).with_exotic(exotic)),
                 };
                 let mut out = vec![];
-                eval_forbidden(cx, rule, &mut out).map(|()| out)
+                let evaluated = eval_forbidden(cx, rule, &mut out);
+                match_error(&rule.name)?;
+                evaluated.map(|()| out)
             },
         )
         .collect();
@@ -816,6 +846,7 @@ pub fn evaluate(g: &Graph, cfg: &Config) -> Result<Vec<Violation>> {
         for c in &rules {
             for_each_edge(&mut cx, c, |i, _| allowed[i] = true);
         }
+        match_error(NOT_IN_ALLOWED)?;
         for (i, e) in g.edges.iter().enumerate() {
             if !allowed[i] {
                 out.push(Violation {
@@ -855,6 +886,7 @@ pub fn evaluate(g: &Graph, cfg: &Config) -> Result<Vec<Violation>> {
                 });
             }
         }
+        match_error(&rule.name)?;
     }
 
     out.sort_by(|a, b| {
