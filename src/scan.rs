@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use ignore::{WalkBuilder, WalkState};
 use oxc_allocator::Allocator;
@@ -699,6 +699,9 @@ fn walk_sources<T: Send>(root: &Path, dir: &Path, opts: &Options, only: Option<&
                 WalkState::Continue
             })
         });
+    if let Some(e) = filter.failure() {
+        bail!("{e}");
+    }
     Ok(found.into_inner().unwrap())
 }
 

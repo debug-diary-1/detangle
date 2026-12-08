@@ -331,8 +331,11 @@ fn compile_module(name: &str, m: &ModuleSpec) -> Result<CompiledModule> {
 }
 
 pub fn validate(cfg: &Config) -> Result<()> {
-    if let Some(p) = &cfg.options.do_not_follow {
-        regex(p, "options.do_not_follow")?;
+    let o = &cfg.options;
+    for (name, p) in [("include_only", &o.include_only), ("exclude_path", &o.exclude_path), ("do_not_follow", &o.do_not_follow)] {
+        if let Some(p) = p {
+            Regex::new(&p.0).with_context(|| format!("options.{name}: invalid regex {:?}", p.0))?;
+        }
     }
     for r in &cfg.forbidden {
         if r.scope == Scope::Folder && (r.from.orphan.is_some() || r.to.reachable.is_some()) {

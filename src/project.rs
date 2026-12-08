@@ -251,6 +251,9 @@ impl Project {
     pub fn analyze_with(&self, use_baseline: bool) -> Result<Analysis> {
         let t = std::time::Instant::now();
         let mut graph = Graph::build(&self.root, self.session.files(), self.session.work, &self.cfg.options);
+        if let Some(e) = &graph.problem {
+            bail!("{e}");
+        }
         graph.assign_groups(&self.groups, self.cfg.options.group_match == config::GroupMatch::Deepest);
         timing("graph", t);
         let t = std::time::Instant::now();

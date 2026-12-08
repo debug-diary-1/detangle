@@ -655,6 +655,39 @@ to = { path = '^src/features/', path_not = '^src/features/$1/' }
     assert_eq!(pairs, [("src/features/cart/cart.ts", "src/features/user/profile.ts")]);
 }
 
+/// An `options` path filter that fails while matching can't say which files
+/// and dependencies belong to the graph, so the run fails; one that isn't a
+/// regex fails too, where it used to be dropped.
+#[test]
+fn a_path_filter_that_fails_fails_the_run() {
+    let dir = std::env::temp_dir().join(format!("detangle-pf-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src/legacy")).unwrap();
+    let long = "a".repeat(40);
+    std::fs::write(dir.join("package.json"), r#"{ "name": "pf", "private": true }"#).unwrap();
+    std::fs::write(dir.join("src/x.ts"), format!("import './legacy/{long}b';\n")).unwrap();
+    std::fs::write(dir.join(format!("src/legacy/{long}b.ts")), "export {};\n").unwrap();
+    let check = |option: &str| {
+        let rule = "[[forbidden]]\nname = \"no-legacy\"\nseverity = \"error\"\nfrom = { path = '^src/x' }\nto = { path = 'legacy' }\n";
+        std::fs::write(dir.join("detangle.toml"), format!("[options]\n{option}\n{rule}")).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_detangle")).args(["check", dir.to_str().unwrap()]).env("NO_COLOR", "1").output().unwrap();
+        (out.status.code(), String::from_utf8(out.stderr).unwrap())
+    };
+    assert_eq!(check("").0, Some(1));
+    // The last alternative matches; the first backtracks exponentially
+    // before the engine gets there.
+    let slow = r"(?:(a+)(?!z))+c$|b\.ts$";
+    for option in ["include_only", "exclude_path", "do_not_follow"] {
+        let (code, stderr) = check(&format!("{option} = '{slow}|x'"));
+        assert_eq!(code, Some(2), "{option}: {stderr}");
+        assert!(stderr.contains(&format!("options.{option}: regex")) && stderr.contains("failed on"), "{option}: {stderr}");
+        let (code, stderr) = check(&format!("{option} = '('"));
+        assert_eq!(code, Some(2), "{option}: {stderr}");
+        assert!(stderr.contains(&format!("options.{option}: invalid regex")), "{option}: {stderr}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A pattern that exhausts the regex engine's backtracking budget can't say
 /// whether it matches; the run must fail rather than pass the rule.
 #[test]
