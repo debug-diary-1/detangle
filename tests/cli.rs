@@ -720,6 +720,45 @@ to = { path = '^src/(?:(a+)(?!z))+c$|b\.ts$' }
     assert!(stderr.contains(&format!("src/{long}b.ts")), "{stderr}");
 }
 
+/// An alias key that exhausts the backtracking budget can't say whether it
+/// applies; the import must not be resolved as if there were no alias.
+#[test]
+fn an_alias_regex_that_fails_while_matching_fails_the_run() {
+    let dir = std::env::temp_dir().join(format!("detangle-alias-rx-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    let long = "a".repeat(40);
+    std::fs::write(dir.join("package.json"), r#"{ "name": "rx", "private": true }"#).unwrap();
+    std::fs::write(dir.join("src/x.ts"), format!("import '@x/{long}b';\n")).unwrap();
+    std::fs::write(dir.join(format!("src/{long}b.ts")), "export {};\n").unwrap();
+    // The second alternative matches the import; the first backtracks
+    // exponentially before the engine gets there. Without the alias the
+    // import is an unknown package, and the rule has nothing to forbid.
+    std::fs::write(
+        dir.join("detangle.toml"),
+        r#"
+[options.aliases]
+'^@x/(?:(a+)(?!z))+c$|^@x/' = "./src/"
+
+[[forbidden]]
+name = "no-a"
+severity = "error"
+from = { path = '^src/x' }
+to = { path = '^src/a' }
+"#,
+    )
+    .unwrap();
+    // Twice: the parse cache must not hide the failure from the second run.
+    for run in 1..=2 {
+        let out = Command::new(env!("CARGO_BIN_EXE_detangle")).args(["check", dir.to_str().unwrap()]).env("NO_COLOR", "1").output().unwrap();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(2), "run {run}: {stderr}");
+        assert!(stderr.contains("alias"), "run {run}: {stderr}");
+        assert!(stderr.contains("(?:(a+)(?!z))+c$"), "run {run}: {stderr}");
+        assert!(stderr.contains(&format!("@x/{long}b")), "run {run}: {stderr}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn baseline_suppresses_known_violations() {
     let bl = std::env::temp_dir().join(format!("detangle-bl-{}.json", std::process::id()));

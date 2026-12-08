@@ -453,6 +453,26 @@ impl Session {
         self.resolver.notes()
     }
 
+    /// Why the scanned imports can't be trusted, if they can't: an alias
+    /// regex failed while matching, so imports may have missed their alias.
+    /// The next `update`, or `overlay` that changes a file, resolves every
+    /// file again.
+    pub fn problem(&self) -> Option<&str> {
+        self.resolver.aliases.failure()
+    }
+
+    /// After an alias regex failed: forgets the failure so the files can be
+    /// resolved again. Returns whether there was one. The resolver gets a new
+    /// id, as the per-directory memos hold targets resolved without regex
+    /// aliases.
+    fn forget_alias_failure(&mut self) -> bool {
+        let failed = self.resolver.aliases.clear_failure();
+        if failed {
+            self.resolver.id = next_resolver_id();
+        }
+        failed
+    }
+
     pub fn files(&self) -> &[ScannedFile] {
         &self.files
     }
@@ -530,6 +550,7 @@ impl Session {
         dirty.dedup();
 
         // Same file set: only re-parse and re-resolve the files that changed.
+        let retry = self.forget_alias_failure();
         let r = &self.resolver;
         let updated: Vec<(usize, ScannedFile)> = dirty
             .par_iter()
@@ -545,6 +566,12 @@ impl Session {
             let old = &self.files[i];
             work.graph_changed |= old.imports != f.imports || old.parse_errors != f.parse_errors;
             self.files[i] = f;
+        }
+        if retry {
+            // Every file was resolved, or may have been, without its aliases.
+            self.resolve_all();
+            work.reresolved = self.files.len();
+            work.graph_changed = true;
         }
         work.scan_ms = ms(t);
         self.work = work;
@@ -600,8 +627,14 @@ impl Session {
         f.raw = raw;
         f.parse_errors = parse_errors;
         f.overlaid = true;
-        f.resolve(&self.resolver);
-        self.work = Work { reparsed: 1, reresolved: 1, graph_changed: true, scan_ms: ms(t), ..Default::default() };
+        let reresolved = if self.forget_alias_failure() {
+            self.resolve_all();
+            self.files.len()
+        } else {
+            self.files[i].resolve(&self.resolver);
+            1
+        };
+        self.work = Work { reparsed: 1, reresolved, graph_changed: true, scan_ms: ms(t), ..Default::default() };
         true
     }
 
@@ -871,10 +904,8 @@ fn make_resolver(root: &Path, opts: &Options) -> Result<Resolvers> {
     });
     let plain = main.clone_with_options(ResolveOptions { tsconfig: None, ..main.options().clone() });
     let without_condition = without_each(&main);
-    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     Ok(Resolvers {
-        id,
+        id: next_resolver_id(),
         root: root.to_path_buf(),
         preserve_symlinks: r.preserve_symlinks,
         main,
@@ -889,6 +920,11 @@ fn make_resolver(root: &Path, opts: &Options) -> Result<Resolvers> {
         manual_tsconfig: opts.tsconfig.as_ref().map(|p| root.join(p)),
         fallbacks: Mutex::default(),
     })
+}
+
+fn next_resolver_id() -> u64 {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
 }
 
 thread_local! {
@@ -1715,6 +1751,48 @@ export const f = (x) => [module.require("./g"), process.getBuiltinModule("fs"), 
         // A syntax error counts too.
         assert!(s.overlay(&t.path("src/a.ts"), "import './b'; import ("));
         assert_matches_disk_plus(&s, &t, &[("src/a.ts", "import './b'; import (")]);
+    }
+
+    /// After an alias regex failed, the per-directory memo holds targets
+    /// resolved without regex aliases; the retry must not reuse them. One
+    /// thread, so every resolve shares a memo.
+    #[test]
+    fn an_alias_regex_failure_is_forgotten_by_the_next_change() {
+        let ok = "import '@x/ok';";
+        // The failing import comes first: `@x/ok` is then resolved without its alias.
+        let failing = format!("import '@x/{}b';\n{ok}", "a".repeat(40));
+        let t = Tmp::new("alias-retry", &[("src/a.ts", ok), ("src/ok.ts", "")]);
+        let opts = Options { aliases: [("^@x/(?:(a+)(?!z))+c$|^@x/".to_string(), "./src/".to_string())].into(), ..Default::default() };
+        let a = t.path("src/a.ts");
+        let through_alias = |s: &Session| {
+            let f = s.files().iter().find(|f| f.path == a).unwrap();
+            f.imports.iter().any(|i| &*i.specifier == "@x/ok" && i.target == Target::Local(t.path("src/ok.ts")))
+        };
+        rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap().install(|| {
+            let mut s = Session::new(&t.0, &t.0, &opts).unwrap();
+            assert!(s.problem().is_none() && through_alias(&s));
+
+            // A save.
+            t.write("src/a.ts", &failing);
+            s.update(std::slice::from_ref(&a)).unwrap();
+            assert!(s.problem().unwrap().starts_with("alias: regex"), "{:?}", s.problem());
+            s.update(std::slice::from_ref(&a)).unwrap();
+            assert!(s.problem().is_some(), "the retry fails again while the import is there");
+            t.write("src/a.ts", ok);
+            s.update(std::slice::from_ref(&a)).unwrap();
+            assert!(s.problem().is_none() && through_alias(&s));
+            assert!(s.work.graph_changed);
+            assert_eq!(s.work.reresolved, s.files().len());
+
+            // An editor buffer.
+            assert!(s.overlay(&a, &failing));
+            assert!(s.problem().is_some());
+            assert!(!s.overlay(&a, &failing), "an unchanged buffer leaves the failure in place");
+            assert!(s.problem().is_some());
+            assert!(s.overlay(&a, ok));
+            assert!(s.problem().is_none() && through_alias(&s));
+            assert_eq!(s.work.reresolved, s.files().len());
+        });
     }
 
     #[test]

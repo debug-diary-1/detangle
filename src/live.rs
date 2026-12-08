@@ -775,6 +775,40 @@ to = { path = '^src/legacy/' }
         assert_eq!(l.stats.eligibility_checks, 2);
     }
 
+    /// A buffer whose import makes an alias regex fail shows the failure;
+    /// once the import is gone, the other imports resolve through their
+    /// aliases again.
+    #[test]
+    fn an_alias_regex_failure_is_shown_until_the_import_goes() {
+        let long = "a".repeat(40);
+        let t = project("alias-failure");
+        t.write("src/ok.ts", "");
+        t.write(&format!("src/{long}b.ts"), "");
+        t.write(
+            "detangle.toml",
+            r#"
+[options.aliases]
+'^@x/(?:(a+)(?!z))+c$|^@x/' = "./src/"
+
+[[forbidden]]
+name = "no-ok"
+severity = "error"
+from = { path = '^src/a' }
+to = { path = '^src/ok' }
+"#,
+        );
+        let mut l = open(&t);
+        assert_eq!(rules(&mut l, &t, "src/a.ts", "import '@x/ok';"), ["no-ok"]);
+        // The failing import comes first: `@x/ok` is then resolved without its alias.
+        let failing = format!("import '@x/{long}b';\nimport '@x/ok';");
+        for _ in 0..2 {
+            let r = rules(&mut l, &t, "src/a.ts", &failing);
+            assert!(r.len() == 1 && r[0].starts_with("problem: detangle: alias: regex"), "{r:?}");
+        }
+        assert_eq!(rules(&mut l, &t, "src/a.ts", "import '@x/ok';"), ["no-ok"]);
+        assert_eq!(l.state(), "ready");
+    }
+
     /// A buffer that makes analysis fail keeps showing the error while it
     /// stays as it is, without analysing again; not the results from before.
     #[test]
