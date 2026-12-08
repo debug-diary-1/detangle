@@ -481,7 +481,7 @@ to = { path = '^src/ok' }
 
         let (a, status) = save(&mut p, "import '@x/ok';").unwrap();
         assert_eq!(a.expect(&status).violations.len(), 1);
-        std::fs::remove_dir_all(&root).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A save that breaks analysis stays broken across later saves that leave

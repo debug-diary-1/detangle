@@ -736,6 +736,9 @@ fn an_alias_regex_that_fails_while_matching_fails_the_run() {
     std::fs::write(
         dir.join("detangle.toml"),
         r#"
+[options]
+cache = true
+
 [options.aliases]
 '^@x/(?:(a+)(?!z))+c$|^@x/' = "./src/"
 
@@ -747,7 +750,7 @@ to = { path = '^src/a' }
 "#,
     )
     .unwrap();
-    // Twice: the parse cache must not hide the failure from the second run.
+    // Twice: the second run reads the parse cache, which must not hide the failure.
     for run in 1..=2 {
         let out = Command::new(env!("CARGO_BIN_EXE_detangle")).args(["check", dir.to_str().unwrap()]).env("NO_COLOR", "1").output().unwrap();
         let stderr = String::from_utf8(out.stderr).unwrap();
@@ -755,6 +758,7 @@ to = { path = '^src/a' }
         assert!(stderr.contains("alias"), "run {run}: {stderr}");
         assert!(stderr.contains("(?:(a+)(?!z))+c$"), "run {run}: {stderr}");
         assert!(stderr.contains(&format!("@x/{long}b")), "run {run}: {stderr}");
+        assert!(dir.join("node_modules/.cache/detangle").is_dir(), "run {run}: no cache was written");
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
