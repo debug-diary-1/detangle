@@ -1520,12 +1520,15 @@ fn node_api() {
 }
 
 /// The pre-commit hook installs detangle from npm; it must install the
-/// version being released (docs/releasing.md).
+/// version being released, and the README must tell users to pin that
+/// version's tag (docs/releasing.md).
 #[test]
 fn pre_commit_hook_installs_this_version() {
-    let hooks = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/.pre-commit-hooks.yaml")).unwrap();
+    let read = |file: &str| std::fs::read_to_string(format!("{}/{file}", env!("CARGO_MANIFEST_DIR"))).unwrap();
     let want = format!("\"detangle@{}\"", env!("CARGO_PKG_VERSION"));
-    assert!(hooks.contains(&want), "{want} not in .pre-commit-hooks.yaml");
+    assert!(read(".pre-commit-hooks.yaml").contains(&want), "{want} not in .pre-commit-hooks.yaml");
+    let want = format!("    rev: v{}\n", env!("CARGO_PKG_VERSION"));
+    assert!(read("README.md").replace("\r\n", "\n").contains(&want), "{want:?} not in README.md");
 }
 
 /// `check -f github` annotations as (file, line, rule).
