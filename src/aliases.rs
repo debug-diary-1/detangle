@@ -52,6 +52,11 @@ pub struct Aliases {
     /// Extra module directories and extensions from webpack.
     pub modules: Vec<String>,
     pub extensions: Vec<String>,
+    /// The first regex key that failed while matching (it ran out of its
+    /// backtracking budget, say). It can't say whether it applies, so the
+    /// caller must fail; no regex key is matched once it's set, as every
+    /// further attempt could cost as much as the first.
+    failed: std::sync::OnceLock<String>,
 }
 
 impl Aliases {
@@ -85,7 +90,20 @@ impl Aliases {
         Ok(a)
     }
 
-    /// Applies the first matching alias.
+    /// The regex key that failed while matching, if one did. Imports
+    /// rewritten since then may have missed their alias.
+    pub fn failure(&self) -> Option<&str> {
+        self.failed.get().map(String::as_str)
+    }
+
+    /// Forgets the failure, so regex keys are matched again. Returns whether
+    /// there was one.
+    pub fn clear_failure(&mut self) -> bool {
+        self.failed.take().is_some()
+    }
+
+    /// Applies the first matching alias. A regex key that fails while
+    /// matching is recorded for `failure` and reads as "no match".
     pub fn rewrite(&self, spec: &str) -> Option<Rewrite> {
         for rule in &self.rules {
             let replaced: Vec<Option<String>> = match &rule.key {
@@ -95,8 +113,9 @@ impl Aliases {
                     let rest = &spec[k.len()..];
                     rule.targets.iter().map(|t| t.as_ref().map(|t| format!("{}{rest}", t.trim_end_matches('/')))).collect()
                 }
-                Key::Regex(re) => match re.captures(spec).ok().flatten() {
-                    Some(caps) => {
+                Key::Regex(_) if self.failed.get().is_some() => continue,
+                Key::Regex(re) => match re.captures(spec) {
+                    Ok(Some(caps)) => {
                         let whole = caps.get(0).expect("group 0 always matches");
                         let (before, after) = (&spec[..whole.start()], &spec[whole.end()..]);
                         rule.targets
@@ -113,7 +132,11 @@ impl Aliases {
                             })
                             .collect()
                     }
-                    None => continue,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        let _ = self.failed.set(format!("alias: regex {:?} failed on {spec:?}: {e}", re.as_str()));
+                        continue;
+                    }
                 },
                 _ => continue,
             };
@@ -459,6 +482,23 @@ mod tests {
         assert_eq!(cands(&a, "@feature/cart").unwrap(), ["/p/src/features/cart"]);
         assert_eq!(cands(&a, "~/a/b").unwrap(), ["/p/src/a/b"]);
         assert_eq!(cands(&a, "react"), None);
+    }
+
+    #[test]
+    fn a_regex_alias_that_fails_is_recorded_and_no_regex_is_matched_after_it() {
+        // The second alternative matches; the first backtracks exponentially
+        // before the engine gets there.
+        let mut a = rules(&[("^@x/(?:(a+)(?!z))+c$|^@x/", &[Some("./src/")]), ("^~", &[Some("/p/src")])]);
+        assert_eq!(cands(&a, "~/ok").unwrap(), ["/p/src/ok"]);
+        assert_eq!(a.failure(), None);
+        let spec = format!("@x/{}b", "a".repeat(40));
+        assert_eq!(cands(&a, &spec), None);
+        let e = a.failure().unwrap().to_string();
+        assert!(e.starts_with("alias: regex \"^@x/(?:(a+)(?!z))+c$|^@x/\" failed on") && e.contains(&spec), "{e}");
+        assert_eq!(cands(&a, "~/ok"), None);
+        assert!(a.clear_failure());
+        assert_eq!(cands(&a, "~/ok").unwrap(), ["/p/src/ok"]);
+        assert_eq!(cands(&a, "@x/ab").unwrap(), ["/p/src/ab"]);
     }
 
     #[test]

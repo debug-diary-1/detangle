@@ -249,6 +249,9 @@ impl Project {
     }
 
     pub fn analyze_with(&self, use_baseline: bool) -> Result<Analysis> {
+        if let Some(e) = self.session.problem() {
+            bail!("{e}");
+        }
         let t = std::time::Instant::now();
         let mut graph = Graph::build(&self.root, self.session.files(), self.session.work, &self.cfg.options);
         if let Some(e) = &graph.problem {
@@ -431,6 +434,54 @@ to = { circular = true }
         assert!(status.contains("full rebuild of 2 files"), "{status}");
         assert_eq!(local(&a.unwrap()), 2);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// An alias regex that fails while matching fails the analysis until a
+    /// save takes the import away; then every import is resolved again,
+    /// through its alias.
+    #[test]
+    fn an_alias_regex_failure_fails_the_analysis_until_the_import_goes() {
+        let long = "a".repeat(40);
+        let root = temp_project(
+            "alias-failure",
+            &[
+                ("package.json", "{}"),
+                (
+                    "detangle.toml",
+                    r#"
+[options.aliases]
+'^@x/(?:(a+)(?!z))+c$|^@x/' = "./src/"
+
+[[forbidden]]
+name = "no-ok"
+severity = "error"
+from = { path = '^src/x' }
+to = { path = '^src/ok' }
+"#,
+                ),
+                ("src/x.ts", "import '@x/ok';"),
+                ("src/ok.ts", ""),
+                (&format!("src/{long}b.ts"), ""),
+            ],
+        );
+        let mut p = Project::open(&root, None, None, &CacheArgs::default()).unwrap();
+        assert_eq!(p.analyze().unwrap().violations.len(), 1);
+        let x = root.join("src/x.ts");
+        let save = |p: &mut Project, body: &str| {
+            std::fs::write(&x, body).unwrap();
+            p.rebuild(&watch::Changes { paths: [x.clone()].into(), ..Default::default() })
+        };
+
+        // The failing import comes first: `@x/ok` is then resolved without its alias.
+        let imports = format!("import '@x/{long}b';\nimport '@x/ok';");
+        let err = save(&mut p, &imports).map(|_| ()).unwrap_err();
+        assert!(err.to_string().starts_with("alias: regex"), "{err}");
+        let err = save(&mut p, &format!("{imports}\nexport const n = 1;")).map(|_| ()).unwrap_err();
+        assert!(err.to_string().starts_with("alias: regex"), "{err}");
+
+        let (a, status) = save(&mut p, "import '@x/ok';").unwrap();
+        assert_eq!(a.expect(&status).violations.len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A save that breaks analysis stays broken across later saves that leave
