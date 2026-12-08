@@ -655,6 +655,38 @@ to = { path = '^src/features/', path_not = '^src/features/$1/' }
     assert_eq!(pairs, [("src/features/cart/cart.ts", "src/features/user/profile.ts")]);
 }
 
+/// A pattern that exhausts the regex engine's backtracking budget can't say
+/// whether it matches; the run must fail rather than pass the rule.
+#[test]
+fn a_regex_that_fails_while_matching_fails_the_run() {
+    let dir = std::env::temp_dir().join(format!("detangle-rx-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    let long = "a".repeat(40);
+    std::fs::write(dir.join("package.json"), r#"{ "name": "rx", "private": true }"#).unwrap();
+    std::fs::write(dir.join("src/x.ts"), format!("import './{long}b';\n")).unwrap();
+    std::fs::write(dir.join(format!("src/{long}b.ts")), "export {};\n").unwrap();
+    // The second alternative matches the import; the first backtracks
+    // exponentially before the engine gets there.
+    std::fs::write(
+        dir.join("detangle.toml"),
+        r#"
+[[forbidden]]
+name = "backtracks"
+severity = "error"
+from = { path = '^src/x' }
+to = { path = '^src/(?:(a+)(?!z))+c$|b\.ts$' }
+"#,
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_detangle")).args(["check", dir.to_str().unwrap()]).env("NO_COLOR", "1").output().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("rule 'backtracks'"), "{stderr}");
+    assert!(stderr.contains("(?:(a+)(?!z))+c$"), "{stderr}");
+    assert!(stderr.contains(&format!("src/{long}b.ts")), "{stderr}");
+}
+
 #[test]
 fn baseline_suppresses_known_violations() {
     let bl = std::env::temp_dir().join(format!("detangle-bl-{}.json", std::process::id()));

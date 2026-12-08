@@ -154,6 +154,10 @@ pub struct Project {
     /// `[[groups]]` and discovered Nx projects.
     groups: Vec<groups::Group>,
     session: scan::Session,
+    /// The scan moved on but its analysis failed, so the last analysis handed
+    /// out is out of date: `rebuild` analyses again even if nothing more
+    /// changes in the graph.
+    analysis_pending: bool,
 }
 
 impl Project {
@@ -199,6 +203,7 @@ impl Project {
             config_path: loaded.path,
             notes: loaded.notes.into_iter().chain(session.notes()).collect(),
             session,
+            analysis_pending: false,
         })
     }
 
@@ -266,20 +271,29 @@ impl Project {
     }
 
     /// Applies filesystem changes and re-analyses. Returns the new analysis
-    /// and a one-line description of the work done. On error (e.g. a
-    /// half-edited detangle.toml) the previous state is kept.
+    /// and a one-line description of the work done. A half-edited
+    /// detangle.toml is an error that keeps the previous state; an analysis
+    /// that fails is tried again by the next call, whatever changed.
     /// Returns `None` for the analysis when it can't have changed: the edited
     /// files still import exactly what they did (the common case of editing
     /// code rather than imports).
     pub fn rebuild(&mut self, changes: &watch::Changes) -> Result<(Option<Analysis>, String)> {
         let t = std::time::Instant::now();
+        let pending = self.analysis_pending;
         if changes.needs_full() {
             *self = Project::open(&self.dir, self.config_arg.as_deref(), self.mode_arg.as_deref(), &self.cache_args)?;
         } else {
             self.session.update(&changes.paths.iter().cloned().collect::<Vec<_>>())?;
         }
         let w = self.session.work;
-        let a = if w.graph_changed { Some(self.analyze()?) } else { None };
+        let a = if w.graph_changed || pending {
+            self.analysis_pending = true;
+            let a = self.analyze()?;
+            self.analysis_pending = false;
+            Some(a)
+        } else {
+            None
+        };
         let work = if changes.needs_full() {
             format!("full rebuild of {} files", w.reparsed)
         } else if w.walked && w.reresolved > w.reparsed {
@@ -414,5 +428,50 @@ to = { circular = true }
         assert!(status.contains("full rebuild of 2 files"), "{status}");
         assert_eq!(local(&a.unwrap()), 2);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// A save that breaks analysis stays broken across later saves that leave
+    /// the imports alone: the scan has moved on, the analysis hasn't.
+    #[test]
+    fn a_failed_analysis_is_retried_when_the_graph_is_unchanged() {
+        let long = "a".repeat(40);
+        let root = temp_project(
+            "retry-analysis",
+            &[
+                ("package.json", "{}"),
+                (
+                    "detangle.toml",
+                    r#"
+[[forbidden]]
+name = "backtracks"
+severity = "error"
+from = { path = '^src/x' }
+to = { path = '^src/(?:(a+)(?!z))+c$|b\.ts$' }
+"#,
+                ),
+                ("src/x.ts", ""),
+                (&format!("src/{long}b.ts"), ""),
+            ],
+        );
+        let mut p = Project::open(&root, None, None, &CacheArgs::default()).unwrap();
+        p.analyze().unwrap();
+        let x = root.join("src/x.ts");
+        let save = |p: &mut Project, body: &str| {
+            std::fs::write(&x, body).unwrap();
+            p.rebuild(&watch::Changes { paths: [x.clone()].into(), ..Default::default() })
+        };
+
+        let import = format!("import './{long}b';");
+        let err = save(&mut p, &import).map(|_| ()).unwrap_err();
+        assert!(err.to_string().contains("rule 'backtracks'"), "{err}");
+        // Same imports, so the graph is unchanged; the analysis is still owed.
+        let err = save(&mut p, &format!("{import}\nexport const n = 1;")).map(|_| ()).unwrap_err();
+        assert!(err.to_string().contains("rule 'backtracks'"), "{err}");
+
+        let (a, status) = save(&mut p, "export const n = 1;").unwrap();
+        assert!(a.is_some(), "{status}");
+        let (a, status) = save(&mut p, "export const n = 2;").unwrap();
+        assert!(a.is_none(), "{status}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
