@@ -97,21 +97,28 @@ fn regex(p: &Pat, rule: &str) -> Result<Regex> {
 thread_local! {
     /// The first regex that failed while matching on this thread (it ran out
     /// of its backtracking budget, say). Such a pattern can't say whether it
-    /// matches, so `evaluate` fails instead of passing the rule. Only ever
-    /// taken, never cleared: another rule may be part-way through on this
-    /// thread.
+    /// matches, so `evaluate` fails instead of passing the rule, and nothing
+    /// more is matched on this thread until `match_error` takes it: every
+    /// further attempt could cost as much as the first. Only ever taken,
+    /// never cleared: another rule may be part-way through on this thread.
     static MATCH_ERROR: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
-/// A match result, with a failure recorded for `match_error` and read as "no
-/// match" until `evaluate` reports it.
-fn matched<T: Default>(re: &Regex, s: &str, result: fancy_regex::Result<T>) -> T {
-    result.unwrap_or_else(|e| {
-        MATCH_ERROR.with_borrow_mut(|slot| {
-            slot.get_or_insert_with(|| format!("regex {:?} failed on {s:?}: {e}", re.as_str()));
-        });
+/// The result of `run`, a match. A failure is recorded for `match_error` and
+/// read as "no match" until `evaluate` reports it; so is everything after it,
+/// without running.
+fn matched<T: Default, E: std::fmt::Display>(run: impl FnOnce() -> Result<T, E>) -> T {
+    if MATCH_ERROR.with_borrow(Option::is_some) {
+        return T::default();
+    }
+    run().unwrap_or_else(|e| {
+        MATCH_ERROR.set(Some(e.to_string()));
         T::default()
     })
+}
+
+fn failed(re: &Regex, s: &str, e: fancy_regex::Error) -> String {
+    format!("regex {:?} failed on {s:?}: {e}", re.as_str())
 }
 
 /// Fails with the regex failure recorded on this thread, if any.
@@ -123,7 +130,7 @@ fn match_error(rule: &str) -> Result<()> {
 }
 
 fn matches(re: &Regex, s: &str) -> bool {
-    matched(re, s, re.is_match(s))
+    matched(|| re.is_match(s).map_err(|e| failed(re, s, e)))
 }
 
 /// `path` / `path_not` on the source side; yields captures.
@@ -148,7 +155,7 @@ impl Source {
         }
         let Some(re) = &self.path else { return Some(vec![]) };
         names.iter().find_map(|s| {
-            let c = matched(re, s, re.captures(s))?;
+            let c = matched(|| re.captures(s).map_err(|e| failed(re, s, e)))?;
             Some((0..c.len()).map(|i| c.get(i).map_or(String::new(), |m| m.as_str().to_string())).collect())
         })
     }
@@ -475,9 +482,18 @@ impl<'g> Ctx<'g> {
     }
 }
 
+/// `groups::tag_matches`, with a pattern that is invalid or fails recorded
+/// like any other regex failure.
+fn tag_matches(pattern: &str, tag: &str) -> bool {
+    matched(|| crate::groups::try_tag_matches(pattern, tag).map_err(|e| format!("tag pattern {pattern:?} failed on {tag:?}: {e}")))
+}
+
+fn has_any(patterns: &[String], tags: &[String]) -> bool {
+    patterns.iter().any(|p| tags.iter().any(|t| tag_matches(p, t)))
+}
+
 /// `tags` (any of) / `tags_not` (none of) / `tags_all` (all of).
 fn tags_ok(tags: &[String], any: &Option<Vec<String>>, none: &Option<Vec<String>>, all: Option<&Vec<String>>) -> bool {
-    use crate::groups::{has_any, tag_matches};
     any.as_ref().is_none_or(|p| has_any(p, tags))
         && !none.as_ref().is_some_and(|p| has_any(p, tags))
         && all.is_none_or(|p| p.iter().all(|pat| tags.iter().any(|t| tag_matches(pat, t))))
@@ -576,7 +592,7 @@ impl Compiled<'_> {
         if let Some(tags) = &t.reaches_tags {
             let reaching = self.reaching.get_or_init(|| {
                 let tagged: Vec<usize> =
-                    (0..g.modules.len()).filter(|&m| crate::groups::has_any(tags, &g.modules[m].tags)).collect();
+                    (0..g.modules.len()).filter(|&m| has_any(tags, &g.modules[m].tags)).collect();
                 g.closure(&tagged, false)
             });
             if !reaching.contains(&e.to) {
@@ -1125,5 +1141,73 @@ mod tests {
         for p in [r"^(?!src/)", r"\/", r"(?<=a)b", r"\.(spec|test)\.[cm]?[jt]sx?$"] {
             assert!(Regex::new(p).is_ok(), "{p}");
         }
+    }
+
+    /// A graph where `x.ts` imports a file whose name makes `BACKTRACKS` run
+    /// out of its budget.
+    fn backtracking_graph() -> Graph {
+        use crate::scan::{Import, ImportFlags, ScannedFile, Target as T, Work};
+        let root = std::path::PathBuf::from("/r");
+        let long = format!("{}b.ts", "a".repeat(40));
+        let import = Import { specifier: format!("./{long}").into(), flags: ImportFlags::default(), target: T::Local(root.join(&long)) };
+        let back = Import { specifier: "./x".into(), flags: ImportFlags::default(), target: T::Local(root.join("x.ts")) };
+        let files = vec![ScannedFile::for_test(root.join("x.ts"), vec![import]), ScannedFile::for_test(root.join(&long), vec![back])];
+        Graph::build(&root, &files, Work::default(), &crate::config::Options::default())
+    }
+
+    /// The second alternative matches; the first backtracks exponentially
+    /// before the engine gets there.
+    const BACKTRACKS: &str = r"(?:(a+)(?!z))+c$|b\.ts$";
+
+    #[test]
+    fn a_failing_regex_fails_every_kind_of_rule() {
+        let g = backtracking_graph();
+        let cases = [
+            ("source captures", "backtracks", r#"[[forbidden]]
+name = "backtracks"
+from = { path = '^BAD' }"#),
+            ("template", "backtracks", r#"[[forbidden]]
+name = "backtracks"
+from = { path = '^(x)' }
+to = { path = '^(?:$1|y)?BAD' }"#),
+            ("allowed", NOT_IN_ALLOWED, r#"[[allowed]]
+from = { path = '^x' }
+to = { path = '^BAD' }"#),
+            ("required", "backtracks", r#"[[required]]
+name = "backtracks"
+module = { path = '^x' }
+to = { path = '^BAD' }"#),
+        ];
+        for (what, rule, toml) in cases {
+            let cfg: Config = toml::from_str(&toml.replace("BAD", BACKTRACKS)).unwrap();
+            validate(&cfg).unwrap();
+            let err = evaluate(&g, &cfg).map(|v| v.len()).unwrap_err().to_string();
+            assert!(err.contains(&format!("rule '{rule}': regex")) && err.contains("failed on"), "{what}: {err}");
+        }
+    }
+
+    #[test]
+    fn nothing_is_matched_after_a_failure() {
+        let re = Regex::new(BACKTRACKS).unwrap();
+        let name = format!("{}b.ts", "a".repeat(40));
+        assert!(!matches(&re, &name));
+        // Would match, but the rule has already failed.
+        assert!(!matches(&Regex::new("x").unwrap(), "x"));
+        assert!(!matched(|| -> Result<bool, String> { panic!("ran") }));
+        let err = match_error("r").unwrap_err().to_string();
+        assert!(err.starts_with("rule 'r': regex") && err.contains(&name), "{err}");
+        // Taken: the next rule starts clean.
+        assert!(matches(&Regex::new("x").unwrap(), "x"));
+        match_error("r").unwrap();
+    }
+
+    #[test]
+    fn an_invalid_tag_pattern_fails_the_rule() {
+        let tags = ["type:ui".to_string()];
+        assert!(tags_ok(&tags, &Some(vec!["/^type:/".into()]), &None, None));
+        match_error("r").unwrap();
+        assert!(!tags_ok(&tags, &Some(vec!["/^type:(/".into()]), &None, None));
+        let err = match_error("r").unwrap_err().to_string();
+        assert!(err.starts_with(r#"rule 'r': tag pattern "/^type:(/" failed on "type:ui""#), "{err}");
     }
 }

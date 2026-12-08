@@ -264,21 +264,23 @@ fn pnpm_packages(yaml: &str) -> Vec<String> {
 }
 /// Nx tag patterns: `*` (any), `/regex/`, globs with `*`, or exact.
 pub fn tag_matches(pattern: &str, tag: &str) -> bool {
+    try_tag_matches(pattern, tag).unwrap_or(false)
+}
+
+/// `tag_matches`, failing if the pattern's regex is invalid or fails while
+/// matching.
+pub fn try_tag_matches(pattern: &str, tag: &str) -> Result<bool, fancy_regex::Error> {
     if pattern == "*" {
-        return true;
+        return Ok(true);
     }
     if pattern.len() > 2 && pattern.starts_with('/') && pattern.ends_with('/') {
-        return Regex::new(&pattern[1..pattern.len() - 1]).ok().and_then(|r| r.is_match(tag).ok()).unwrap_or(false);
+        return Regex::new(&pattern[1..pattern.len() - 1])?.is_match(tag);
     }
     if pattern.contains('*') {
         let re = format!("^{}$", pattern.split('*').map(|p| fancy_regex::escape(p).into_owned()).collect::<Vec<_>>().join(".*"));
-        return Regex::new(&re).ok().and_then(|r| r.is_match(tag).ok()).unwrap_or(false);
+        return Regex::new(&re)?.is_match(tag);
     }
-    pattern == tag
-}
-
-pub fn has_any(patterns: &[String], tags: &[String]) -> bool {
-    patterns.iter().any(|p| tags.iter().any(|t| tag_matches(p, t)))
+    Ok(pattern == tag)
 }
 
 #[cfg(test)]

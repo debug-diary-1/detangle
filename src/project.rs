@@ -271,8 +271,9 @@ impl Project {
     }
 
     /// Applies filesystem changes and re-analyses. Returns the new analysis
-    /// and a one-line description of the work done. On error (e.g. a
-    /// half-edited detangle.toml) the previous state is kept.
+    /// and a one-line description of the work done. A half-edited
+    /// detangle.toml is an error that keeps the previous state; an analysis
+    /// that fails is tried again by the next call, whatever changed.
     /// Returns `None` for the analysis when it can't have changed: the edited
     /// files still import exactly what they did (the common case of editing
     /// code rather than imports).

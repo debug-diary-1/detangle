@@ -63,6 +63,10 @@ pub struct Report {
 struct Loaded {
     project: Project,
     analysis: Analysis,
+    /// The scan has moved on from `analysis` and analysing it failed with
+    /// this error. The same scan would fail the same way, so the error is
+    /// shown, not retried, until the graph changes again.
+    owed: Option<String>,
 }
 
 enum State {
@@ -273,13 +277,22 @@ impl Live {
                 dirty = true;
             }
         }
-        let l = self.loaded().expect("loaded");
         if dirty {
-            let old = std::mem::replace(&mut l.analysis, l.project.analyze()?);
-            self.dropper.drop_later(old);
             self.stats.analyses += 1;
+            let l = self.loaded().expect("loaded");
+            match l.project.analyze() {
+                Ok(analysis) => {
+                    l.owed = None;
+                    let old = std::mem::replace(&mut l.analysis, analysis);
+                    self.dropper.drop_later(old);
+                }
+                Err(e) => l.owed = Some(format!("{e:#}")),
+            }
         }
         let l = self.loaded().expect("loaded");
+        if let Some(e) = &l.owed {
+            anyhow::bail!("{e}");
+        }
         Ok(l.analysis.violations_for(file))
     }
 
@@ -297,7 +310,7 @@ impl Live {
             }
             let project = Project::open(dir, config, mode, &CacheArgs::default())?;
             let analysis = project.analyze()?;
-            Ok(Loaded { project, analysis })
+            Ok(Loaded { project, analysis, owed: None })
         }));
         self.stamps = match &result {
             Ok(Ok(l)) => l.project.config_stamps(),
@@ -760,6 +773,36 @@ to = { path = '^src/legacy/' }
         assert!(rules(&mut l, &t, "src/untitled.ts", "import './legacy/old';").is_empty());
         assert!(rules(&mut l, &t, "README.md/0.ts", "").is_empty());
         assert_eq!(l.stats.eligibility_checks, 2);
+    }
+
+    /// A buffer that makes analysis fail keeps showing the error while it
+    /// stays as it is, without analysing again; not the results from before.
+    #[test]
+    fn a_failed_analysis_is_shown_until_the_graph_changes() {
+        let long = "a".repeat(40);
+        let t = project("owed");
+        t.write(&format!("src/{long}b.ts"), "");
+        t.write(
+            "detangle.toml",
+            r#"
+[[forbidden]]
+name = "backtracks"
+severity = "error"
+from = { path = '^src/a' }
+to = { path = '^src/(?:(a+)(?!z))+c$|b\.ts$' }
+"#,
+        );
+        let mut l = open(&t);
+        let import = format!("import './{long}b';");
+        assert!(rules(&mut l, &t, "src/a.ts", "").is_empty());
+        for _ in 0..3 {
+            let r = rules(&mut l, &t, "src/a.ts", &import);
+            assert!(r.len() == 1 && r[0].starts_with("problem: detangle: rule 'backtracks'"), "{r:?}");
+        }
+        // The open, the emptied buffer, the failure.
+        assert_eq!(l.stats.analyses, 3);
+        assert!(rules(&mut l, &t, "src/a.ts", "").is_empty());
+        assert_eq!((l.stats.analyses, l.state()), (4, "ready"));
     }
 
     #[test]
