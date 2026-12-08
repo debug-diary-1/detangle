@@ -86,6 +86,9 @@ pub struct Timings {
 
 pub struct Graph {
     pub root: PathBuf,
+    /// An `options` pattern failed while matching, so the graph may have the
+    /// wrong modules or dependencies in it: nothing may be concluded from it.
+    pub problem: Option<String>,
     pub modules: Vec<Module>,
     pub edges: Vec<Edge>,
     /// Outgoing / incoming edge indices per module.
@@ -129,6 +132,7 @@ impl Graph {
         let t = std::time::Instant::now();
         let mut g = Graph {
             root: root.to_path_buf(),
+            problem: None,
             modules: vec![],
             edges: vec![],
             out: vec![],
@@ -161,10 +165,9 @@ impl Graph {
         let mut seen: HashMap<usize, usize> = HashMap::default();
         let mut bases: Vec<Vec<&'static str>> = vec![];
         let filter = PathFilter::new(opts);
-        let unfollowed = opts.do_not_follow.as_ref().filter(|p| !p.0.is_empty()).and_then(|p| fancy_regex::Regex::new(&p.0).ok());
         for (from, f) in files.iter().enumerate() {
             seen.clear();
-            if unfollowed.as_ref().is_some_and(|r| r.is_match(&g.modules[from].id).unwrap_or(false)) {
+            if filter.unfollowed(&g.modules[from].id) {
                 continue;
             }
             for imp in &f.imports {
@@ -229,6 +232,7 @@ impl Graph {
         }
 
         g.link();
+        g.problem = filter.failure().map(String::from);
         g.timings.graph_ms = t.elapsed().as_secs_f64() * 1000.0;
         g
     }
@@ -250,6 +254,7 @@ impl Graph {
     pub fn assign_groups(&mut self, defs: &[crate::groups::Group], deepest: bool) {
         let mut g = Graph {
             root: self.root.clone(),
+            problem: None,
             modules: vec![],
             edges: vec![],
             out: vec![],
@@ -369,6 +374,7 @@ impl Graph {
             Some(g) => g,
             None => EMPTY.get_or_init(|| Graph {
                 root: PathBuf::new(),
+                problem: None,
                 modules: vec![],
                 edges: vec![],
                 out: vec![],
@@ -411,6 +417,7 @@ impl Graph {
         self.folders.get_or_init(|| {
             let mut f = Graph {
                 root: self.root.clone(),
+                problem: None,
                 modules: vec![],
                 edges: vec![],
                 out: vec![],
@@ -900,10 +907,16 @@ impl PackageJsons {
     }
 }
 
-/// `include_only` / `exclude_path` from the options.
+/// `include_only` / `exclude_path` / `do_not_follow` from the options.
 pub struct PathFilter {
     include: Option<fancy_regex::Regex>,
     exclude: Option<fancy_regex::Regex>,
+    do_not_follow: Option<fancy_regex::Regex>,
+    /// The first pattern that failed while matching (it ran out of its
+    /// backtracking budget, say). It can't say whether it matches, so the
+    /// caller must fail; nothing more is matched once it's set, as every
+    /// further attempt could cost as much as the first.
+    failed: std::sync::OnceLock<String>,
 }
 
 impl PathFilter {
@@ -912,7 +925,33 @@ impl PathFilter {
     /// every path.
     pub fn new(opts: &Options) -> Self {
         let re = |p: &Option<crate::config::Pat>| p.as_ref().filter(|p| !p.0.is_empty()).and_then(|p| fancy_regex::Regex::new(&p.0).ok());
-        PathFilter { include: re(&opts.include_only), exclude: re(&opts.exclude_path) }
+        PathFilter {
+            include: re(&opts.include_only),
+            exclude: re(&opts.exclude_path),
+            do_not_follow: re(&opts.do_not_follow),
+            failed: Default::default(),
+        }
+    }
+
+    /// The pattern that failed while matching, if one did.
+    pub fn failure(&self) -> Option<&str> {
+        self.failed.get().map(String::as_str)
+    }
+
+    /// Does `name` match `re`? A failure is recorded and reads as "no".
+    fn hit(&self, option: &str, re: &fancy_regex::Regex, name: &str) -> bool {
+        if self.failed.get().is_some() {
+            return false;
+        }
+        re.is_match(name).unwrap_or_else(|e| {
+            let _ = self.failed.set(format!("options.{option}: regex {:?} failed on {name:?}: {e}", re.as_str()));
+            false
+        })
+    }
+
+    /// Is `id` a module whose imports aren't followed?
+    fn unfollowed(&self, id: &str) -> bool {
+        self.do_not_follow.as_ref().is_some_and(|r| self.hit("do_not_follow", r, id))
     }
 
     pub fn active(&self) -> bool {
@@ -921,8 +960,8 @@ impl PathFilter {
 
     /// Kept when some name is included and no name is excluded.
     pub fn keep(&self, names: &[&str]) -> bool {
-        let hit = |r: &fancy_regex::Regex| names.iter().any(|n| r.is_match(n).unwrap_or(false));
-        self.include.as_ref().is_none_or(hit) && !self.exclude.as_ref().is_some_and(hit)
+        self.include.as_ref().is_none_or(|r| names.iter().any(|n| self.hit("include_only", r, n)))
+            && !self.exclude.as_ref().is_some_and(|r| names.iter().any(|n| self.hit("exclude_path", r, n)))
     }
 }
 
