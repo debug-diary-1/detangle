@@ -1,0 +1,44 @@
+# Weekly version updates, one grouped pull request per ecosystem.
+# Security updates are separate and arrive as soon as an advisory is published.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: / # the workspace: this crate and napi/
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 3
+    groups:
+      cargo:
+        patterns: ["*"]
+    ignore:
+      # 11.24 needs Rust 1.95; Cargo.toml caps it until rust-version moves.
+      - dependency-name: oxc_resolver
+        versions: [">=11.24"]
+
+  - package-ecosystem: npm
+    directory: /npm # not the fixtures under tests/
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 3
+    groups:
+      npm:
+        patterns: ["*"]
+    ignore:
+      # Our own platform packages; a release sets their version.
+      - dependency-name: "detangle-*"
+      # The alias that keeps ESLint 9 under test.
+      - dependency-name: eslint9
+        update-types: ["version-update:semver-major"]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 3
+    groups:
+      actions:
+        patterns: ["*"]
+    ignore:
+      # Its ref or `toolchain` input is the Rust version, set by
+      # rust-toolchain.toml and rust-version.
+      - dependency-name: dtolnay/rust-toolchain
