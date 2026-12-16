@@ -35,13 +35,13 @@ test-hooks = []
 anyhow = "1.0.104"
 clap = { version = "4.6.7", features = ["derive"] }
 dunce = "1.0.5"
-fancy-regex = "0.19.2"
+fancy-regex = "0.21.0"
 globset = "0.4.20"
 ignore = "0.4.33"
 # Already a dependency of oxc_resolver; reads tsconfig `extends` chains.
 json-strip-comments = "3.1.2"
 mimalloc = "0.1.52"
-notify = "8"
+notify = "9"
 oxc_allocator = "0.139.0"
 oxc_ast = "0.139.0"
 oxc_ast_visit = "0.139.0"
