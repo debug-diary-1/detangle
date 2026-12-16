@@ -92,7 +92,7 @@ enum Member {
 enum Watch {
     /// Being set up on its own thread (tens of ms on Linux), overlapping the scan.
     Starting(JoinHandle<Result<Watcher>>),
-    Running(Watcher),
+    Running(Box<Watcher>),
     Off,
 }
 
@@ -373,7 +373,7 @@ impl Live {
         {
             let Watch::Starting(h) = std::mem::replace(&mut self.watch, Watch::Off) else { unreachable!() };
             match h.join() {
-                Ok(Ok(w)) => self.watch = Watch::Running(w),
+                Ok(Ok(w)) => self.watch = Watch::Running(Box::new(w)),
                 Ok(Err(e)) => self.warn(format!("{e:#}")),
                 Err(_) => self.warn("its setup panicked".into()),
             }
