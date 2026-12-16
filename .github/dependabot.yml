@@ -29,6 +29,9 @@ updates:
       # The alias that keeps ESLint 9 under test.
       - dependency-name: eslint9
         update-types: ["version-update:semver-major"]
+      # typescript-eslint's peer range decides which TypeScript majors install.
+      - dependency-name: typescript
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: github-actions
     directory: /
