@@ -489,11 +489,15 @@ test("a panic is reported, and recovers after the text changes and the floor pas
     const crash = `${good}// __detangle_test_panic__\n`;
     const [m] = await p.lintFile("src/a.ts", crash);
     assert.match(m, /^1:1 detangle: internal error \(test panic\)/);
+    // Counted from the panic: a late watcher event for the detangle.toml just
+    // written may have re-opened the project before it.
+    const attempts = handle.__stats().openAttempts;
     // Fixed at once: within the floor, still failed. Nothing threw.
     assert.match((await p.lintFile("src/a.ts", good))[0], /internal error/);
+    assert.equal(handle.__stats().openAttempts, attempts);
     await new Promise((r) => setTimeout(r, 2100));
     assert.deepEqual(await p.lintFile("src/a.ts", good), ["1:8 no-legacy: src/a.ts → src/legacy/old.ts"]);
-    assert.equal(handle.__stats().openAttempts, 2);
+    assert.equal(handle.__stats().openAttempts, attempts + 1);
   } finally {
     p.cleanup();
   }
