@@ -80,8 +80,15 @@ thread_local! {
 ///   process is exiting, the OS reclaims everything at once, and `eslint .`
 ///   shouldn't wait for a large graph to be freed or a watcher to finish
 ///   setting up. Their threads touch only state they own.
+///
+/// It also keeps the add-on loaded until the process exits. Node unloads
+/// an add-on once the last env that loaded it is gone (a worker, when the
+/// main thread never linted), but threads started here outlive the env:
+/// rayon's pool, and the watcher's loop on Windows, which isn't joined.
+/// Running unmapped code is an access violation (0xC0000005).
 #[napi(catch_unwind)]
 pub fn init(env: Env, main_thread: bool) -> napi::Result<()> {
+    napi::bindgen_prelude::retain_current_module_for_unload_safety();
     if REGISTERED.with(|r| r.replace(true)) {
         return Ok(());
     }
