@@ -4,6 +4,9 @@
 //! import at compile time; saying so in the syntax takes the edge out of the
 //! runtime graph without changing what runs.
 
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
 use oxc_span::Span;
 
 use super::exports::{Exports, ModuleExports, ReexportDecl, Source};
@@ -16,6 +19,7 @@ pub fn propose(ctx: &Ctx) -> Vec<Candidate> {
     let g = ctx.graph;
     let mut exports = Exports::new(g);
     let star_syntax = typescript_major(&g.root).is_some_and(|v| v >= 5);
+    let mut kept = HashMap::new();
     let mut out = vec![];
     for &e in &ctx.targets {
         let edge = &g.edges[e];
@@ -23,7 +27,7 @@ pub fn propose(ctx: &Ctx) -> Vec<Candidate> {
             continue;
         }
         let path = g.root.join(&g.modules[edge.from].id);
-        if !is_typescript(&path) {
+        if !is_typescript(&path) || keeps_unused_imports(&path, &g.root, &mut kept) {
             continue;
         }
         let Some(source) = ctx.read(&path) else { continue };
@@ -87,8 +91,28 @@ pub fn propose(ctx: &Ctx) -> Vec<Candidate> {
     out
 }
 
+/// Whether the tsconfig nearest to the file keeps an import whose names are
+/// only used as types (`importsNotUsedAsValues`, `preserveValueImports`):
+/// there the import still loads its module, and `import type` would stop that.
+fn keeps_unused_imports(file: &Path, root: &Path, memo: &mut HashMap<PathBuf, bool>) -> bool {
+    let Some(dir) = file.parent() else { return false };
+    if let Some(&known) = memo.get(dir) {
+        return known;
+    }
+    let config = dir.ancestors().take_while(|d| d.starts_with(root)).map(|d| d.join("tsconfig.json")).find(|p| p.is_file());
+    let keeps = config.and_then(|p| std::fs::read_to_string(p).ok()).is_some_and(|text| {
+        let setting = |name: &str| {
+            text.find(&format!("\"{name}\"")).map(|i| text[i + name.len() + 2..].trim_start().trim_start_matches(':').trim_start())
+        };
+        setting("importsNotUsedAsValues").is_some_and(|v| v.starts_with("\"preserve\"") || v.starts_with("\"error\""))
+            || setting("preserveValueImports").is_some_and(|v| v.starts_with("true"))
+    });
+    memo.insert(dir.to_path_buf(), keeps);
+    keeps
+}
+
 /// The major version of the project's TypeScript (`export type *` needs 5).
-fn typescript_major(root: &std::path::Path) -> Option<u32> {
+fn typescript_major(root: &Path) -> Option<u32> {
     let dir = root.ancestors().find(|d| d.join("node_modules/typescript/package.json").is_file())?;
     let text = std::fs::read_to_string(dir.join("node_modules/typescript/package.json")).ok()?;
     let json: serde_json::Value = serde_json::from_str(&text).ok()?;
@@ -96,7 +120,7 @@ fn typescript_major(root: &std::path::Path) -> Option<u32> {
 }
 
 /// Whether everything the module exports is a type.
-fn only_types(exports: &mut Exports, module: usize, package: &std::path::Path, depth: usize) -> bool {
+fn only_types(exports: &mut Exports, module: usize, package: &Path, depth: usize) -> bool {
     let Some(m) = exports.of(module) else { return false };
     if m.opaque || depth > 16 || (m.named.is_empty() && m.stars.is_empty()) {
         return false;
@@ -144,7 +168,10 @@ fn rewrite(d: &ImportDecl, source: &str) -> Vec<Edit> {
                 .collect();
             format!("{{ {} }}", names.join(", "))
         };
-        let text = format!("import type {} from {quote}{tail}\nimport type {clause} from {quote}{tail}", default.local);
+        let line = &source[source[..d.span.start as usize].rfind('\n').map_or(0, |i| i + 1)..d.span.start as usize];
+        let indent = if line.trim().is_empty() { line } else { "" };
+        let nl = if source.contains("\r\n") { "\r\n" } else { "\n" };
+        let text = format!("import type {} from {quote}{tail}{nl}{indent}import type {clause} from {quote}{tail}", default.local);
         return vec![Edit::new(d.span, text)];
     }
     let mut edits = vec![Edit::insert(d.span.start + "import".len() as u32, " type")];
@@ -155,7 +182,6 @@ fn rewrite(d: &ImportDecl, source: &str) -> Vec<Edit> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
 
     fn fix(src: &str) -> Option<String> {
         let m = FileModel::parse(Path::new("a.ts"), src);
@@ -173,6 +199,26 @@ mod tests {
             fix("import D, { A } from './b';\nlet x: A | D;").unwrap(),
             "import type D from './b';\nimport type { A } from './b';\nlet x: A | D;"
         );
+    }
+
+    #[test]
+    fn keeps_line_endings_indentation_and_a_byte_order_mark() {
+        assert_eq!(
+            fix("\u{feff}import D, { A } from './b';\r\nlet x: A | D;\r\n").unwrap(),
+            "\u{feff}import type D from './b';\r\nimport type { A } from './b';\r\nlet x: A | D;\r\n"
+        );
+        assert_eq!(fix("\u{feff}import { A } from './b';\nlet x: A;").unwrap(), "\u{feff}import type { A } from './b';\nlet x: A;");
+    }
+
+    #[test]
+    fn respects_a_tsconfig_that_keeps_unused_imports() {
+        let dir = std::env::temp_dir().join(format!("detangle-type-only-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("src/deep")).unwrap();
+        std::fs::write(dir.join("tsconfig.json"), "{ \"compilerOptions\": { \"importsNotUsedAsValues\" : \"preserve\" } }").unwrap();
+        assert!(keeps_unused_imports(&dir.join("src/deep/a.ts"), &dir, &mut HashMap::new()));
+        std::fs::write(dir.join("src/tsconfig.json"), "{ \"compilerOptions\": { \"importsNotUsedAsValues\": \"remove\", \"preserveValueImports\": false } }").unwrap();
+        assert!(!keeps_unused_imports(&dir.join("src/deep/a.ts"), &dir, &mut HashMap::new()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

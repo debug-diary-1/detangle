@@ -25,6 +25,8 @@ detangle graph --reaches 'src/db/' -f mermaid                       # everything
 detangle graph --collapse '^packages/[^/]+/' -f mermaid             # one node per package
 detangle graph --from 'src/main\.ts$' --max-depth 2                 # what the entry imports, 2 steps deep
 detangle graph -f d2 > deps.d2; detangle graph -f csv > matrix.csv    # D2 diagram, adjacency matrix
+detangle fix                    # rewrite imports to remove cycles; kept only if type-check and tests pass
+detangle fix --dry-run --diff   # show what it would change, write nothing
 detangle init                   # write a starter detangle.toml
 ```
 
@@ -376,6 +378,68 @@ Problems with the project itself (a config that doesn't load, an add-on that can
 - Changes inside `node_modules` that don't touch a lockfile (`npm link`, editing a package by hand) aren't seen until a re-open, which a config or lockfile change, or restarting ESLint, causes.
 - Files imported by a JavaScript rules config aren't watched; edit the config itself, or restart ESLint.
 - With `eslint --concurrency N`, each worker scans the project and keeps its own copy.
+
+## Fixing cycles
+
+`detangle fix` removes import cycles and rule violations by rewriting the code, and keeps a change only when the project's own checks still pass.
+
+```sh
+detangle fix                                        # the project's type-check and `test` script judge every change
+detangle fix --dry-run --diff                       # what would change; nothing is written, no check runs
+detangle fix --typecheck 'pnpm check' --test 'pnpm vitest run'   # name the commands yourself
+detangle fix --only type-only                       # one kind of rewrite
+detangle fix -f json                                # the report as JSON
+```
+
+It works in rounds. Each rewrite is written, the dependency graph is rebuilt, and the rewrite stays only if the graph got better: no new violation of any rule, no import that stopped resolving, no more imports in cycles than before, and fewer of something. When no rewrite is left, the type-check and the tests run. If one fails, the change that broke it is found by bisection, undone and not tried again, and the rounds go on. The checks also run once on the untouched code first: `fix` refuses to start when they already fail, because then they can't judge anything.
+
+The rewrites, from the safest on:
+
+| `--only` | What it does |
+| --- | --- |
+| `type-only` | `import { T } from './x'` becomes `import type { T } from './x'` when the file only uses the names as types, and `export { T } from './x'` becomes `export type { T } from './x'` when the names are types where they are declared (`export * from` too, with TypeScript 5). TypeScript erases such an import anyway; saying so takes it out of the runtime graph. |
+| `direct-import` | An import from an index file that merely passes names on (`export * from`, `export { x } from`, an import exported again) is rewritten to the modules that define the names: `import { a, b } from './index'` becomes `import { a } from './a'` and `import { b } from './b'`. |
+
+What the rewrites leave alone:
+
+- Anything but import and export statements. The diff contains changed import and export lines and nothing else.
+- Side-effect imports (`import './x'`), namespace imports, `require` and `import()`.
+- A name the file uses as a value, and an unused name (it may be a JSX factory, or there for the module's side effects). A statement with some names used as types and some as values stays as it is: splitting it wouldn't remove the dependency.
+- A type annotation inside a class that uses decorators. With `emitDecoratorMetadata` the compiler emits it as a value, and dependency injection reads it.
+- Projects whose tsconfig keeps unused imports (`importsNotUsedAsValues`, `preserveValueImports`): there the import still loads the module.
+- `.vue` and `.svelte` files, declaration files, and files that don't parse.
+- `direct-import` never crosses a package: the importing file, the index file and the defining module share their nearest `package.json`. It only passes over a module that does nothing but import, re-export and declare types, and it skips an import with a comment inside it or a suppression (`@ts-ignore`, `eslint-disable`, …) on it.
+
+The new import is written the way the file writes its imports: quotes, semicolons, `{a}` or `{ a }`, line endings, `./x`, `./x.js` or `./x.ts`, `./dir` or `./dir/index`, and a path alias (`@/ui` → `@/ui/Button`) when other imports show the prefix stands for a directory. Names for a module the file already imports join that import.
+
+Importing past an index file changes which modules a file loads and in what order. That is why the tests run: a project without a test command gets `fix` only with `--no-test`, and then only the type-check and the rules vouch for the result.
+
+| Flag | |
+| --- | --- |
+| `--typecheck <command>` | The type-check. Default: a package.json script named `typecheck`, `type-check`, `check-types`, `check:types`, `types:check`, `test:typecheck`, `test:types`, `lint:types` or `tsc`, else the installed `tsc --noEmit -p .` |
+| `--no-typecheck` | Keep changes without a type-check |
+| `--test <command>` | The tests. Default: the package.json `test` script |
+| `--no-test` | Keep changes without running tests |
+| `--dry-run` | Report what would change; no check runs, and the files end as they were |
+| `--only <rewrite>` | Use only this rewrite (repeatable) |
+| `--diff` | Print the unified diff of what was changed (with `--dry-run`: would be) |
+| `-f json` | The report as one JSON document on stdout |
+
+Commands run from the project root through the shell, with `CI=true` so that test runners run once instead of watching. With neither a command nor `--no-…`, a check that can't be found is an error.
+
+The JSON report:
+
+| Field | Contents |
+| --- | --- |
+| `root` | The project root |
+| `dry_run` | Whether nothing was written |
+| `before`, `after` | `cycle_groups` (groups of modules that all reach each other), `modules_in_cycles`, `circular_edges` (imports that are part of a cycle) and `violations` (other rule violations between two local modules) |
+| `cycle_groups_removed` | Groups of `before` none of whose modules is in a cycle any more |
+| `checks` | Per check: `name` (`typecheck` or `test`), `command`, `runs` and `baseline_ms` (its time on the untouched code) |
+| `changes` | Per rewrite: `kind`, `summary`, `files`, `status` (`kept`, `proposed` in a dry run, or `rejected`) and, when rejected, the `reason`: the graph didn't improve, or the end of the failing check's output |
+| `diff` | Unified diff of everything kept (in a dry run: proposed) |
+
+`fix` exits 0 when it ran, whether or not cycles remain; run `detangle check` afterwards for the verdict. Run it on a clean working tree: it edits files in place, also during `--dry-run` (which puts them back), and `git diff` is the review.
 
 ## HTML report
 
