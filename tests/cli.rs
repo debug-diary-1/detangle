@@ -2005,3 +2005,27 @@ fn fix_takes_a_forbidden_import_past_the_index_file_the_rule_names() {
     assert_eq!(r["after"]["violations"], 0, "{r}");
     assert_eq!(read(&dir, "src/client/view.ts"), "import { format } from '../shared/format';\nexport const view = format('x');\n");
 }
+
+// A workspace package is a symlink in node_modules.
+#[cfg(unix)]
+#[test]
+fn fix_imports_what_an_index_file_takes_from_another_package_by_its_name() {
+    let dir = fix_tree("barrel-outside", &[
+        ("package.json", r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#),
+        ("packages/app/package.json", r#"{"name":"app","dependencies":{"kit":"*","left-pad":"*"}}"#),
+        ("packages/app/src/index.ts", "export * from 'kit';\nexport { default as pad } from 'left-pad';\nexport * from './a';\n"),
+        ("packages/app/src/a.ts", "import { helper, pad } from './index';\nexport const a = pad(helper);\n"),
+        ("packages/kit/package.json", r#"{"name":"kit","main":"src/index.ts"}"#),
+        ("packages/kit/src/index.ts", "export * from './helper';\n"),
+        ("packages/kit/src/helper.ts", "export const helper = 1;\n"),
+        ("node_modules/left-pad/package.json", r#"{"name":"left-pad","main":"index.js"}"#),
+        ("node_modules/left-pad/index.js", "module.exports = (s) => s;\n"),
+    ]);
+    std::fs::create_dir_all(dir.join("node_modules")).unwrap();
+    std::os::unix::fs::symlink(dir.join("packages/kit"), dir.join("node_modules/kit")).unwrap();
+    let (r, err, code) = fix_run(&dir, NO_CHECKS);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(r["after"]["cycle_groups"], 0, "{r}");
+    // Never `../../kit/src/helper`: the other package is named the way the index file names it.
+    assert_eq!(read(&dir, "packages/app/src/a.ts"), "import { helper } from 'kit';\nimport pad from 'left-pad';\nexport const a = pad(helper);\n");
+}

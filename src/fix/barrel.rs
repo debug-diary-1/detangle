@@ -172,6 +172,15 @@ fn is_identifier(s: &str) -> bool {
     chars.next().is_some_and(|c| c.is_alphabetic() || c == '_' || c == '$') && chars.all(|c| c.is_alphanumeric() || c == '_' || c == '$')
 }
 
+/// Where a name is to be imported from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Target {
+    /// A module of the importer's package, by its path.
+    Module(usize),
+    /// Another package, by the specifier the index file itself uses for it.
+    Outside { module: usize, specifier: String },
+}
+
 /// What one statement is to become: per defining module (or `None`: the
 /// index file itself, for what has to stay), the names from it.
 struct Split {
@@ -179,11 +188,11 @@ struct Split {
     span: Span,
     export: bool,
     type_only: bool,
-    groups: Vec<(Option<usize>, Vec<Piece>)>,
+    groups: Vec<(Option<Target>, Vec<Piece>)>,
 }
 
 impl Split {
-    fn add(&mut self, target: Option<usize>, piece: Piece) {
+    fn add(&mut self, target: Option<Target>, piece: Piece) {
         match self.groups.iter_mut().find(|(t, _)| *t == target) {
             Some((_, pieces)) => pieces.push(piece),
             None => self.groups.push((target, vec![piece])),
@@ -327,29 +336,35 @@ impl Rewriter<'_, '_> {
 
     /// Where a name the importer takes from `barrel` should come from
     /// instead, and what it is called there: `None` when it has to stay.
-    fn bypass(&mut self, barrel: usize, name: &Imported, package: &Path) -> Option<(usize, Imported)> {
-        // The name resolves at all (and not in a circle).
-        self.exports.origin(barrel, name, package)?;
+    fn bypass(&mut self, barrel: usize, name: &Imported, package: &Path) -> Option<(Target, Imported)> {
         let (mut at, mut imported) = (barrel, name.clone());
-        for _ in 0..64 {
-            // Only a plain index file is passed over: nothing may be lost by
-            // not loading it.
-            let Some(exports) = self.exports.of(at) else { break };
+        let mut seen = vec![];
+        // Only a plain index file is passed over: nothing may be lost by
+        // not loading it.
+        while let Some(exports) = self.exports.of(at) {
             if exports.opaque || !exports.pure {
                 break;
             }
-            let Some((next, name)) = self.step(at, &imported, package) else { break };
-            (at, imported) = (next, name);
+            if seen.contains(&(at, imported.clone())) {
+                // Re-exports that go round in a circle.
+                return None;
+            }
+            seen.push((at, imported.clone()));
+            match self.step(at, &imported, package) {
+                Some((Target::Module(next), name)) => (at, imported) = (next, name),
+                Some(outside) => return Some(outside),
+                None => break,
+            }
             if imported == Imported::Namespace {
                 break;
             }
         }
-        (at != barrel).then_some((at, imported))
+        (at != barrel).then_some((Target::Module(at), imported))
     }
 
-    /// The module of the same package `module` gets `name` from, and its
-    /// name there.
-    fn step(&mut self, module: usize, name: &Imported, package: &Path) -> Option<(usize, Imported)> {
+    /// Where `module` gets `name` from, and its name there: a module of the
+    /// same package, or a package it names.
+    fn step(&mut self, module: usize, name: &Imported, package: &Path) -> Option<(Target, Imported)> {
         use super::exports::Source;
         let exports = self.exports.of(module)?;
         let key = match name {
@@ -360,15 +375,33 @@ impl Rewriter<'_, '_> {
         let inside = |this: &mut Self, m: usize| {
             this.graph.modules[m].kind == ModuleKind::Local && this.exports.package_of(m).as_deref() == Some(package)
         };
+        // What the index file takes from another package by its name, the
+        // importer (in the index file's package) can take the same way.
+        let outside = |m: usize, specifier: &str| Target::Outside { module: m, specifier: specifier.to_string() };
         if let Some(e) = exports.named.get(key) {
             let Source::From { specifier, imported } = &e.source else { return None };
             let next = self.exports.resolve(module, specifier)?;
-            return inside(self, next).then(|| (next, imported.clone()));
+            if inside(self, next) {
+                return Some((Target::Module(next), imported.clone()));
+            }
+            let named = is_bare(specifier) && self.graph.modules[next].kind != ModuleKind::Unresolved;
+            return named.then(|| (outside(next, specifier), imported.clone()));
         }
         for (specifier, _) in &exports.stars {
             let Some(next) = self.exports.resolve(module, specifier) else { continue };
-            if inside(self, next) && self.exports.origin(next, name, package).is_some() {
-                return Some((next, name.clone()));
+            if self.graph.modules[next].kind != ModuleKind::Local {
+                continue;
+            }
+            if inside(self, next) {
+                if self.exports.origin(next, name, package).is_some() {
+                    return Some((Target::Module(next), name.clone()));
+                }
+            } else if is_bare(specifier)
+                && let Some(theirs) = self.exports.package_of(next)
+                && self.exports.origin(next, name, &theirs).is_some()
+            {
+                // A package of this workspace, whose source says it has the name.
+                return Some((outside(next, specifier), name.clone()));
             }
         }
         None
@@ -461,7 +494,11 @@ impl Rewriter<'_, '_> {
             for (target, pieces) in &split.groups {
                 let spec = match target {
                     None => original.to_string(),
-                    Some(t) => {
+                    Some(Target::Outside { module, specifier }) => {
+                        targets.insert(*module);
+                        specifier.clone()
+                    }
+                    Some(Target::Module(t)) => {
                         targets.insert(*t);
                         self.specifier(from, barrel, original, *t)
                     }
@@ -479,7 +516,10 @@ impl Rewriter<'_, '_> {
                             && !d.bare
                             && !d.names.is_empty()
                             && d.names.iter().all(|n| n.imported != Imported::Namespace)
-                            && self.exports.resolve(from, &d.specifier) == Some(*t)
+                            && match t {
+                                Target::Module(t) => self.exports.resolve(from, &d.specifier) == Some(*t),
+                                Target::Outside { specifier, .. } => d.specifier == *specifier,
+                            }
                             && !untouchable(d.span)
                             && matches!(source[d.source_span.end as usize..d.span.end as usize].trim(), "" | ";")
                     });
@@ -563,7 +603,7 @@ impl Rewriter<'_, '_> {
             }
             let as_type = d.type_only || n.inline_type || (typescript && used_as_type_only(n));
             let (target, imported) = match self.bypass(barrel, &n.imported, package) {
-                Some((module, imported)) => (Some(module), imported),
+                Some((target, imported)) => (Some(target), imported),
                 // A type may stay behind: it costs no runtime dependency.
                 None if as_type => (None, n.imported.clone()),
                 None => return None,
@@ -587,7 +627,7 @@ impl Rewriter<'_, '_> {
             }
             let name = if n.imported == "default" { Imported::Default } else { Imported::Named(n.imported.clone()) };
             let (target, imported) = match self.bypass(barrel, &name, package) {
-                Some((module, imported)) => (Some(module), imported),
+                Some((target, imported)) => (Some(target), imported),
                 None if d.type_only || n.inline_type => (None, name),
                 None => return None,
             };
