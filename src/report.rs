@@ -9,7 +9,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::config::{Scope, Severity};
-use crate::graph::{Graph, ModuleKind};
+use crate::graph::{Graph, Module, ModuleKind};
 use crate::rules::{BaselineEntry, Violation};
 
 pub struct Paint(bool);
@@ -848,6 +848,16 @@ pub fn stats(g: &Graph, vs: &[Violation], top: usize) -> String {
     let _ = writeln!(out, "  violations     {e} errors, {w} warnings, {i} info");
     if parse_errors > 0 {
         let _ = writeln!(out, "  parse errors   {}", p.yellow(&parse_errors.to_string()));
+            // Name the files behind the total, worst first, so the count is
+        // actionable; a file that fails to parse hides its imports (#38).
+        let mut bad: Vec<&Module> = g.modules.iter().filter(|m| m.parse_errors > 0).collect();
+        bad.sort_by(|a, b| b.parse_errors.cmp(&a.parse_errors).then_with(|| a.id.cmp(&b.id)));
+        for m in bad.iter().take(10) {
+            let _ = writeln!(out, "    {:>5}  {}", m.parse_errors, m.id);
+        }
+        if bad.len() > 10 {
+            let _ = writeln!(out, "    and {} more", bad.len() - 10);
+        }
     }
     let t = g.timings;
     let _ = writeln!(out, "  time           {:.0}ms {}", g.total_ms(), p.dim(&format!("(scan {:.0}ms · graph {:.0}ms)", t.scan_ms, t.graph_ms)));
