@@ -1713,3 +1713,23 @@ fn custom_conditions_are_per_tsconfig() {
     assert!(found.contains(&("ca/f.ts".into(), "pb/x".into())), "{found:?}");
     assert!(found.contains(&("cb/f.ts".into(), "pa/x".into())), "{found:?}");
 }
+
+#[test]
+fn stats_names_files_behind_parse_errors() {
+    let dir = std::env::temp_dir().join(format!("detangle-stats-parse-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let write = |path: &str, text: &str| {
+        let f = dir.join(path);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, text).unwrap();
+    };
+    write("package.json", r#"{"name":"r","private":true}"#);
+    write("src/ok.ts", "export const ok = 1;\n");
+    write("src/broken.ts", "export const broken = ;\n");
+    let out = Command::new(env!("CARGO_BIN_EXE_detangle")).args(["stats"]).current_dir(&dir).env("NO_COLOR", "1").output().unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(text.contains("parse errors"), "{text}");
+    // The total alone does not say which file to fix (#38).
+    assert!(text.lines().any(|l| l.contains("src/broken.ts")), "{text}");
+}
