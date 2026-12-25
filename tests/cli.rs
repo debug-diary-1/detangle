@@ -1986,3 +1986,22 @@ fn fix_keeps_a_value_import_for_types_a_decorated_class_names() {
     // A decorator elsewhere in the file doesn't make every annotation a value.
     assert!(read(&dir, "src/other.ts").starts_with("import type { Dep } from './dep2';\n"), "{r}");
 }
+
+#[test]
+fn fix_takes_a_forbidden_import_past_the_index_file_the_rule_names() {
+    // No cycle here: a rule keeps src/client off src/server, and all the
+    // client takes from the server's index file lives in src/shared.
+    let dir = fix_tree("barrel-rule", &[
+        ("detangle.toml", "[[forbidden]]\nname = \"client-not-to-server-entry\"\nseverity = \"error\"\nfrom = { path = '^src/client/' }\nto = { path = '^src/server/' }\n"),
+        ("src/server/index.ts", "export * from './db';\nexport { format } from '../shared/format';\n"),
+        ("src/server/db.ts", "export const db = 1;\n"),
+        ("src/shared/format.ts", "export const format = (s: string) => s;\n"),
+        ("src/client/view.ts", "import { format } from '../server';\nexport const view = format('x');\n"),
+        ("src/main.ts", "import './client/view';\n"),
+    ]);
+    let (r, err, code) = fix_run(&dir, NO_CHECKS);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(r["before"]["violations"], 1, "{r}");
+    assert_eq!(r["after"]["violations"], 0, "{r}");
+    assert_eq!(read(&dir, "src/client/view.ts"), "import { format } from '../shared/format';\nexport const view = format('x');\n");
+}
