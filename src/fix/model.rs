@@ -71,6 +71,10 @@ pub struct ImportName {
     pub value_refs: usize,
     /// References in type positions (including `typeof x` in a type).
     pub type_refs: usize,
+    /// Of `type_refs`, those inside a class that uses decorators: with
+    /// `emitDecoratorMetadata` the compiler may turn such an annotation into
+    /// a runtime reference.
+    pub decorated_refs: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -128,13 +132,21 @@ impl FileModel {
         let sem = SemanticBuilder::new().build(&ret.program).semantic;
         let scoping = sem.scoping();
         model.has_decorators = sem.nodes().iter().any(|n| matches!(n.kind(), AstKind::Decorator(_)));
-        let refs = |id: &BindingIdentifier| -> (usize, usize) {
-            let Some(sym) = id.symbol_id.get() else { return (1, 0) };
-            let (mut value, mut ty) = (0, 0);
+        let has_decorators = model.has_decorators;
+        let refs = |id: &BindingIdentifier| -> (usize, usize, usize) {
+            let Some(sym) = id.symbol_id.get() else { return (1, 0, 0) };
+            let (mut value, mut ty, mut decorated) = (0, 0, 0);
             for r in scoping.get_resolved_references(sym) {
-                if r.flags().is_value() { value += 1 } else { ty += 1 }
+                if r.flags().is_value() {
+                    value += 1;
+                    continue;
+                }
+                ty += 1;
+                if has_decorators && sem.nodes().ancestor_kinds(r.node_id()).any(|k| matches!(k, AstKind::Class(c) if uses_decorators(c))) {
+                    decorated += 1;
+                }
             }
-            (value, ty)
+            (value, ty, decorated)
         };
         for stmt in &ret.program.body {
             let Statement::ImportDeclaration(d) = stmt else { continue };
@@ -149,7 +161,7 @@ impl FileModel {
                     ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => (Imported::Default, &s.local, false, None),
                     ImportDeclarationSpecifier::ImportNamespaceSpecifier(s) => (Imported::Namespace, &s.local, false, None),
                 };
-                let (value_refs, type_refs) = refs(local);
+                let (value_refs, type_refs, decorated_refs) = refs(local);
                 names.push(ImportName {
                     imported,
                     local: local.name.to_string(),
@@ -158,6 +170,7 @@ impl FileModel {
                     type_modifier,
                     value_refs,
                     type_refs,
+                    decorated_refs,
                 });
             }
             model.imports.push(ImportDecl {
@@ -171,6 +184,18 @@ impl FileModel {
         }
         model
     }
+}
+
+/// Whether the class, a member of it or a parameter of one carries a decorator.
+fn uses_decorators(c: &Class) -> bool {
+    let params = |f: &Function| f.params.items.iter().any(|p| !p.decorators.is_empty());
+    !c.decorators.is_empty()
+        || c.body.body.iter().any(|e| match e {
+            ClassElement::MethodDefinition(m) => !m.decorators.is_empty() || params(&m.value),
+            ClassElement::PropertyDefinition(p) => !p.decorators.is_empty(),
+            ClassElement::AccessorProperty(p) => !p.decorators.is_empty(),
+            _ => false,
+        })
 }
 
 #[cfg(test)]

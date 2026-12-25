@@ -9,6 +9,8 @@
 //! checks run; if one fails, the first change that breaks it is found by
 //! bisection, undone and never proposed again.
 
+pub mod barrel;
+pub mod exports;
 pub mod model;
 pub mod type_only;
 pub mod verify;
@@ -54,7 +56,7 @@ impl Ctx<'_> {
 type Strategy = fn(&Ctx) -> Vec<Candidate>;
 
 /// Cheapest and safest first.
-const STRATEGIES: &[(&str, Strategy)] = &[(type_only::KIND, type_only::propose)];
+const STRATEGIES: &[(&str, Strategy)] = &[(type_only::KIND, type_only::propose), (barrel::KIND, barrel::propose)];
 
 pub struct Options {
     pub path: PathBuf,
@@ -115,6 +117,8 @@ struct State {
     keys: BTreeSet<(String, String, String)>,
     /// The cycle groups, as module ids.
     groups: Vec<BTreeSet<String>>,
+    /// Imports that resolve to nothing: a rewrite must not add one.
+    unresolved: usize,
 }
 
 impl State {
@@ -138,6 +142,7 @@ impl State {
                     .count(),
             },
             groups: g.cycles.iter().map(|c| c.iter().map(|&m| g.modules[m].id.clone()).collect()).collect(),
+            unresolved: g.edges.iter().filter(|e| g.modules[e.to].kind == crate::graph::ModuleKind::Unresolved).count(),
             keys,
         }
     }
@@ -145,6 +150,7 @@ impl State {
     /// Nothing got worse and something got better.
     fn improves_on(&self, before: &State) -> bool {
         self.keys.is_subset(&before.keys)
+            && self.unresolved <= before.unresolved
             && self.metrics.circular_edges <= before.metrics.circular_edges
             && (self.metrics.circular_edges < before.metrics.circular_edges || self.keys.len() < before.keys.len())
     }

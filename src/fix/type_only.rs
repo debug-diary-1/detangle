@@ -5,7 +5,7 @@
 
 use oxc_span::Span;
 
-use super::model::{Edit, FileModel, ImportDecl, Imported, apply_edits, is_typescript};
+use super::model::{Edit, FileModel, ImportDecl, ImportName, Imported, apply_edits, is_typescript};
 use super::{Candidate, Ctx};
 
 pub const KIND: &str = "type-only";
@@ -24,7 +24,7 @@ pub fn propose(ctx: &Ctx) -> Vec<Candidate> {
         }
         let Some(source) = ctx.read(&path) else { continue };
         let model = FileModel::parse(&path, &source);
-        if model.parse_errors > 0 || model.has_decorators {
+        if model.parse_errors > 0 {
             continue;
         }
         let specifiers: Vec<&str> = edge.imports().into_iter().filter(|(_, f)| !f.type_only).map(|(s, _)| s).collect();
@@ -49,13 +49,18 @@ pub fn propose(ctx: &Ctx) -> Vec<Candidate> {
     out
 }
 
+/// Whether the file uses the name, and only as a type. An unused name is
+/// left alone: it may be a JSX factory or kept for its module's side
+/// effects. So is a type annotation inside a class with decorators: with
+/// `emitDecoratorMetadata` the compiler emits it as a value
+/// (`design:paramtypes`), and an `import type` would turn it into `Object`.
+pub fn used_as_type_only(n: &ImportName) -> bool {
+    n.value_refs == 0 && n.type_refs > 0 && n.decorated_refs == 0
+}
+
 /// Whether every name the declaration binds is used, and only as a type.
-/// An unused name is left alone: it may be a JSX factory or kept for its
-/// module's side effects.
 fn convertible(d: &ImportDecl) -> bool {
-    !d.bare
-        && !d.names.is_empty()
-        && d.names.iter().all(|n| n.inline_type || (n.value_refs == 0 && n.type_refs > 0))
+    !d.bare && !d.names.is_empty() && d.names.iter().all(|n| n.inline_type || used_as_type_only(n))
 }
 
 fn rewrite(d: &ImportDecl, source: &str) -> Vec<Edit> {

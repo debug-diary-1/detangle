@@ -1796,3 +1796,151 @@ fn fix_refuses_to_run_without_checks_or_on_a_failing_baseline() {
     assert!(err.contains("fails before any change"), "{err}");
     assert_eq!(std::fs::read_to_string(dir.join("src/a.ts")).unwrap(), TYPE_CYCLE[0].1);
 }
+
+/// Like `fix_project`, with files in any directory.
+fn fix_tree(name: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
+    let dir = fix_project(name, &[]);
+    for (path, contents) in files {
+        let p = dir.join(path);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, contents).unwrap();
+    }
+    dir
+}
+
+fn read(dir: &std::path::Path, path: &str) -> String {
+    std::fs::read_to_string(dir.join(path)).unwrap()
+}
+
+const NO_CHECKS: &[&str] = &["--no-typecheck", "--no-test"];
+
+#[test]
+fn fix_imports_past_an_index_file() {
+    let dir = fix_tree("barrel", &[
+        ("src/index.ts", "export * from './a';\nexport { b as bee, default as Cee } from './b';\nexport * as deep from './deep/index';\n"),
+        ("src/a.ts", "import { bee, Cee, deep } from './index';\nexport const a = () => [bee, Cee, deep];\n"),
+        ("src/b.ts", "export const b = 1;\nexport default class C {}\n"),
+        ("src/deep/index.ts", "export const d = 1;\n"),
+    ]);
+    let (r, err, code) = fix_run(&dir, NO_CHECKS);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(r["before"]["cycle_groups"], 1);
+    assert_eq!(r["after"]["cycle_groups"], 0, "{r}");
+    assert_eq!(r["changes"][0]["kind"], "direct-import");
+    assert_eq!(
+        read(&dir, "src/a.ts"),
+        "import Cee, { b as bee } from './b';\nimport * as deep from './deep/index';\nexport const a = () => [bee, Cee, deep];\n"
+    );
+}
+
+#[test]
+fn fix_takes_an_index_file_out_of_a_cycle_all_importers_at_once() {
+    // a and b reach each other through the index file; neither going direct
+    // alone removes an import from the cycle, both together leave a → b.
+    let dir = fix_tree("barrel-group", &[
+        ("src/index.ts", "export * from './a';\nexport * from './b';\nexport * from './c';\n"),
+        ("src/a.ts", "import {b} from './index';\nexport const a = () => b;\n"),
+        ("src/b.ts", "import {c} from './index';\nexport const b = () => c;\n"),
+        ("src/c.ts", "import type { T } from './index';\nimport {a} from './index';\nexport const c = (): T => a;\nexport type U = 1;\n"),
+        ("src/t.ts", "export type T = unknown;\n"),
+    ]);
+    std::fs::write(dir.join("src/index.ts"), read(&dir, "src/index.ts") + "export * from './t';\n").unwrap();
+    let (r, err, code) = fix_run(&dir, NO_CHECKS);
+    assert_eq!(code, 0, "{err}");
+    // The real cycle a → b → c → a is what is left.
+    assert_eq!(r["after"]["modules_in_cycles"], 3, "{r}");
+    assert_eq!(read(&dir, "src/a.ts"), "import {b} from './b';\nexport const a = () => b;\n");
+    assert_eq!(read(&dir, "src/c.ts"), "import type { T } from './t';\nimport {a} from './a';\nexport const c = (): T => a;\nexport type U = 1;\n");
+}
+
+#[test]
+fn fix_writes_the_new_import_the_way_the_file_writes_imports() {
+    let dir = fix_tree("barrel-style", &[
+        ("src/lib/index.ts", "export * from \"./one.js\";\r\nexport { two, type Two } from \"./two.js\";\r\n"),
+        ("src/lib/one.ts", "import { helper } from \"../helper.js\";\r\nimport { two, Two, type Two as Deux } from \"./index.js\";\r\nexport const one = (t: Two, d: Deux) => [two, helper, t, d];\r\n"),
+        ("src/lib/two.ts", "export const two = 2;\r\nexport type Two = 2;\r\n"),
+        ("src/helper.ts", "export const helper = 0;\r\n"),
+    ]);
+    let (r, err, code) = fix_run(&dir, NO_CHECKS);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(r["after"]["cycle_groups"], 0, "{r}");
+    assert_eq!(
+        read(&dir, "src/lib/one.ts"),
+        "import { helper } from \"../helper.js\";\r\nimport { two, Two, type Two as Deux } from \"./two.js\";\r\nexport const one = (t: Two, d: Deux) => [two, helper, t, d];\r\n"
+    );
+}
+
+#[test]
+fn fix_adds_names_to_an_import_the_file_already_has() {
+    let dir = fix_tree("barrel-merge", &[
+        ("src/index.ts", "export * from './a';\nexport * from './b';\nexport * from './types';\n"),
+        ("src/a.ts", "import { b1 } from './b';\nimport { b2, T } from './index';\nexport const a = (t: T) => [b1, b2, t];\n"),
+        ("src/b.ts", "export const b1 = 1;\nexport const b2 = 2;\n"),
+        ("src/types.ts", "export type T = 1;\n"),
+    ]);
+    let (r, err, code) = fix_run(&dir, NO_CHECKS);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(r["after"]["cycle_groups"], 0, "{r}");
+    // T is only a type in a.ts: its import says so, and costs nothing at run time.
+    assert_eq!(read(&dir, "src/a.ts"), "import { b1, b2 } from './b';\nimport type { T } from './types';\nexport const a = (t: T) => [b1, b2, t];\n");
+}
+
+#[test]
+fn fix_keeps_a_path_alias_and_re_exports() {
+    let dir = fix_tree("barrel-alias", &[
+        ("tsconfig.json", r#"{"compilerOptions":{"baseUrl":".","paths":{"@/*":["src/*"]}}}"#),
+        ("src/ui/index.ts", "export { Button } from './Button';\nexport { Card } from './Card';\n"),
+        ("src/ui/Button.tsx", "import { Card } from '@/ui';\nexport { theme } from '@/theme/colors';\nexport const Button = () => Card;\n"),
+        ("src/ui/Card.tsx", "export const Card = 1;\n"),
+        ("src/theme/colors.ts", "export const theme = 1;\n"),
+        ("src/pub.ts", "export { Card as PublicCard } from './ui';\nimport { Button } from './ui/Button';\nexport const x = Button;\n"),
+        ("src/ui/extra.ts", "import { x } from '../pub';\nexport const extra = x;\n"),
+    ]);
+    std::fs::write(dir.join("src/ui/index.ts"), read(&dir, "src/ui/index.ts") + "export * from './extra';\n").unwrap();
+    let (r, err, code) = fix_run(&dir, NO_CHECKS);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(r["after"]["cycle_groups"], 0, "{r}");
+    assert!(read(&dir, "src/ui/Button.tsx").starts_with("import { Card } from '@/ui/Card';\n"), "{}", read(&dir, "src/ui/Button.tsx"));
+    assert!(read(&dir, "src/pub.ts").starts_with("export { Card as PublicCard } from './ui/Card';\n"), "{}", read(&dir, "src/pub.ts"));
+}
+
+#[test]
+fn fix_leaves_imports_it_cannot_take_past_an_index_file_safely() {
+    let cases: &[(&str, &str, &str)] = &[
+        // (name, the index file, the importer)
+        ("effect", "import './setup';\nexport * from './b';\n", "import { b } from './index';\nexport const a = b;\n"),
+        ("code", "export * from './b';\nconsole.log('loaded');\n", "import { b } from './index';\nexport const a = b;\n"),
+        ("namespace", "export * from './b';\n", "import * as all from './index';\nexport const a = all.b;\n"),
+        ("bare", "export * from './b';\n", "import './index';\nimport { b } from './index';\nexport const a = b;\n"),
+        ("suppressed", "export * from './b';\n", "// @ts-ignore\nimport { b } from './index';\nexport const a = b;\n"),
+        ("comment", "export * from './b';\n", "import { /* the one */ b } from './index';\nexport const a = b;\n"),
+        ("dynamic", "export * from './b';\n", "import { b } from './index';\nexport const a = () => import('./index').then(() => b);\n"),
+        ("own", "export * from './b';\nexport const own = 1;\n", "import { own } from './index';\nexport const a = own;\n"),
+    ];
+    for (name, index, importer) in cases {
+        let dir = fix_tree(&format!("barrel-no-{name}"), &[
+            ("src/index.ts", &format!("export * from './a';\n{index}")),
+            ("src/a.ts", importer),
+            ("src/b.ts", "export const b = 1;\n"),
+            ("src/setup.ts", "export {};\n"),
+        ]);
+        let (r, err, code) = fix_run(&dir, NO_CHECKS);
+        assert_eq!(code, 0, "{name}: {err}");
+        assert_eq!(read(&dir, "src/a.ts"), *importer, "{name}: {r}");
+    }
+}
+
+#[test]
+fn fix_never_reaches_into_another_package() {
+    let dir = fix_tree("barrel-package", &[
+        ("packages/one/package.json", r#"{"name":"one"}"#),
+        ("packages/one/src/a.ts", "import { b } from '../../two/src/index';\nexport const a = b;\n"),
+        ("packages/two/package.json", r#"{"name":"two"}"#),
+        ("packages/two/src/index.ts", "export * from './b';\nexport * from '../../one/src/a';\n"),
+        ("packages/two/src/b.ts", "export const b = 1;\n"),
+    ]);
+    let (r, err, code) = fix_run(&dir, NO_CHECKS);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(r["after"]["cycle_groups"], 1, "{r}");
+    assert_eq!(read(&dir, "packages/one/src/a.ts"), "import { b } from '../../two/src/index';\nexport const a = b;\n");
+}
