@@ -225,6 +225,22 @@ impl<'s> Layout<'s> {
         if line.trim().is_empty() { line } else { "" }
     }
 
+    /// Whether the file's one-line imports and exports are written `{a}`
+    /// rather than `{ a }`.
+    fn tight_braces(&self) -> bool {
+        let (mut tight, mut spaced) = (0, 0);
+        for line in self.source.lines().filter(|l| l.starts_with("import ") || l.starts_with("export ")) {
+            if let Some(i) = line.find('{').filter(|_| line.contains('}')) {
+                match line[i + 1..].chars().next() {
+                    Some(' ') => spaced += 1,
+                    Some('}') | None => {}
+                    Some(_) => tight += 1,
+                }
+            }
+        }
+        tight > spaced
+    }
+
     /// The line above the statement, when it is a comment that binds to it.
     fn suppressed(&self, span: Span) -> bool {
         let start = self.line_start(span.start);
@@ -244,19 +260,22 @@ struct Format<'a> {
     unit: &'a str,
     /// What goes inside the braces: a space for `{ a }`, nothing for `{a}`.
     pad: &'a str,
+    /// A comma after the last name of a statement that spans lines.
+    trailing_comma: bool,
     nl: &'a str,
 }
 
 /// One statement, on one line if it fits and one name a line if not.
 fn statement(head: &str, names: &[String], tail: &str, f: &Format) -> String {
-    let Format { indent, unit, pad, nl } = *f;
+    let Format { indent, unit, pad, trailing_comma, nl } = *f;
     let one = format!("{head}{{{pad}{}{pad}}}{tail}", names.join(", "));
     if indent.len() + one.len() <= 80 || names.len() < 2 {
         return one;
     }
     let mut s = format!("{head}{{{nl}");
-    for n in names {
-        s.push_str(&format!("{indent}{unit}{n},{nl}"));
+    for (i, n) in names.iter().enumerate() {
+        let comma = if trailing_comma || i + 1 < names.len() { "," } else { "" };
+        s.push_str(&format!("{indent}{unit}{n}{comma}{nl}"));
     }
     s.push_str(&format!("{indent}}}{tail}"));
     s
@@ -487,9 +506,12 @@ impl Rewriter<'_, '_> {
                 .map(|l| &l[..l.len() - l.trim_start().len()])
                 .filter(|u| u.len() > indent.len())
                 .map_or("  ", |u| &u[indent.len()..]);
-            // `{a}` or `{ a }`: as the statement has it.
-            let tight = text.contains('{') && !text.contains("{ ") && !text.contains("{\n") && !text.contains("{\r");
-            let format = Format { indent, unit, pad: if tight { "" } else { " " }, nl: layout.newline };
+            // `{a}` or `{ a }`, a comma after the last name or none: as the
+            // statement has it, or (when it can't tell) the file's others.
+            let multiline = text.contains('\n');
+            let tight = if multiline || !text.contains('{') { layout.tight_braces() } else { !text.contains("{ ") };
+            let trailing_comma = !multiline || text[..text.rfind('}').unwrap_or(text.len())].trim_end().ends_with(',');
+            let format = Format { indent, unit, pad: if tight { "" } else { " " }, trailing_comma, nl: layout.newline };
             let mut statements: Vec<String> = vec![];
             for (target, pieces) in &split.groups {
                 let spec = match target {
@@ -777,10 +799,12 @@ mod tests {
     #[test]
     fn long_statements_break_one_name_a_line() {
         let names: Vec<String> = ["alpha", "beta"].iter().map(|s| s.to_string()).collect();
-        let f = Format { indent: "", unit: "  ", pad: " ", nl: "\n" };
+        let f = Format { indent: "", unit: "  ", pad: " ", trailing_comma: true, nl: "\n" };
         assert_eq!(statement("import ", &names, " from './x'", &f), "import { alpha, beta } from './x'");
         assert_eq!(statement("import ", &names, " from './x'", &Format { pad: "", ..f }), "import {alpha, beta} from './x'");
         let long = " from './a/very/long/path/that/goes/on/and/on/and/on/until/the/line/is/too/long'";
         assert_eq!(statement("import ", &names, long, &f), format!("import {{\n  alpha,\n  beta,\n}}{long}"));
+        let bare = Format { trailing_comma: false, unit: "\t", ..f };
+        assert_eq!(statement("import ", &names, long, &bare), format!("import {{\n\talpha,\n\tbeta\n}}{long}"));
     }
 }

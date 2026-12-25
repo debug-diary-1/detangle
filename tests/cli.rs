@@ -2029,3 +2029,23 @@ fn fix_imports_what_an_index_file_takes_from_another_package_by_its_name() {
     // Never `../../kit/src/helper`: the other package is named the way the index file names it.
     assert_eq!(read(&dir, "packages/app/src/a.ts"), "import { helper } from 'kit';\nimport pad from 'left-pad';\nexport const a = pad(helper);\n");
 }
+
+#[test]
+fn fix_formats_a_split_import_like_the_statement_it_replaces() {
+    // Tabs, no space inside the braces, no comma after the last name.
+    let a = "import {zero} from './zero'\nimport {\n\tb,\n\tfirstOfManyFromTheSameModule,\n\tsecondOfManyFromTheSameModule,\n\tthirdOfManyFromTheSameModule\n} from './index'\nexport const a = [zero, b, firstOfManyFromTheSameModule, secondOfManyFromTheSameModule, thirdOfManyFromTheSameModule]\n";
+    let dir = fix_tree("barrel-format", &[
+        ("src/index.ts", "export * from './a'\nexport * from './b'\nexport * from './many'\n"),
+        ("src/a.ts", a),
+        ("src/b.ts", "export const b = 1\n"),
+        ("src/zero.ts", "export const zero = 0\n"),
+        ("src/many.ts", "export const firstOfManyFromTheSameModule = 1\nexport const secondOfManyFromTheSameModule = 2\nexport const thirdOfManyFromTheSameModule = 3\n"),
+    ]);
+    let (r, err, code) = fix_run(&dir, NO_CHECKS);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(r["after"]["cycle_groups"], 0, "{r}");
+    assert_eq!(
+        read(&dir, "src/a.ts"),
+        "import {zero} from './zero'\nimport {b} from './b'\nimport {\n\tfirstOfManyFromTheSameModule,\n\tsecondOfManyFromTheSameModule,\n\tthirdOfManyFromTheSameModule\n} from './many'\nexport const a = [zero, b, firstOfManyFromTheSameModule, secondOfManyFromTheSameModule, thirdOfManyFromTheSameModule]\n"
+    );
+}
