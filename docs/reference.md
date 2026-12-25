@@ -408,7 +408,7 @@ What the rewrites leave alone:
 - A type annotation inside a class that uses decorators. With `emitDecoratorMetadata` the compiler emits it as a value, and dependency injection reads it.
 - Projects whose tsconfig keeps unused imports (`importsNotUsedAsValues`, `preserveValueImports`): there the import still loads the module.
 - `.vue` and `.svelte` files, declaration files, and files that don't parse.
-- `direct-import` never crosses a package: the importing file, the index file and the defining module share their nearest `package.json`. It only passes over a module that does nothing but import, re-export and declare types, and it skips an import with a comment inside it or a suppression (`@ts-ignore`, `eslint-disable`, …) on it.
+- `direct-import` never reaches into another package: the importing file, the index file and the defining module share their nearest `package.json`. What the index file itself takes from another package (`export * from '@scope/utils'`) is imported the same way, by that name. It only passes over a module that loads without doing anything: imports, re-exports, types, functions, classes and variables set to plain values, with no call, no assignment and no side-effect import. It skips an import with a comment inside it or a suppression (`@ts-ignore`, `eslint-disable`, …) on it.
 
 The new import is written the way the file writes its imports: quotes, semicolons, `{a}` or `{ a }`, line endings, `./x`, `./x.js` or `./x.ts`, `./dir` or `./dir/index`, and a path alias (`@/ui` → `@/ui/Button`) when other imports show the prefix stands for a directory. Names for a module the file already imports join that import.
 
@@ -438,6 +438,8 @@ The JSON report:
 | `checks` | Per check: `name` (`typecheck` or `test`), `command`, `runs` and `baseline_ms` (its time on the untouched code) |
 | `changes` | Per rewrite: `kind`, `summary`, `files`, `status` (`kept`, `proposed` in a dry run, or `rejected`) and, when rejected, the `reason`: the graph didn't improve, or the end of the failing check's output |
 | `diff` | Unified diff of everything kept (in a dry run: proposed) |
+
+An index file in a cycle is taken out of it in one step, all its importers at once, when that leaves fewer imports in cycles; otherwise each importer is tried on its own. When the modules behind the index file import each other for real, going direct would only trade one import through the index file for several between them, and nothing is changed.
 
 `fix` exits 0 when it ran, whether or not cycles remain; run `detangle check` afterwards for the verdict. Run it on a clean working tree: it edits files in place, also during `--dry-run` (which puts them back), and `git diff` is the review.
 
