@@ -1944,3 +1944,39 @@ fn fix_never_reaches_into_another_package() {
     assert_eq!(r["after"]["cycle_groups"], 1, "{r}");
     assert_eq!(read(&dir, "packages/one/src/a.ts"), "import { b } from '../../two/src/index';\nexport const a = b;\n");
 }
+
+#[test]
+fn fix_marks_a_re_export_of_types_type_only() {
+    let dir = fix_tree("type-reexport", &[
+        ("src/index.ts", "export { T, type U } from './types';\nexport { value, V } from './mixed';\nexport * from './a';\n"),
+        ("src/types.ts", "import { a } from './index';\nexport interface T { n: number }\nexport type U = typeof a;\n"),
+        ("src/mixed.ts", "import { a } from './index';\nexport const value = a;\nexport type V = 1;\n"),
+        ("src/a.ts", "export const a = 1;\n"),
+    ]);
+    let (r, err, code) = fix_run(&dir, &["--no-typecheck", "--no-test", "--only", "type-only"]);
+    assert_eq!(code, 0, "{err}");
+    // types.ts leaves the cycle; mixed.ts passes a value on and stays.
+    assert_eq!(r["after"]["modules_in_cycles"], 2, "{r}");
+    assert_eq!(
+        read(&dir, "src/index.ts"),
+        "export type { T, U } from './types';\nexport { value, V } from './mixed';\nexport * from './a';\n"
+    );
+}
+
+#[test]
+fn fix_keeps_a_value_import_for_types_a_decorated_class_names() {
+    // With emitDecoratorMetadata the constructor's parameter type is emitted
+    // as a value: `import type` would turn the injected class into Object.
+    let service = "import { Dep } from './dep';\nimport { Opts } from './dep';\n@Injectable()\nexport class Service {\n  constructor(private dep: Dep) {}\n}\nexport function plain(o: Opts) { return o; }\ndeclare const Injectable: any;\n";
+    let dir = fix_tree("decorators", &[
+        ("src/service.ts", service),
+        ("src/dep.ts", "import { Service } from './service';\nexport class Dep { s?: Service }\nexport interface Opts { s: Service }\nexport const make = () => new Service(new Dep());\n"),
+        ("src/other.ts", "import { Dep } from './dep2';\ndeclare const Log: any;\nexport class Plain { run(d: Dep) { return d; } }\nexport class Marked { @Log() m() {} }\n"),
+        ("src/dep2.ts", "import { Plain } from './other';\nexport class Dep { p = Plain }\n"),
+    ]);
+    let (r, err, code) = fix_run(&dir, NO_CHECKS);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(read(&dir, "src/service.ts"), service, "{r}");
+    // A decorator elsewhere in the file doesn't make every annotation a value.
+    assert!(read(&dir, "src/other.ts").starts_with("import type { Dep } from './dep2';\n"), "{r}");
+}

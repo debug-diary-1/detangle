@@ -1,10 +1,12 @@
 //! Marks an import `import type` when the importing file only uses the
-//! imported names as types. TypeScript already erases such an import at
-//! compile time; saying so in the syntax takes the edge out of the runtime
-//! graph without changing what runs.
+//! imported names as types, and a re-export `export type` when the names
+//! are types where they are declared. TypeScript already erases such an
+//! import at compile time; saying so in the syntax takes the edge out of the
+//! runtime graph without changing what runs.
 
 use oxc_span::Span;
 
+use super::exports::{Exports, ModuleExports, ReexportDecl, Source};
 use super::model::{Edit, FileModel, ImportDecl, ImportName, Imported, apply_edits, is_typescript};
 use super::{Candidate, Ctx};
 
@@ -12,6 +14,8 @@ pub const KIND: &str = "type-only";
 
 pub fn propose(ctx: &Ctx) -> Vec<Candidate> {
     let g = ctx.graph;
+    let mut exports = Exports::new(g);
+    let star_syntax = typescript_major(&g.root).is_some_and(|v| v >= 5);
     let mut out = vec![];
     for &e in &ctx.targets {
         let edge = &g.edges[e];
@@ -31,22 +35,80 @@ pub fn propose(ctx: &Ctx) -> Vec<Candidate> {
         let decls: Vec<&ImportDecl> =
             model.imports.iter().filter(|d| !d.type_only && specifiers.contains(&d.specifier.as_str())).collect();
         // Every value import of the target has to become type-only, or the
-        // edge stays; anything else behind the edge (a require, a re-export,
-        // a dynamic import) is found out when the graph is rebuilt.
-        if decls.is_empty() || !decls.iter().all(|d| convertible(d)) {
+        // edge stays; anything else behind the edge (a require, a dynamic
+        // import) is found out when the graph is rebuilt.
+        if !decls.iter().all(|d| convertible(d)) {
             continue;
         }
-        let edits: Vec<Edit> = decls.iter().flat_map(|d| rewrite(d, &source)).collect();
+        let mut edits: Vec<Edit> = decls.iter().flat_map(|d| rewrite(d, &source)).collect();
+        let mut passed_on = false;
+        if edge.flags.reexport {
+            // What the file passes on from the target: types there, or not.
+            let own = ModuleExports::parse(&path, &source);
+            let Some(package) = exports.package_of(edge.to) else { continue };
+            let reexports: Vec<&ReexportDecl> =
+                own.reexports.iter().filter(|d| !d.type_only && specifiers.contains(&d.specifier.as_str())).collect();
+            let all_types = reexports.iter().all(|d| {
+                !d.names.is_empty()
+                    && d.names.iter().all(|n| {
+                        let name = if n.imported == "default" { Imported::Default } else { Imported::Named(n.imported.clone()) };
+                        n.inline_type || exports.origin(edge.to, &name, &package).is_some_and(|o| o.type_only)
+                    })
+            });
+            let stars: Vec<_> =
+                own.star_decls.iter().filter(|(_, s, ty, _)| !ty && specifiers.contains(&s.as_str())).collect();
+            if !all_types || (!stars.is_empty() && !(star_syntax && only_types(&mut exports, edge.to, &package, 0))) {
+                continue;
+            }
+            passed_on = !reexports.is_empty() || !stars.is_empty();
+            for d in reexports {
+                edits.push(Edit::insert(d.span.start + "export".len() as u32, " type"));
+                edits.extend(d.names.iter().filter_map(|n| n.type_modifier).map(|m| Edit::new(m, "")));
+            }
+            edits.extend(stars.iter().map(|(span, ..)| Edit::insert(span.start + "export".len() as u32, " type")));
+        }
+        if edits.is_empty() {
+            continue;
+        }
         let Some(text) = apply_edits(&source, edits) else { continue };
         let (from, to) = (&g.modules[edge.from].id, &g.modules[edge.to].id);
+        let what = match (decls.is_empty(), passed_on) {
+            (false, false) => format!("import {to} as types only"),
+            (true, _) => format!("re-export {to} as types only"),
+            (false, true) => format!("import and re-export {to} as types only"),
+        };
         out.push(Candidate {
             kind: KIND,
             key: format!("{KIND}:{from}:{to}"),
-            summary: format!("{from}: import {to} as types only"),
+            summary: format!("{from}: {what}"),
             writes: vec![(path, Some(text))],
         });
     }
     out
+}
+
+/// The major version of the project's TypeScript (`export type *` needs 5).
+fn typescript_major(root: &std::path::Path) -> Option<u32> {
+    let dir = root.ancestors().find(|d| d.join("node_modules/typescript/package.json").is_file())?;
+    let text = std::fs::read_to_string(dir.join("node_modules/typescript/package.json")).ok()?;
+    let json: serde_json::Value = serde_json::from_str(&text).ok()?;
+    json.get("version")?.as_str()?.split('.').next()?.parse().ok()
+}
+
+/// Whether everything the module exports is a type.
+fn only_types(exports: &mut Exports, module: usize, package: &std::path::Path, depth: usize) -> bool {
+    let Some(m) = exports.of(module) else { return false };
+    if m.opaque || depth > 16 || (m.named.is_empty() && m.stars.is_empty()) {
+        return false;
+    }
+    m.named.iter().filter(|(name, _)| *name != "default").all(|(name, e)| {
+        e.type_only
+            || (e.source != Source::Local && exports.origin(module, &Imported::Named(name.clone()), package).is_some_and(|o| o.type_only))
+    }) && m.stars.iter().all(|(specifier, ty)| {
+        *ty || exports.resolve(module, specifier).is_some_and(|next| {
+            exports.package_of(next).as_deref() == Some(package) && only_types(exports, next, package, depth + 1)
+        })
+    })
 }
 
 /// Whether the file uses the name, and only as a type. An unused name is

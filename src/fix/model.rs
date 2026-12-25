@@ -129,9 +129,9 @@ impl FileModel {
             model.parse_errors = model.parse_errors.max(1);
             return model;
         }
-        let sem = SemanticBuilder::new().build(&ret.program).semantic;
+        let sem = SemanticBuilder::new().with_build_nodes(true).build(&ret.program).semantic;
         let scoping = sem.scoping();
-        model.has_decorators = sem.nodes().iter().any(|n| matches!(n.kind(), AstKind::Decorator(_)));
+        model.has_decorators = sem.nodes().iter().any(|n| matches!(n.kind(), AstKind::Class(c) if uses_decorators(c)));
         let has_decorators = model.has_decorators;
         let refs = |id: &BindingIdentifier| -> (usize, usize, usize) {
             let Some(sym) = id.symbol_id.get() else { return (1, 0, 0) };
@@ -218,6 +218,17 @@ mod tests {
         assert_eq!(n[2].value_refs, 1, "C is read");
         assert!(n[3].inline_type && n[3].type_modifier.is_some());
         assert!(m.imports[1].names[0].value_refs > 0, "a re-exported binding may be a value");
+    }
+
+    #[test]
+    fn tells_annotations_inside_a_class_with_decorators() {
+        let m = model(
+            "import { A, B, C } from './b';\n@dec class X { constructor(a: A) {} }\nclass Y { m(@inject() b: B) {} }\nclass Z { m(c: C) {} }\nlet c: A;",
+        );
+        let n = &m.imports[0].names;
+        assert_eq!((n[0].type_refs, n[0].decorated_refs), (2, 1));
+        assert_eq!((n[1].type_refs, n[1].decorated_refs), (1, 1));
+        assert_eq!((n[2].type_refs, n[2].decorated_refs), (1, 0));
     }
 
     #[test]
