@@ -477,29 +477,55 @@ impl Rewriter<'_, '_> {
                         !rewritten.contains(&d.span)
                             && d.type_only == all_type
                             && !d.bare
-                            && d.names.iter().any(|n| matches!(n.imported, Imported::Named(_)))
+                            && !d.names.is_empty()
+                            && d.names.iter().all(|n| n.imported != Imported::Namespace)
                             && self.exports.resolve(from, &d.specifier) == Some(*t)
                             && !untouchable(d.span)
                             && matches!(source[d.source_span.end as usize..d.span.end as usize].trim(), "" | ";")
                     });
                     if let Some(host) = host {
-                        let last = host.names.iter().rfind(|n| matches!(n.imported, Imported::Named(_))).unwrap();
-                        let before = &source[..last.span.start as usize];
-                        let gap = &before[before.rfind([',', '{']).map_or(before.len(), |i| i + 1)..];
-                        let sep = if gap.contains('\n') { format!(",{gap}") } else { ", ".to_string() };
-                        let mut added = String::new();
-                        pieces.retain(|p| {
-                            let Imported::Named(name) = &p.imported else { return true };
-                            if host.names.iter().any(|n| n.local == p.local) {
-                                return true;
-                            }
+                        let taken = |p: &Piece| host.names.iter().any(|n| n.local == p.local);
+                        let named = |p: &Piece| {
+                            let Imported::Named(name) = &p.imported else { return None };
                             let ty = if p.inline_type && !host.type_only { "type " } else { "" };
-                            let text = if *name == p.local { format!("{ty}{name}") } else { format!("{ty}{name} as {}", p.local) };
-                            added.push_str(&format!("{sep}{text}"));
-                            false
-                        });
-                        if !added.is_empty() {
-                            extended.entry(last.span.end as usize).or_default().push_str(&added);
+                            Some(if *name == p.local { format!("{ty}{name}") } else { format!("{ty}{name} as {}", p.local) })
+                        };
+                        let host_default = host.names.iter().find(|n| n.imported == Imported::Default);
+                        match host.names.iter().rfind(|n| matches!(n.imported, Imported::Named(_))) {
+                            Some(last) => {
+                                // `import { a } from` → `import { a, b } from`
+                                let before = &source[..last.span.start as usize];
+                                let gap = &before[before.rfind([',', '{']).map_or(before.len(), |i| i + 1)..];
+                                let sep = if gap.contains('\n') { format!(",{gap}") } else { ", ".to_string() };
+                                let at = last.span.end as usize;
+                                pieces.retain(|p| match named(p).filter(|_| !taken(p)) {
+                                    Some(text) => {
+                                        extended.entry(at).or_default().push_str(&format!("{sep}{text}"));
+                                        false
+                                    }
+                                    None => true,
+                                });
+                                // `import { a } from` → `import D, { a } from`
+                                let brace = source[host.span.start as usize..last.span.start as usize].find('{');
+                                if let (None, false, Some(brace)) = (host_default, all_type, brace)
+                                    && let Some(i) = pieces.iter().position(|p| p.imported == Imported::Default && !taken(p))
+                                {
+                                    let d = pieces.remove(i);
+                                    extended.entry(host.span.start as usize + brace).or_default().push_str(&format!("{}, ", d.local));
+                                }
+                            }
+                            None => {
+                                // `import D from` → `import D, { a } from`
+                                let names: Vec<String> = pieces.iter().filter(|p| !taken(p)).filter_map(|p| named(p)).collect();
+                                if let (Some(d), false, false) = (host_default, all_type, names.is_empty()) {
+                                    pieces.retain(|p| taken(p) || named(p).is_none());
+                                    let pad = format.pad;
+                                    extended
+                                        .entry(d.span.end as usize)
+                                        .or_default()
+                                        .push_str(&format!(", {{{pad}{}{pad}}}", names.join(", ")));
+                                }
+                            }
                         }
                     }
                 }

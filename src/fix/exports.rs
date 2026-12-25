@@ -65,8 +65,10 @@ pub struct ModuleExports {
     /// The export list can't be known from the syntax (CommonJS, `export =`,
     /// a file that doesn't parse).
     pub opaque: bool,
-    /// Nothing runs when the module is loaded except loading what it
-    /// imports: it holds only imports, re-exports and type declarations.
+    /// Nothing anyone could miss happens when the module is loaded, except
+    /// loading what it imports: it holds only imports, re-exports, types,
+    /// functions, classes and variables set to plain values. No call, no
+    /// assignment, no side-effect import.
     pub pure: bool,
     /// Every `export { ... } from` statement, for rewriting.
     pub reexports: Vec<ReexportDecl>,
@@ -103,6 +105,76 @@ fn is_commonjs_export(e: &Expression) -> bool {
             }
             _ => return false,
         }
+    }
+}
+
+/// Whether evaluating the expression does nothing but produce a value: no
+/// call, no assignment, nothing that could run somebody's code.
+fn inert(e: &Expression) -> bool {
+    match e {
+        Expression::BooleanLiteral(_)
+        | Expression::NullLiteral(_)
+        | Expression::NumericLiteral(_)
+        | Expression::BigIntLiteral(_)
+        | Expression::RegExpLiteral(_)
+        | Expression::StringLiteral(_)
+        | Expression::Identifier(_)
+        | Expression::ArrowFunctionExpression(_)
+        | Expression::FunctionExpression(_) => true,
+        Expression::TemplateLiteral(t) => t.expressions.iter().all(inert),
+        Expression::ArrayExpression(a) => a.elements.iter().all(|el| match el {
+            ArrayExpressionElement::SpreadElement(_) => false,
+            ArrayExpressionElement::Elision(_) => true,
+            other => other.as_expression().is_some_and(inert),
+        }),
+        Expression::ObjectExpression(o) => o.properties.iter().all(|p| match p {
+            ObjectPropertyKind::ObjectProperty(p) => (!p.computed || p.key.as_expression().is_some_and(inert)) && inert(&p.value),
+            ObjectPropertyKind::SpreadProperty(_) => false,
+        }),
+        Expression::UnaryExpression(u) => !matches!(u.operator, UnaryOperator::Delete) && inert(&u.argument),
+        Expression::BinaryExpression(b) => inert(&b.left) && inert(&b.right),
+        Expression::LogicalExpression(b) => inert(&b.left) && inert(&b.right),
+        Expression::ConditionalExpression(c) => inert(&c.test) && inert(&c.consequent) && inert(&c.alternate),
+        Expression::ParenthesizedExpression(p) => inert(&p.expression),
+        Expression::TSAsExpression(t) => inert(&t.expression),
+        Expression::TSSatisfiesExpression(t) => inert(&t.expression),
+        Expression::TSNonNullExpression(t) => inert(&t.expression),
+        Expression::TSTypeAssertion(t) => inert(&t.expression),
+        Expression::ClassExpression(c) => inert_class(c),
+        _ => false,
+    }
+}
+
+/// A class whose definition runs no code: no decorator, no static
+/// initializer, nothing computed, and a plain name to extend.
+fn inert_class(c: &Class) -> bool {
+    c.decorators.is_empty()
+        && c.super_class.as_ref().is_none_or(|s| matches!(s, Expression::Identifier(_)))
+        && c.body.body.iter().all(|el| match el {
+            ClassElement::StaticBlock(_) => false,
+            ClassElement::MethodDefinition(m) => m.decorators.is_empty() && !m.computed,
+            ClassElement::PropertyDefinition(p) => {
+                p.decorators.is_empty() && !p.computed && (!p.r#static || p.value.as_ref().is_none_or(inert))
+            }
+            ClassElement::AccessorProperty(p) => {
+                p.decorators.is_empty() && !p.computed && (!p.r#static || p.value.as_ref().is_none_or(inert))
+            }
+            ClassElement::TSIndexSignature(_) => true,
+        })
+}
+
+/// A declaration that, when the module loads, does nothing anyone could
+/// miss: a type, a function, a class, a variable set to a plain value.
+fn inert_declaration(d: &Declaration) -> bool {
+    if d.is_type() || d.declare() {
+        return true;
+    }
+    match d {
+        Declaration::FunctionDeclaration(_) => true,
+        Declaration::ClassDeclaration(c) => inert_class(c),
+        Declaration::VariableDeclaration(v) => v.declarations.iter().all(|d| d.init.as_ref().is_none_or(inert)),
+        Declaration::TSEnumDeclaration(e) => e.body.members.iter().all(|m| m.initializer.as_ref().is_none_or(inert)),
+        _ => false,
     }
 }
 
@@ -203,7 +275,7 @@ impl ModuleExports {
                         });
                     } else if let Some(decl) = &d.declaration {
                         let ty = decl.is_type();
-                        if !ty && !decl.declare() {
+                        if !inert_declaration(decl) {
                             m.pure = false;
                         }
                         match decl {
@@ -253,7 +325,12 @@ impl ModuleExports {
                         }
                         None => {
                             let ty = matches!(d.declaration, ExportDefaultDeclarationKind::TSInterfaceDeclaration(_));
-                            if !ty {
+                            let inert = match &d.declaration {
+                                ExportDefaultDeclarationKind::FunctionDeclaration(_) => true,
+                                ExportDefaultDeclarationKind::ClassDeclaration(c) => inert_class(c),
+                                other => other.as_expression().is_some_and(inert),
+                            };
+                            if !ty && !inert {
                                 m.pure = false;
                             }
                             local(&mut m, "default", ty);
@@ -272,8 +349,7 @@ impl ModuleExports {
                     m.pure = false;
                 }
                 other => {
-                    let declared = other.as_declaration().is_some_and(|d| d.declare());
-                    if !declared {
+                    if !other.as_declaration().is_some_and(inert_declaration) {
                         m.pure = false;
                     }
                 }
@@ -475,7 +551,11 @@ mod tests {
     #[test]
     fn tells_local_declarations_and_purity() {
         let m = exports("export const { a, b: [c] } = o;\nexport function f() {}\nexport interface I {}\nexport class I {}\nexport type T = 1;");
-        assert!(!m.pure);
+        assert!(m.pure, "declarations that run nothing");
+        assert!(exports("import * as a from './a';\nexport const all = [a, { a, n: -1, s: `x` }];\nexport default class extends Base { static n = 1; m() { go(); } }\nenum E { A = 1 }").pure);
+        for code in ["export const x = make();", "export const x = [...xs];", "export class C { static x = make(); }", "@dec class C {}", "export class C extends mixin(B) {}", "export let x = a.b;", "x = 1;", "if (a) b();", "export default make();"] {
+            assert!(!exports(code).pure, "{code}");
+        }
         for n in ["a", "c", "f", "I", "T"] {
             assert_eq!(m.named[n].source, Source::Local, "{n}");
         }

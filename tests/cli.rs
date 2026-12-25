@@ -1875,14 +1875,20 @@ fn fix_adds_names_to_an_import_the_file_already_has() {
     let dir = fix_tree("barrel-merge", &[
         ("src/index.ts", "export * from './a';\nexport * from './b';\nexport * from './types';\n"),
         ("src/a.ts", "import { b1 } from './b';\nimport { b2, T } from './index';\nexport const a = (t: T) => [b1, b2, t];\n"),
-        ("src/b.ts", "export const b1 = 1;\nexport const b2 = 2;\n"),
+        ("src/b.ts", "export const b1 = 1;\nexport const b2 = 2;\nexport default 3;\n"),
         ("src/types.ts", "export type T = 1;\n"),
+        // A default import joins a named one, and the other way round.
+        ("src/sub/index.ts", "export * from './c';\nexport { default as B, b1 } from '../b';\nexport { default as E, e1 } from './e';\nexport * from './d';\n"),
+        ("src/sub/c.ts", "import {b2} from '../b';\nimport E from './e';\nimport {B, b1, e1} from './index';\nexport const c = [B, b1, b2, E, e1];\n"),
+        ("src/sub/d.ts", "import {c} from './c';\nexport const d = c;\n"),
+        ("src/sub/e.ts", "export const e1 = 1;\nexport default 2;\n"),
     ]);
     let (r, err, code) = fix_run(&dir, NO_CHECKS);
     assert_eq!(code, 0, "{err}");
     assert_eq!(r["after"]["cycle_groups"], 0, "{r}");
     // T is only a type in a.ts: its import says so, and costs nothing at run time.
     assert_eq!(read(&dir, "src/a.ts"), "import { b1, b2 } from './b';\nimport type { T } from './types';\nexport const a = (t: T) => [b1, b2, t];\n");
+    assert_eq!(read(&dir, "src/sub/c.ts"), "import B, {b2, b1} from '../b';\nimport E, {e1} from './e';\nexport const c = [B, b1, b2, E, e1];\n");
 }
 
 #[test]

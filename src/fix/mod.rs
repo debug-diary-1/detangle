@@ -260,7 +260,12 @@ impl Fixer {
                 } else {
                     self.put(&previous)?;
                     self.rejected.insert(c.key.clone());
-                    self.record(&c, "rejected", Some("the dependency graph didn't improve".into()));
+                    // A rewrite that leaves the graph exactly as it was is no
+                    // longer needed (an earlier one already took its import
+                    // out of the cycle): not worth a line in the report.
+                    if next.metrics != state.metrics || next.keys != state.keys {
+                        self.record(&c, "rejected", Some("the dependency graph didn't improve".into()));
+                    }
                 }
             }
             if !progress {
