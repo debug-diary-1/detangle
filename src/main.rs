@@ -158,6 +158,36 @@ enum Cmd {
         #[arg(short, long, value_enum, default_value_t = AffectedFormat::Text)]
         format: AffectedFormat,
     },
+    /// Remove import cycles and rule violations by rewriting the code; a
+    /// change is kept only if the project's type-check and tests still pass
+    Fix {
+        #[command(flatten)]
+        target: Target,
+        /// The project's type-check command (default: its package.json
+        /// script, else `tsc --noEmit` on the root tsconfig)
+        #[arg(long, value_name = "COMMAND", conflicts_with = "no_typecheck")]
+        typecheck: Option<String>,
+        /// Keep changes without a type-check
+        #[arg(long)]
+        no_typecheck: bool,
+        /// The project's test command (default: its package.json `test` script)
+        #[arg(long, value_name = "COMMAND", conflicts_with = "no_test")]
+        test: Option<String>,
+        /// Keep changes without running tests
+        #[arg(long)]
+        no_test: bool,
+        /// Show what would change; write nothing and run no checks
+        #[arg(long)]
+        dry_run: bool,
+        /// Only use these rewrites (e.g. type-only)
+        #[arg(long, value_name = "REWRITE")]
+        only: Vec<String>,
+        /// Print the diff of what was changed (or, with --dry-run, would be)
+        #[arg(long)]
+        diff: bool,
+        #[arg(short, long, value_enum, default_value_t = AffectedFormat::Text)]
+        format: AffectedFormat,
+    },
     /// Write a self-contained HTML report (violations, modules, cycles, folder graph)
     Report {
         #[command(flatten)]
@@ -432,6 +462,33 @@ fn run() -> Result<ExitCode> {
             let (errors, warnings, _) = report::totals(vs, &stale);
             let failing = errors > 0 || (strict && warnings > 0);
             return Ok(if failing { ExitCode::FAILURE } else { ExitCode::SUCCESS });
+        }
+        Cmd::Fix { target, typecheck, no_typecheck, test, no_test, dry_run, only, diff, format } => {
+            use detangle::fix::{self, verify::Wanted};
+            let wanted = |cmd: Option<String>, off: bool| match cmd {
+                Some(c) => Wanted::Command(c),
+                None if off => Wanted::Off,
+                None => Wanted::Auto,
+            };
+            let report = fix::run(&fix::Options {
+                path: target.path,
+                config: target.config,
+                mode: target.mode,
+                cache,
+                typecheck: wanted(typecheck, no_typecheck),
+                test: wanted(test, no_test),
+                dry_run,
+                only,
+            })?;
+            match format {
+                AffectedFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
+                AffectedFormat::Text => {
+                    if diff {
+                        print!("{}", report.diff);
+                    }
+                    print!("{}", fix::text(&report));
+                }
+            }
         }
         Cmd::Graph { target, format, collapse, focus, focus_depth, reaches, highlight, from, max_depth, externals, no_types, output } => {
             let a = analyze(&target.path, target.config.as_deref(), target.mode.as_deref(), &cache)?;

@@ -7,6 +7,7 @@
 pub mod aliases;
 pub mod config;
 pub mod dotenv;
+pub mod fix;
 pub mod graph;
 pub mod groups;
 pub mod live;

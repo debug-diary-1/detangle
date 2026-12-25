@@ -1713,3 +1713,86 @@ fn custom_conditions_are_per_tsconfig() {
     assert!(found.contains(&("ca/f.ts".into(), "pb/x".into())), "{found:?}");
     assert!(found.contains(&("cb/f.ts".into(), "pa/x".into())), "{found:?}");
 }
+
+/// A project in a temporary directory, for `fix` to rewrite.
+fn fix_project(name: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("detangle-fix-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("package.json"), r#"{"name":"fix-fixture","private":true}"#).unwrap();
+    for (path, contents) in files {
+        std::fs::write(dir.join(path), contents).unwrap();
+    }
+    dir
+}
+
+fn fix_run(dir: &std::path::Path, args: &[&str]) -> (serde_json::Value, String, i32) {
+    let out = Command::new(env!("CARGO_BIN_EXE_detangle"))
+        .arg("fix").args(args).args(["-f", "json"]).current_dir(dir).env("NO_COLOR", "1")
+        .env_remove("NODE_ENV").env_remove("BABEL_ENV").output().unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let json = serde_json::from_str(&stdout).unwrap_or(serde_json::Value::Null);
+    (json, String::from_utf8(out.stderr).unwrap(), out.status.code().unwrap())
+}
+
+const TYPE_CYCLE: &[(&str, &str)] = &[
+    ("src/a.ts", "import { B } from './b';\nexport interface A { b: B }\nexport const a = 1;\n"),
+    ("src/b.ts", "import { a } from './a';\nexport interface B { n: number }\nexport const b = a + 1;\n"),
+];
+
+#[test]
+fn fix_marks_an_import_type_only_and_removes_the_cycle() {
+    let dir = fix_project("type-only", TYPE_CYCLE);
+    let (r, err, code) = fix_run(&dir, &["--typecheck", "node -e 0", "--test", "node -e 0"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(r["before"]["cycle_groups"], 1);
+    assert_eq!(r["after"]["cycle_groups"], 0);
+    assert_eq!(r["cycle_groups_removed"], 1);
+    assert_eq!(r["changes"][0]["status"], "kept");
+    assert_eq!(r["checks"][0]["runs"], 2, "once before any change, once after");
+    let a = std::fs::read_to_string(dir.join("src/a.ts")).unwrap();
+    assert_eq!(a, "import type { B } from './b';\nexport interface A { b: B }\nexport const a = 1;\n");
+    // The value import is what it was.
+    assert!(std::fs::read_to_string(dir.join("src/b.ts")).unwrap().starts_with("import { a } from './a';"));
+    let (out, code) = detangle(&["check", dir.to_str().unwrap(), "--strict"]);
+    assert!(!out.contains("no-circular"), "{out}");
+    let _ = code;
+}
+
+#[test]
+fn fix_undoes_a_change_the_projects_checks_reject() {
+    let dir = fix_project("rejected", TYPE_CYCLE);
+    // A "test suite" that fails once a.ts has a type-only import.
+    std::fs::write(
+        dir.join("check.js"),
+        "process.exit(require('fs').readFileSync('src/a.ts', 'utf8').includes('import type') ? 1 : 0)",
+    ).unwrap();
+    let (r, err, code) = fix_run(&dir, &["--no-typecheck", "--test", "node check.js"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(r["after"]["cycle_groups"], 1);
+    assert_eq!(r["changes"][0]["status"], "rejected");
+    assert!(r["changes"][0]["reason"].as_str().unwrap().starts_with("test failed"));
+    assert_eq!(std::fs::read_to_string(dir.join("src/a.ts")).unwrap(), TYPE_CYCLE[0].1);
+}
+
+#[test]
+fn fix_dry_run_writes_nothing_and_shows_the_diff() {
+    let dir = fix_project("dry-run", TYPE_CYCLE);
+    let (r, err, code) = fix_run(&dir, &["--dry-run"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(r["changes"][0]["status"], "proposed");
+    assert!(r["diff"].as_str().unwrap().contains("+import type { B } from './b';"));
+    assert_eq!(std::fs::read_to_string(dir.join("src/a.ts")).unwrap(), TYPE_CYCLE[0].1);
+}
+
+#[test]
+fn fix_refuses_to_run_without_checks_or_on_a_failing_baseline() {
+    let dir = fix_project("no-checks", TYPE_CYCLE);
+    let (_, err, code) = fix_run(&dir, &[]);
+    assert_ne!(code, 0);
+    assert!(err.contains("no typecheck command found"), "{err}");
+    let (_, err, code) = fix_run(&dir, &["--no-typecheck", "--test", "node -e \"process.exit(1)\""]);
+    assert_ne!(code, 0);
+    assert!(err.contains("fails before any change"), "{err}");
+    assert_eq!(std::fs::read_to_string(dir.join("src/a.ts")).unwrap(), TYPE_CYCLE[0].1);
+}

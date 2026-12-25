@@ -1,0 +1,484 @@
+//! `detangle fix`: rewrites source to remove import cycles and rule
+//! violations, and keeps a change only when the dependency graph improves
+//! and the project's own type-check and tests still pass.
+//!
+//! A strategy (`type_only`, ...) looks at the graph and proposes
+//! `Candidate`s: complete new contents for the files it touches. The driver
+//! writes one, rebuilds the graph and keeps it only if nothing got worse and
+//! something got better. When no strategy has anything left, the project's
+//! checks run; if one fails, the first change that breaks it is found by
+//! bisection, undone and never proposed again.
+
+pub mod model;
+pub mod type_only;
+pub mod verify;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use serde::Serialize;
+
+use crate::graph::Graph;
+use crate::rules::Violation;
+use crate::{Analysis, CacheArgs, Project};
+use verify::{Check, Wanted};
+
+/// One proposed rewrite: all of it is kept, or none.
+#[derive(Debug, Clone)]
+pub struct Candidate {
+    /// The strategy's name.
+    pub kind: &'static str,
+    /// Identifies the rewrite across rounds, so a rejected one isn't tried again.
+    pub key: String,
+    /// One line for the report.
+    pub summary: String,
+    /// Files to write (their complete new contents) or, with `None`, delete.
+    pub writes: Vec<(PathBuf, Option<String>)>,
+}
+
+/// What a strategy sees.
+pub struct Ctx<'a> {
+    pub graph: &'a Graph,
+    pub violations: &'a [Violation],
+    /// Edges worth removing: those in a cycle and those a rule forbids.
+    pub targets: Vec<usize>,
+}
+
+impl Ctx<'_> {
+    pub fn read(&self, path: &Path) -> Option<String> {
+        std::fs::read_to_string(path).ok()
+    }
+}
+
+type Strategy = fn(&Ctx) -> Vec<Candidate>;
+
+/// Cheapest and safest first.
+const STRATEGIES: &[(&str, Strategy)] = &[(type_only::KIND, type_only::propose)];
+
+pub struct Options {
+    pub path: PathBuf,
+    pub config: Option<PathBuf>,
+    pub mode: Option<String>,
+    pub cache: CacheArgs,
+    pub typecheck: Wanted,
+    pub test: Wanted,
+    /// Report what would change and leave the files alone.
+    pub dry_run: bool,
+    /// Strategies to use (empty: all).
+    pub only: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+pub struct Metrics {
+    /// Strongly connected groups of modules.
+    pub cycle_groups: usize,
+    pub modules_in_cycles: usize,
+    /// Imports that are part of a cycle.
+    pub circular_edges: usize,
+    /// Rule violations between two local modules that aren't cycles (a
+    /// missing package or an unresolved import is not something a rewrite
+    /// of imports fixes).
+    pub violations: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Change {
+    pub kind: &'static str,
+    pub summary: String,
+    pub files: Vec<String>,
+    /// "kept", "proposed" (dry run) or "rejected".
+    pub status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Report {
+    pub root: String,
+    pub dry_run: bool,
+    pub before: Metrics,
+    pub after: Metrics,
+    /// Cycle groups of `before` none of whose modules is in a cycle any more.
+    pub cycle_groups_removed: usize,
+    pub checks: Vec<Check>,
+    pub changes: Vec<Change>,
+    /// Unified diff of everything kept (or, in a dry run, proposed).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub diff: String,
+}
+
+/// The state of the graph a rewrite is judged by.
+struct State {
+    metrics: Metrics,
+    /// (rule, from, to) of every violation that isn't a cycle.
+    keys: BTreeSet<(String, String, String)>,
+    /// The cycle groups, as module ids.
+    groups: Vec<BTreeSet<String>>,
+}
+
+impl State {
+    fn of(a: &Analysis) -> State {
+        let g = &a.graph;
+        let keys: BTreeSet<_> = a
+            .violations
+            .iter()
+            .filter(|v| v.cycle.is_empty())
+            .map(|v| (v.rule.clone(), v.source_id(g).to_string(), v.target_id(g).unwrap_or("").to_string()))
+            .collect();
+        State {
+            metrics: Metrics {
+                cycle_groups: g.cycles.len(),
+                modules_in_cycles: g.cycles.iter().map(Vec::len).sum(),
+                circular_edges: g.edges.iter().filter(|e| e.circular).count(),
+                violations: a
+                    .violations
+                    .iter()
+                    .filter(|v| v.cycle.is_empty() && v.to.is_some_and(|t| v.graph(g).modules[t].kind == crate::graph::ModuleKind::Local))
+                    .count(),
+            },
+            groups: g.cycles.iter().map(|c| c.iter().map(|&m| g.modules[m].id.clone()).collect()).collect(),
+            keys,
+        }
+    }
+
+    /// Nothing got worse and something got better.
+    fn improves_on(&self, before: &State) -> bool {
+        self.keys.is_subset(&before.keys)
+            && self.metrics.circular_edges <= before.metrics.circular_edges
+            && (self.metrics.circular_edges < before.metrics.circular_edges || self.keys.len() < before.keys.len())
+    }
+}
+
+/// Edges a rewrite should try to remove.
+fn targets(a: &Analysis) -> Vec<usize> {
+    let g = &a.graph;
+    let mut set: BTreeSet<usize> = g.edges.iter().enumerate().filter(|(_, e)| e.circular).map(|(i, _)| i).collect();
+    for v in a.violations.iter().filter(|v| v.cycle.is_empty() && matches!(v.scope, crate::config::Scope::Module)) {
+        let Some(to) = v.to.filter(|&t| g.modules[t].kind == crate::graph::ModuleKind::Local) else { continue };
+        set.extend(g.out[v.from].iter().copied().filter(|&e| g.edges[e].to == to));
+    }
+    set.into_iter().collect()
+}
+
+/// A change that passed the graph test, with what it replaced.
+#[derive(Clone)]
+struct Applied {
+    candidate: Candidate,
+    /// Contents before the change (`None`: the file didn't exist).
+    previous: Vec<(PathBuf, Option<String>)>,
+}
+
+struct Fixer {
+    project: Project,
+    root: PathBuf,
+    /// Every file touched, as it was before `fix` ran.
+    original: HashMap<PathBuf, Option<String>>,
+    applied: Vec<Applied>,
+    rejected: HashSet<String>,
+    changes: Vec<Change>,
+    only: Vec<String>,
+}
+
+fn write(path: &Path, contents: Option<&str>) -> Result<()> {
+    match contents {
+        Some(c) => {
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            std::fs::write(path, c).with_context(|| format!("writing {}", path.display()))
+        }
+        None => match std::fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e).with_context(|| format!("removing {}", path.display())),
+            _ => Ok(()),
+        },
+    }
+}
+
+impl Fixer {
+    fn analyze(&self) -> Result<Analysis> {
+        self.project.analyze_with(false)
+    }
+
+    fn rel(&self, p: &Path) -> String {
+        p.strip_prefix(&self.root).unwrap_or(p).to_string_lossy().replace('\\', "/")
+    }
+
+    fn put(&mut self, writes: &[(PathBuf, Option<String>)]) -> Result<()> {
+        for (p, c) in writes {
+            write(p, c.as_deref())?;
+        }
+        let paths: Vec<PathBuf> = writes.iter().map(|(p, _)| p.clone()).collect();
+        self.project.session_mut().update(&paths)
+    }
+
+    fn record(&mut self, c: &Candidate, status: &'static str, reason: Option<String>) {
+        let files = c.writes.iter().map(|(p, _)| self.rel(p)).collect();
+        self.changes.push(Change { kind: c.kind, summary: c.summary.clone(), files, status, reason });
+    }
+
+    /// Proposes and applies rewrites until none improves the graph.
+    fn plan(&mut self) -> Result<()> {
+        loop {
+            let a = self.analyze()?;
+            let mut state = State::of(&a);
+            let ctx = Ctx { graph: &a.graph, violations: &a.violations, targets: targets(&a) };
+            let mut candidates = vec![];
+            for (name, propose) in STRATEGIES {
+                if self.only.is_empty() || self.only.iter().any(|o| o == name) {
+                    candidates.extend(propose(&ctx));
+                }
+            }
+            drop(a);
+            let mut touched: HashSet<PathBuf> = HashSet::new();
+            let mut progress = false;
+            for c in candidates {
+                // A candidate was computed from the files as they were when
+                // the round began; one that shares a file with a change made
+                // since waits for the next round.
+                if self.rejected.contains(&c.key) || c.writes.iter().any(|(p, _)| touched.contains(p)) {
+                    continue;
+                }
+                let previous: Vec<(PathBuf, Option<String>)> =
+                    c.writes.iter().map(|(p, _)| (p.clone(), std::fs::read_to_string(p).ok())).collect();
+                self.put(&c.writes)?;
+                let next = State::of(&self.analyze()?);
+                if next.improves_on(&state) {
+                    for (p, old) in &previous {
+                        self.original.entry(p.clone()).or_insert_with(|| old.clone());
+                        touched.insert(p.clone());
+                    }
+                    self.applied.push(Applied { candidate: c, previous });
+                    state = next;
+                    progress = true;
+                } else {
+                    self.put(&previous)?;
+                    self.rejected.insert(c.key.clone());
+                    self.record(&c, "rejected", Some("the dependency graph didn't improve".into()));
+                }
+            }
+            if !progress {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Undoes applied changes from the newest back to (not including) `keep`.
+    fn rewind(&mut self, keep: usize) -> Result<Vec<Applied>> {
+        let undone: Vec<Applied> = self.applied.drain(keep..).collect();
+        for a in undone.iter().rev() {
+            let previous = a.previous.clone();
+            self.put(&previous)?;
+        }
+        Ok(undone)
+    }
+
+    fn replay(&mut self, changes: Vec<Applied>) -> Result<()> {
+        for a in changes {
+            let writes = a.candidate.writes.clone();
+            self.put(&writes)?;
+            self.applied.push(a);
+        }
+        Ok(())
+    }
+
+    /// Runs the checks on the tree as it is: the first failure, if any.
+    fn failing(&self, checks: &mut [Check]) -> Result<Option<(&'static str, String)>> {
+        for c in checks.iter_mut() {
+            let out = c.run(&self.root)?;
+            if !out.ok {
+                return Ok(Some((c.name, out.tail)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Makes the applied changes pass the checks, dropping those that don't.
+    fn verify(&mut self, checks: &mut [Check]) -> Result<()> {
+        // Changes before this index are known to pass together.
+        let mut good = 0;
+        loop {
+            self.plan()?;
+            if self.applied.len() == good {
+                return Ok(());
+            }
+            let Some((name, tail)) = self.failing(checks)? else {
+                // Verified, and plan() had nothing more to offer.
+                return Ok(());
+            };
+            // Find the longest prefix of the unverified changes that passes.
+            let all = self.rewind(good)?;
+            let (mut lo, mut hi) = (0, all.len()); // prefix lengths: lo passes, hi fails
+            let mut last = (name, tail);
+            while hi - lo > 1 {
+                let mid = (lo + hi) / 2;
+                self.rewind(good)?;
+                self.replay(all[..mid].to_vec())?;
+                match self.failing(checks)? {
+                    Some(f) => {
+                        hi = mid;
+                        last = f;
+                    }
+                    None => lo = mid,
+                }
+            }
+            // Keep the `lo` that pass; the next one is the culprit.
+            self.rewind(good)?;
+            self.replay(all[..lo].to_vec())?;
+            let culprit = &all[lo];
+            good += lo;
+            self.rejected.insert(culprit.candidate.key.clone());
+            let brief: String = last.1.lines().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
+            self.record(&culprit.candidate, "rejected", Some(format!("{} failed:\n{brief}", last.0)));
+            // What came after the culprit was planned on top of it: plan again.
+        }
+    }
+
+    fn diff(&self) -> String {
+        let mut out = String::new();
+        let mut paths: Vec<&PathBuf> = self.original.keys().collect();
+        paths.sort();
+        for p in paths {
+            let old = self.original[p].clone().unwrap_or_default();
+            let new = std::fs::read_to_string(p).unwrap_or_default();
+            if old == new {
+                continue;
+            }
+            let rel = self.rel(p);
+            let (a, b) = (
+                if self.original[p].is_some() { format!("a/{rel}") } else { "/dev/null".into() },
+                if p.is_file() { format!("b/{rel}") } else { "/dev/null".into() },
+            );
+            let d = similar::TextDiff::from_lines(&old, &new);
+            out.push_str(&d.unified_diff().context_radius(3).header(&a, &b).to_string());
+        }
+        out
+    }
+}
+
+pub fn run(opts: &Options) -> Result<Report> {
+    let project = Project::open(&opts.path, opts.config.as_deref(), opts.mode.as_deref(), &opts.cache)?;
+    let root = project.root().to_path_buf();
+    for o in &opts.only {
+        if !STRATEGIES.iter().any(|(n, _)| n == o) {
+            let names: Vec<&str> = STRATEGIES.iter().map(|(n, _)| *n).collect();
+            bail!("--only {o}: no such rewrite (one of: {})", names.join(", "));
+        }
+    }
+    let mut fixer = Fixer {
+        project,
+        root: root.clone(),
+        original: HashMap::new(),
+        applied: vec![],
+        rejected: HashSet::new(),
+        changes: vec![],
+        only: opts.only.clone(),
+    };
+    let before = State::of(&fixer.analyze()?);
+    let mut checks: Vec<Check> = vec![];
+    if !opts.dry_run {
+        checks.extend(verify::resolve("typecheck", &opts.typecheck, &root)?);
+        checks.extend(verify::resolve("test", &opts.test, &root)?);
+    }
+    fixer.plan()?;
+    if opts.dry_run {
+        let diff = fixer.diff();
+        let kept: Vec<Candidate> = fixer.applied.iter().map(|a| a.candidate.clone()).collect();
+        let after = State::of(&fixer.analyze()?);
+        fixer.rewind(0)?;
+        for c in &kept {
+            fixer.record(c, "proposed", None);
+        }
+        return Ok(report(&root, true, &before, &after, checks, fixer.changes, diff));
+    }
+    if !fixer.applied.is_empty() {
+        // The checks have to pass on the code as it was, or they can't judge a change.
+        let planned = fixer.rewind(0)?;
+        for c in checks.iter_mut() {
+            let out = c.run(&root)?;
+            c.baseline_ms = out.ms;
+            if !out.ok {
+                bail!(
+                    "`{}` fails before any change, so it can't judge a fix:\n{}\n\nFix it first, or pass a --{} command that passes",
+                    c.command,
+                    out.tail,
+                    c.name
+                );
+            }
+        }
+        fixer.replay(planned)?;
+        if let Err(e) = fixer.verify(&mut checks) {
+            // Leave the tree as it was rather than half-verified.
+            let _ = fixer.rewind(0);
+            return Err(e);
+        }
+    }
+    let kept: Vec<Candidate> = fixer.applied.iter().map(|a| a.candidate.clone()).collect();
+    for c in &kept {
+        fixer.record(c, "kept", None);
+    }
+    let after = State::of(&fixer.analyze()?);
+    let diff = fixer.diff();
+    Ok(report(&root, false, &before, &after, checks, fixer.changes, diff))
+}
+
+fn report(root: &Path, dry_run: bool, before: &State, after: &State, checks: Vec<Check>, changes: Vec<Change>, diff: String) -> Report {
+    let still: BTreeSet<&String> = after.groups.iter().flatten().collect();
+    Report {
+        root: root.to_string_lossy().into_owned(),
+        dry_run,
+        before: before.metrics.clone(),
+        after: after.metrics.clone(),
+        cycle_groups_removed: before.groups.iter().filter(|g| g.iter().all(|m| !still.contains(m))).count(),
+        checks,
+        changes,
+        diff,
+    }
+}
+
+/// The human-readable summary.
+pub fn text(r: &Report) -> String {
+    use std::fmt::Write;
+    let mut s = String::new();
+    let by_status = |st: &str| r.changes.iter().filter(|c| c.status == st).count();
+    let (kept, proposed, rejected) = (by_status("kept"), by_status("proposed"), by_status("rejected"));
+    let mut kinds: BTreeMap<&str, usize> = BTreeMap::new();
+    for c in r.changes.iter().filter(|c| c.status != "rejected") {
+        *kinds.entry(c.kind).or_default() += 1;
+    }
+    for c in &r.changes {
+        let mark = match c.status {
+            "rejected" => "✗",
+            "proposed" => "•",
+            _ => "✓",
+        };
+        let _ = writeln!(s, "{mark} {} [{}]", c.summary, c.kind);
+        if let Some(reason) = &c.reason {
+            for l in reason.lines() {
+                let _ = writeln!(s, "    {l}");
+            }
+        }
+    }
+    if !r.changes.is_empty() {
+        s.push('\n');
+    }
+    let (b, a) = (&r.before, &r.after);
+    let _ = writeln!(
+        s,
+        "cycles: {} group(s), {} module(s), {} import(s)  →  {} group(s), {} module(s), {} import(s)",
+        b.cycle_groups, b.modules_in_cycles, b.circular_edges, a.cycle_groups, a.modules_in_cycles, a.circular_edges
+    );
+    let _ = writeln!(s, "violations between local modules: {}  →  {}", b.violations, a.violations);
+    if r.dry_run {
+        let _ = writeln!(s, "{proposed} change(s) proposed, none written (dry run: the project's checks didn't run)");
+    } else {
+        let _ = writeln!(s, "{kept} change(s) kept, {rejected} rejected");
+        for c in &r.checks {
+            let _ = writeln!(s, "  {}: `{}` passed ({} run(s))", c.name, c.command, c.runs);
+        }
+        if r.checks.is_empty() && kept > 0 {
+            let _ = writeln!(s, "  no type-check or test command ran: only the dependency rules vouch for these changes");
+        }
+    }
+    s
+}
