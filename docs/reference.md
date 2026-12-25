@@ -399,6 +399,7 @@ The rewrites, from the safest on:
 | --- | --- |
 | `type-only` | `import { T } from './x'` becomes `import type { T } from './x'` when the file only uses the names as types, and `export { T } from './x'` becomes `export type { T } from './x'` when the names are types where they are declared (`export * from` too, with TypeScript 5). TypeScript erases such an import anyway; saying so takes it out of the runtime graph. |
 | `direct-import` | An import from an index file that merely passes names on (`export * from`, `export { x } from`, an import exported again) is rewritten to the modules that define the names: `import { a, b } from './index'` becomes `import { a } from './a'` and `import { b } from './b'`. |
+| `move` | Declarations that a circular import needs are moved, text unchanged, out of the cycle: into the importing module when it is their only user, otherwise into a new sibling module below the cycle (`b.ts` → `bCore.ts`) that the old module imports and re-exports from. Declarations that need each other across files go into one new module (400 lines at most). When the imported side cannot move, the code that needs the cycle is lifted into a new module above it and its importers are redirected. |
 
 What the rewrites leave alone:
 
@@ -409,6 +410,7 @@ What the rewrites leave alone:
 - Projects whose tsconfig keeps unused imports (`importsNotUsedAsValues`, `preserveValueImports`): there the import still loads the module.
 - `.vue` and `.svelte` files, declaration files, and files that don't parse.
 - `direct-import` never reaches into another package: the importing file, the index file and the defining module share their nearest `package.json`. What the index file itself takes from another package (`export * from '@scope/utils'`) is imported the same way, by that name. It only passes over a module that loads without doing anything: imports, re-exports, types, functions, classes and variables set to plain values, with no call, no assignment and no side-effect import. It skips an import with a comment inside it or a suppression (`@ts-ignore`, `eslint-disable`, …) on it.
+- `move` only moves what loads without doing anything: functions, types, interfaces, enums, classes without decorators or static blocks, and variables set to plain values. It leaves a name that is exported under another name or as the default, anything assigned or used at load time by the code left behind, and files with decorators, dynamic relative imports or a namespace import of the module.
 
 The new import is written the way the file writes its imports: quotes, semicolons, `{a}` or `{ a }`, line endings, `./x`, `./x.js` or `./x.ts`, `./dir` or `./dir/index`, and a path alias (`@/ui` → `@/ui/Button`) when other imports show the prefix stands for a directory. Names for a module the file already imports join that import.
 

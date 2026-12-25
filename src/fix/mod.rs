@@ -10,8 +10,10 @@
 //! bisection, undone and never proposed again.
 
 pub mod barrel;
+pub mod decls;
 pub mod exports;
 pub mod model;
+pub mod move_decl;
 pub mod type_only;
 pub mod verify;
 
@@ -56,7 +58,8 @@ impl Ctx<'_> {
 type Strategy = fn(&Ctx) -> Vec<Candidate>;
 
 /// Cheapest and safest first.
-const STRATEGIES: &[(&str, Strategy)] = &[(type_only::KIND, type_only::propose), (barrel::KIND, barrel::propose)];
+const STRATEGIES: &[(&str, Strategy)] =
+    &[(type_only::KIND, type_only::propose), (barrel::KIND, barrel::propose), (move_decl::KIND, move_decl::propose)];
 
 pub struct Options {
     pub path: PathBuf,
@@ -118,7 +121,7 @@ struct State {
     /// The cycle groups, as module ids.
     groups: Vec<BTreeSet<String>>,
     /// Imports that resolve to nothing: a rewrite must not add one.
-    unresolved: usize,
+    unresolved: BTreeSet<String>,
 }
 
 impl State {
@@ -142,15 +145,20 @@ impl State {
                     .count(),
             },
             groups: g.cycles.iter().map(|c| c.iter().map(|&m| g.modules[m].id.clone()).collect()).collect(),
-            unresolved: g.edges.iter().filter(|e| g.modules[e.to].kind == crate::graph::ModuleKind::Unresolved).count(),
+            unresolved: g.modules.iter().filter(|m| m.kind == crate::graph::ModuleKind::Unresolved).map(|m| m.id.clone()).collect(),
             keys,
         }
     }
 
-    /// Nothing got worse and something got better.
-    fn improves_on(&self, before: &State) -> bool {
-        self.keys.is_subset(&before.keys)
-            && self.unresolved <= before.unresolved
+    /// Nothing got worse and something got better. A violation that only
+    /// changed files with the code it is in (the same rule about the same
+    /// target, among the files the change wrote) isn't a new one.
+    fn improves_on(&self, before: &State, written: &BTreeSet<String>) -> bool {
+        let carried = |k: &(String, String, String)| {
+            written.contains(&k.1) && before.keys.iter().any(|b| b.0 == k.0 && b.2 == k.2 && written.contains(&b.1))
+        };
+        self.keys.difference(&before.keys).all(carried)
+            && self.unresolved.is_subset(&before.unresolved)
             && self.metrics.circular_edges <= before.metrics.circular_edges
             && (self.metrics.circular_edges < before.metrics.circular_edges || self.keys.len() < before.keys.len())
     }
@@ -249,7 +257,8 @@ impl Fixer {
                     c.writes.iter().map(|(p, _)| (p.clone(), std::fs::read_to_string(p).ok())).collect();
                 self.put(&c.writes)?;
                 let next = State::of(&self.analyze()?);
-                if next.improves_on(&state) {
+                let written: BTreeSet<String> = c.writes.iter().map(|(p, _)| self.rel(p)).collect();
+                if next.improves_on(&state, &written) {
                     for (p, old) in &previous {
                         self.original.entry(p.clone()).or_insert_with(|| old.clone());
                         touched.insert(p.clone());

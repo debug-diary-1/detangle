@@ -1767,7 +1767,7 @@ fn fix_undoes_a_change_the_projects_checks_reject() {
         dir.join("check.js"),
         "process.exit(require('fs').readFileSync('src/a.ts', 'utf8').includes('import type') ? 1 : 0)",
     ).unwrap();
-    let (r, err, code) = fix_run(&dir, &["--no-typecheck", "--test", "node check.js"]);
+    let (r, err, code) = fix_run(&dir, &["--only", "type-only", "--no-typecheck", "--test", "node check.js"]);
     assert_eq!(code, 0, "{err}");
     assert_eq!(r["after"]["cycle_groups"], 1);
     assert_eq!(r["changes"][0]["status"], "rejected");
@@ -1845,7 +1845,7 @@ fn fix_takes_an_index_file_out_of_a_cycle_all_importers_at_once() {
         ("src/t.ts", "export type T = unknown;\n"),
     ]);
     std::fs::write(dir.join("src/index.ts"), read(&dir, "src/index.ts") + "export * from './t';\n").unwrap();
-    let (r, err, code) = fix_run(&dir, NO_CHECKS);
+    let (r, err, code) = fix_run(&dir, &["--no-typecheck", "--no-test", "--only", "direct-import"]);
     assert_eq!(code, 0, "{err}");
     // The real cycle a → b → c → a is what is left.
     assert_eq!(r["after"]["modules_in_cycles"], 3, "{r}");
@@ -1930,7 +1930,7 @@ fn fix_leaves_imports_it_cannot_take_past_an_index_file_safely() {
             ("src/b.ts", "export const b = 1;\n"),
             ("src/setup.ts", "export {};\n"),
         ]);
-        let (r, err, code) = fix_run(&dir, NO_CHECKS);
+        let (r, err, code) = fix_run(&dir, &["--no-typecheck", "--no-test", "--only", "direct-import"]);
         assert_eq!(code, 0, "{name}: {err}");
         assert_eq!(read(&dir, "src/a.ts"), *importer, "{name}: {r}");
     }
@@ -2048,4 +2048,245 @@ fn fix_formats_a_split_import_like_the_statement_it_replaces() {
         read(&dir, "src/a.ts"),
         "import {zero} from './zero'\nimport {b} from './b'\nimport {\n\tfirstOfManyFromTheSameModule,\n\tsecondOfManyFromTheSameModule,\n\tthirdOfManyFromTheSameModule\n} from './many'\nexport const a = [zero, b, firstOfManyFromTheSameModule, secondOfManyFromTheSameModule, thirdOfManyFromTheSameModule]\n"
     );
+}
+
+/// Writes the files of a `fix` fixture and runs `fix` without checks.
+fn fix_move(name: &str, files: &[(&str, &str)]) -> (std::path::PathBuf, serde_json::Value) {
+    let dir = fix_project(name, files);
+    let (r, err, code) = fix_run(&dir, &["--no-typecheck", "--no-test"]);
+    assert_eq!(code, 0, "{err}");
+    (dir, r)
+}
+
+fn fix_file(dir: &std::path::Path, path: &str) -> String {
+    std::fs::read_to_string(dir.join(path)).unwrap_or_else(|_| format!("<no {path}>"))
+}
+
+const MOVE_A: &str = "import { helper, LIMIT, type Opts } from './b';\n\nexport function a(o: Opts) {\n  return helper() + LIMIT;\n}\n";
+const MOVE_DEP: &str = "export const dep = () => 1;\nexport const other = () => 2;\n";
+
+#[test]
+fn fix_moves_declarations_below_the_cycle_and_leaves_reexports() {
+    let b = "import { a } from './a';\nimport { dep, other } from './dep';\n\nexport type Opts = { deep: boolean };\ntype Private = { o: Opts };\n\n/** The limit. */\nexport const LIMIT = 10;\n\nconst secret: Private | number = 2;\n\n// A helper.\nexport function helper(o?: Opts) {\n  return dep() * (secret as number);\n}\n\nexport function b() {\n  return a({ deep: true }) + helper() + other();\n}\n";
+    let (dir, r) = fix_move("move-basic", &[("src/a.ts", MOVE_A), ("src/b.ts", b), ("src/dep.ts", MOVE_DEP)]);
+    assert_eq!(r["after"]["cycle_groups"], 0, "{r}");
+    assert_eq!(r["changes"][0]["kind"], "move");
+    // The declarations, their comments and the private names they need,
+    // with the imports they use; the exported type stays and is imported back.
+    assert_eq!(
+        fix_file(&dir, "src/bCore.ts"),
+        "import { dep } from './dep';\nimport type { Opts } from './b';\n\ntype Private = { o: Opts };\n\n/** The limit. */\nexport const LIMIT = 10;\n\nconst secret: Private | number = 2;\n\n// A helper.\nexport function helper(o?: Opts) {\n  return dep() * (secret as number);\n}\n"
+    );
+    // The old module imports what it still uses, re-exports what it
+    // exported, and drops the import only the moved code needed.
+    assert_eq!(
+        fix_file(&dir, "src/b.ts"),
+        "import { a } from './a';\nimport { other } from './dep';\nimport { helper } from './bCore';\nexport { LIMIT, helper } from './bCore';\n\nexport type Opts = { deep: boolean };\n\nexport function b() {\n  return a({ deep: true }) + helper() + other();\n}\n"
+    );
+    assert_eq!(
+        fix_file(&dir, "src/a.ts"),
+        "import type { Opts } from './b';\nimport { helper, LIMIT } from './bCore';\n\nexport function a(o: Opts) {\n  return helper() + LIMIT;\n}\n"
+    );
+}
+
+#[test]
+fn fix_leaves_declarations_whose_loading_does_something() {
+    let a = "import { x } from './b';\nexport const a = () => x;\n";
+    for (name, b) in [
+        // Built by a function of the project.
+        ("call", "import { a } from './a';\nimport { make } from './dep';\nexport const x = make();\nexport const b = () => a();\n"),
+        // Changed by code that runs when the module loads.
+        ("touched", "import { a } from './a';\nexport const x = { n: 1 };\nx.n = 2;\nexport const b = () => a();\n"),
+        // Reassigned by code that would stay behind.
+        ("written", "import { a } from './a';\nexport let x = 1;\nx = 2;\nexport const b = () => a();\n"),
+        // Read from a global that code before it sets up.
+        ("global", "import { a } from './a';\n(globalThis as any).x ??= 1;\nexport const x = (globalThis as any).x;\nexport const b = () => a();\n"),
+        // Exported under another name as well.
+        ("renamed", "import { a } from './a';\nconst x = 1;\nexport { x, x as y };\nexport const b = () => a();\n"),
+        // A class with a static block.
+        ("static", "import { a } from './a';\nexport class x { static { a; } }\nexport const b = () => a();\n"),
+    ] {
+        let (dir, r) = fix_move(&format!("move-not-{name}"), &[("src/a.ts", a), ("src/b.ts", b), ("src/dep.ts", "export const make = () => 1;\n")]);
+        assert_eq!(r["after"]["cycle_groups"], 1, "{name}: {r}");
+        assert_eq!(fix_file(&dir, "src/b.ts"), b, "{name}");
+        assert!(!dir.join("src/bCore.ts").exists(), "{name}");
+    }
+}
+
+#[test]
+fn fix_follows_what_moved_code_needs_into_the_other_modules_of_the_cycle() {
+    // `b` needs `low` of a.ts: both move, each next to its file, and the
+    // rest of a.ts (which needs b.ts) is out of the way.
+    let a = "import { b } from './b';\nexport const low = () => 1;\nexport const a = () => b();\n";
+    let b = "import { a, low } from './a';\nexport const b = () => low();\nexport const top = () => a();\n";
+    let (dir, r) = fix_move("move-cross", &[("src/a.ts", a), ("src/b.ts", b)]);
+    assert_eq!(r["after"]["cycle_groups"], 0, "{r}");
+    assert_eq!(fix_file(&dir, "src/aCore.ts"), "export const low = () => 1;\n");
+    assert_eq!(fix_file(&dir, "src/bCore.ts"), "import { low } from './aCore';\n\nexport const b = () => low();\n");
+    assert_eq!(fix_file(&dir, "src/b.ts"), "import { a } from './a';\nexport { b } from './bCore';\nexport const top = () => a();\n");
+    assert_eq!(fix_file(&dir, "src/a.ts"), "import { b } from './bCore';\nexport { low } from './aCore';\nexport const a = () => b();\n");
+}
+
+#[test]
+fn fix_names_the_new_module_like_its_neighbours_and_keeps_the_import_style() {
+    let a = "import { helper } from \"./my-b.js\"\n\nexport const a = () => helper()\n";
+    let b = "/* Copyright (c) Someone */\n\n\"use client\"\n\nimport { a } from \"./a.js\"\n\nexport const helper = () => 1\n\nexport const b = () => a() + helper()\n";
+    let (dir, r) = fix_move("move-style", &[("src/a.ts", a), ("src/my-b.ts", b)]);
+    assert_eq!(r["after"]["cycle_groups"], 0, "{r}");
+    assert_eq!(fix_file(&dir, "src/my-b-core.ts"), "/* Copyright (c) Someone */\n\n\"use client\"\n\nexport const helper = () => 1\n");
+    assert_eq!(fix_file(&dir, "src/a.ts"), "import { helper } from \"./my-b-core.js\"\n\nexport const a = () => helper()\n");
+    assert_eq!(
+        fix_file(&dir, "src/my-b.ts"),
+        "/* Copyright (c) Someone */\n\n\"use client\"\n\nimport { a } from \"./a.js\"\nimport { helper } from \"./my-b-core.js\"\nexport { helper } from \"./my-b-core.js\"\n\nexport const b = () => a() + helper()\n"
+    );
+}
+
+#[test]
+fn fix_adds_to_the_module_it_extracted_before() {
+    let a = "import { one } from './b';\nexport const a = () => one();\n";
+    let c = "import { two } from './b';\nexport const c = () => two();\n";
+    let b = "import { a } from './a';\nimport { c } from './c';\nexport const one = () => 1;\nexport const two = () => 2;\nexport const b = () => a() + c() + one() + two();\n";
+    let (dir, r) = fix_move("move-again", &[("src/a.ts", a), ("src/b.ts", b), ("src/c.ts", c)]);
+    assert_eq!(r["after"]["cycle_groups"], 0, "{r}");
+    assert_eq!(fix_file(&dir, "src/bCore.ts"), "export const one = () => 1;\n\nexport const two = () => 2;\n");
+    assert!(!dir.join("src/bCore2.ts").exists());
+    assert_eq!(
+        fix_file(&dir, "src/b.ts"),
+        "import { a } from './a';\nimport { c } from './c';\nimport { one, two } from './bCore';\nexport { one, two } from './bCore';\nexport const b = () => a() + c() + one() + two();\n"
+    );
+}
+
+#[test]
+fn fix_moves_plain_javascript_too() {
+    let a = "import { K } from './b.js';\nexport const a = () => K;\n";
+    let b = "import { a } from './a.js';\nexport const K = { n: [1, 2] };\nexport function b() {\n  return a() + K.n.length;\n}\n";
+    let (dir, r) = fix_move("move-js", &[("src/a.js", a), ("src/b.js", b)]);
+    assert_eq!(r["after"]["cycle_groups"], 0, "{r}");
+    assert_eq!(fix_file(&dir, "src/bCore.js"), "export const K = { n: [1, 2] };\n");
+    assert_eq!(fix_file(&dir, "src/a.js"), "import { K } from './bCore.js';\nexport const a = () => K;\n");
+}
+
+#[test]
+fn fix_puts_declarations_that_need_each_other_across_files_in_one_module() {
+    let a = "import { pong } from './b';\nexport function ping(n: number): number {\n  return n > 0 ? pong(n - 1) : 0;\n}\nexport const startA = () => ping(3);\n";
+    let b = "import { ping, startA } from './a';\nexport function pong(n: number): number {\n  return ping(n);\n}\nexport const startB = () => startA();\n";
+    let (dir, r) = fix_move("move-together", &[("src/a.ts", a), ("src/b.ts", b)]);
+    assert_eq!(r["after"]["cycle_groups"], 0, "{r}");
+    assert_eq!(
+        fix_file(&dir, "src/bCore.ts"),
+        "export function ping(n: number): number {\n  return n > 0 ? pong(n - 1) : 0;\n}\n\nexport function pong(n: number): number {\n  return ping(n);\n}\n"
+    );
+    assert_eq!(fix_file(&dir, "src/a.ts"), "import { ping } from './bCore';\nexport { ping } from './bCore';\nexport const startA = () => ping(3);\n");
+    assert_eq!(fix_file(&dir, "src/b.ts"), "import { startA } from './a';\nexport { pong } from './bCore';\nexport const startB = () => startA();\n");
+}
+
+#[test]
+fn fix_rewrites_an_aliased_import_in_its_own_style() {
+    let a = "import { helper } from '@/lib/b';\nexport const a = () => helper();\n";
+    let b = "import { a } from '@/a';\nexport const helper = () => 1;\nexport const b = () => a() + helper();\n";
+    let dir = fix_project("move-alias", &[]);
+    std::fs::create_dir_all(dir.join("src/lib")).unwrap();
+    std::fs::write(dir.join("tsconfig.json"), r#"{"compilerOptions":{"baseUrl":".","paths":{"@/*":["src/*"]}}}"#).unwrap();
+    std::fs::write(dir.join("src/a.ts"), a).unwrap();
+    std::fs::write(dir.join("src/lib/b.ts"), b).unwrap();
+    let (r, err, code) = fix_run(&dir, &["--no-typecheck", "--no-test"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(r["after"]["cycle_groups"], 0, "{r}");
+    assert_eq!(fix_file(&dir, "src/a.ts"), "import { helper } from '@/lib/bCore';\nexport const a = () => helper();\n");
+    assert_eq!(
+        fix_file(&dir, "src/lib/b.ts"),
+        "import { a } from '@/a';\nimport { helper } from './bCore';\nexport { helper } from './bCore';\nexport const b = () => a() + helper();\n"
+    );
+}
+
+#[test]
+fn fix_moves_what_only_one_module_uses_into_that_module() {
+    // `helper` (and the private `K` it needs) serve a.ts alone: they move
+    // there, and no new module is made. c.ts imports something else of b.ts.
+    let a = "import { dep } from './dep';\nimport { helper } from './b';\n\nexport const a = () => helper() + dep();\n";
+    let b = "import { a } from './a';\nimport { other } from './dep';\n\nconst K = 2;\n\n/** Helps a. */\nexport const helper = () => K * other();\n\nexport const b = () => a();\n";
+    let c = "import { b } from './b';\nexport const c = () => b();\n";
+    let (dir, r) = fix_move("move-into", &[("src/a.ts", a), ("src/b.ts", b), ("src/c.ts", c), ("src/dep.ts", MOVE_DEP)]);
+    assert_eq!(r["after"]["cycle_groups"], 0, "{r}");
+    assert!(!dir.join("src/bCore.ts").exists());
+    assert_eq!(
+        fix_file(&dir, "src/a.ts"),
+        "import { dep, other } from './dep';\n\nconst K = 2;\n\n/** Helps a. */\nexport const helper = () => K * other();\n\nexport const a = () => helper() + dep();\n"
+    );
+    assert_eq!(fix_file(&dir, "src/b.ts"), "import { a } from './a';\n\nexport const b = () => a();\n");
+}
+
+#[test]
+fn fix_keeps_a_new_module_when_someone_else_uses_the_declaration() {
+    // d.ts imports `helper` too (and a barrel may pass it on): b.ts has to
+    // keep exporting it.
+    let a = "import { helper } from './b';\nexport const a = () => helper();\n";
+    let b = "import { a } from './a';\nexport const helper = () => 1;\nexport const b = () => a();\n";
+    let d = "import { helper } from './b';\nexport const d = () => helper();\n";
+    let (dir, r) = fix_move("move-shared", &[("src/a.ts", a), ("src/b.ts", b), ("src/d.ts", d)]);
+    assert_eq!(r["after"]["cycle_groups"], 0, "{r}");
+    assert_eq!(fix_file(&dir, "src/bCore.ts"), "export const helper = () => 1;\n");
+    assert_eq!(fix_file(&dir, "src/b.ts"), "import { a } from './a';\nexport { helper } from './bCore';\nexport const b = () => a();\n");
+    assert_eq!(fix_file(&dir, "src/d.ts"), d);
+}
+
+#[test]
+fn fix_brings_react_along_for_jsx_and_exports_a_value_and_type_of_one_name_once() {
+    let a = "import { Label, Kind } from './b';\nexport const a = () => [Label, Kind.A];\n";
+    let b = "import React from 'react';\nimport { a } from './a';\nexport const Label = () => <b>x</b>;\nexport const Kind = { A: 1 } as const;\nexport type Kind = (typeof Kind)[keyof typeof Kind];\nexport const B = () => <i>{a()}{Label}{Kind.A}</i>;\n";
+    let (dir, r) = fix_move("move-jsx", &[("src/a.tsx", a), ("src/b.tsx", b)]);
+    assert_eq!(r["after"]["cycle_groups"], 0, "{r}");
+    assert_eq!(
+        fix_file(&dir, "src/bCore.tsx"),
+        "import React from 'react';\n\nexport const Label = () => <b>x</b>;\n\nexport const Kind = { A: 1 } as const;\n\nexport type Kind = (typeof Kind)[keyof typeof Kind];\n"
+    );
+    assert_eq!(
+        fix_file(&dir, "src/b.tsx"),
+        "import React from 'react';\nimport { a } from './a';\nimport { Label, Kind } from './bCore';\nexport { Label, Kind } from './bCore';\nexport const B = () => <i>{a()}{Label}{Kind.A}</i>;\n"
+    );
+}
+
+#[test]
+fn fix_lifts_the_code_that_needs_the_cycle_above_its_module() {
+    // `low` can't move (a function of the project builds it), so b.ts keeps
+    // importing a.ts. But only `high` makes a.ts import b.ts: it moves to a
+    // module of its own above both, and its importers and the barrel follow.
+    let a = "import { b } from './b';\nimport { make } from './dep';\n\nexport const low = make();\n\n/** High. */\nexport const high = () => b() + low;\n";
+    let b = "import { low } from './a';\nexport const b = () => low;\n";
+    let c = "import { high, low } from './a';\nexport const c = () => high() + low;\n";
+    let index = "export * from './a';\n";
+    let files = [("src/a.ts", a), ("src/b.ts", b), ("src/c.ts", c), ("src/index.ts", index), ("src/dep.ts", "export const make = () => 1;\n")];
+    let (dir, r) = fix_move("move-up", &files);
+    assert_eq!(r["after"]["cycle_groups"], 0, "{r}");
+    assert_eq!(fix_file(&dir, "src/high.ts"), "import { b } from './b';\nimport { low } from './a';\n\n/** High. */\nexport const high = () => b() + low;\n");
+    assert_eq!(fix_file(&dir, "src/a.ts"), "import { make } from './dep';\n\nexport const low = make();\n");
+    assert_eq!(fix_file(&dir, "src/c.ts"), "import { low } from './a';\nimport { high } from './high';\nexport const c = () => high() + low;\n");
+    assert_eq!(fix_file(&dir, "src/index.ts"), "export * from './a';\nexport * from './high';\n");
+    assert_eq!(fix_file(&dir, "src/b.ts"), b);
+}
+
+#[test]
+fn fix_doesnt_lift_code_whose_importers_it_cant_all_reach() {
+    let a = "import { b } from './b';\nimport { make } from './dep';\nexport const low = make();\nexport const high = () => b() + low;\n";
+    let b = "import { low } from './a';\nexport const b = () => low;\n";
+    // A namespace import may use anything of a.ts.
+    let c = "import * as a from './a';\nexport const c = () => a.high();\n";
+    let (dir, r) = fix_move("move-up-not", &[("src/a.ts", a), ("src/b.ts", b), ("src/c.ts", c), ("src/dep.ts", "export const make = () => 1;\n")]);
+    assert_eq!(r["after"]["cycle_groups"], 1, "{r}");
+    assert_eq!(fix_file(&dir, "src/a.ts"), a);
+}
+
+#[test]
+fn fix_lifts_a_variable_with_the_code_that_assigns_to_it() {
+    let a = "import { b } from './b';\nimport { make } from './dep';\nexport const low = make();\nexport let count = 0;\nexport const high = () => {\n  count++;\n  return b() + low;\n};\n";
+    let b = "import { low } from './a';\nexport const b = () => low;\n";
+    let c = "import { high, count } from './a';\nexport const c = () => high() + count;\n";
+    let (dir, r) = fix_move("move-up-let", &[("src/a.ts", a), ("src/b.ts", b), ("src/c.ts", c), ("src/dep.ts", "export const make = () => 1;\n")]);
+    assert_eq!(r["after"]["cycle_groups"], 0, "{r}");
+    assert_eq!(
+        fix_file(&dir, "src/aExtra.ts"),
+        "import { b } from './b';\nimport { low } from './a';\n\nexport let count = 0;\n\nexport const high = () => {\n  count++;\n  return b() + low;\n};\n"
+    );
+    assert_eq!(fix_file(&dir, "src/a.ts"), "import { make } from './dep';\nexport const low = make();\n");
+    assert_eq!(fix_file(&dir, "src/c.ts"), "import { high, count } from './aExtra';\nexport const c = () => high() + count;\n");
 }
