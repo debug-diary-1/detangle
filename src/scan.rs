@@ -1076,6 +1076,9 @@ struct Disk {
     tsconfigs: RwLock<HashMap<PathBuf, Option<Arc<Nearest>>>>,
     /// What a directory lists besides its source files.
     listed: RwLock<HashMap<PathBuf, Arc<Listed>>>,
+    /// Whether the nearest package.json at or above a directory says
+    /// `"type": "module"`.
+    modules: RwLock<HashMap<PathBuf, bool>>,
 }
 
 /// The files of a directory that say what TypeScript has there, whatever
@@ -1104,6 +1107,20 @@ struct Manifest {
 }
 
 impl Disk {
+    /// `in_es_module_package` for a file in `dir`: the package.json is read
+    /// once for the directories below it, where every file with an import
+    /// to redirect asks.
+    fn in_es_module_package(&self, dir: &Path) -> bool {
+        if let Some(known) = self.modules.read().unwrap().get(dir) {
+            return *known;
+        }
+        let module = match std::fs::read(dir.join("package.json")) {
+            Ok(text) => serde_json::from_slice::<serde_json::Value>(&text).is_ok_and(|package| package["type"] == "module"),
+            Err(_) => dir.parent().is_some_and(|parent| self.in_es_module_package(parent)),
+        };
+        *self.modules.write().unwrap().entry(dir.to_path_buf()).or_insert(module)
+    }
+
     fn listed(&self, dir: &Path) -> Arc<Listed> {
         if let Some(listed) = self.listed.read().unwrap().get(dir) {
             return listed.clone();
@@ -2088,7 +2105,7 @@ impl DirMemo {
             return None;
         }
         // Only Node's resolution tells a CommonJS file from an ES module.
-        let es_module = self.referencing.iter().any(|p| resolver.emit_of(p).node_exports() == Some(true)) && *self.referencing_es_module.get_or_insert_with(|| is_es_module(from));
+        let es_module = self.referencing.iter().any(|p| resolver.emit_of(p).node_exports() == Some(true)) && *self.referencing_es_module.get_or_insert_with(|| is_es_module(resolver, from));
         let key = (spec.to_string(), flags.require, flags.dynamic, es_module);
         if let Some(known) = self.referenced_targets.get(&key) {
             return known.clone();
@@ -2175,7 +2192,7 @@ impl DirMemo {
 /// Node's resolution only in full (`resolve_in_full`): an ES module that
 /// imports a package a package.json declares.
 fn full_names_only(resolver: &Resolvers, from: &Path, spec: &str) -> bool {
-    is_bare(spec) && !spec.starts_with('#') && is_es_module(from) && resolver.workspaces.declares(from, package_name(spec))
+    is_bare(spec) && !spec.starts_with('#') && is_es_module(resolver, from) && resolver.workspaces.declares(from, package_name(spec))
 }
 
 /// Whether `name` is `found` in full: as written, or with the extension of
@@ -2257,12 +2274,12 @@ fn parse<'a>(alloc: &'a Allocator, path: &Path, source: &'a str, st: SourceType)
 }
 
 /// Whether Node reads the file as an ES module: by its extension, else by
-/// the nearest package.json.
-fn is_es_module(path: &Path) -> bool {
+/// the nearest package.json, which the resolver reads once.
+fn is_es_module(resolver: &Resolvers, path: &Path) -> bool {
     match path.extension().and_then(|e| e.to_str()) {
         Some("mts" | "mjs") => true,
         Some("cts" | "cjs") => false,
-        _ => in_es_module_package(path),
+        _ => path.parent().is_some_and(|dir| resolver.disk.in_es_module_package(dir)),
     }
 }
 
@@ -2520,7 +2537,7 @@ fn resolve_own_output(resolver: &Resolvers, from: &Path, spec: &str) -> Option<T
     };
     let variant = resolver.variant(from);
     let conditions = &variant.as_ref().map_or(&resolver.main, |v| &v.main).options().condition_names;
-    let es_module = is_es_module(from);
+    let es_module = is_es_module(resolver, from);
     for program in resolver.programs_of(from).iter().filter(|p| p.tsconfig.starts_with(package)) {
         let emit = resolver.emit_of(program);
         let sources = match (&emit.root_dir, emit.composite) {
@@ -2845,7 +2862,7 @@ fn redirected(resolver: &Resolvers, redirects: &Redirects, f: &ScannedFile, pend
             let own = own.get_or_insert_with(|| resolver.programs_of(&f.path));
             let options = if own.is_empty() { std::slice::from_ref(&redirects.programs[at]) } else { &own[..] };
             let node = options.iter().any(|p| resolver.emit_of(p).node_exports() == Some(true));
-            let es_module = node && *es_module.get_or_insert_with(|| is_es_module(&f.path));
+            let es_module = node && *es_module.get_or_insert_with(|| is_es_module(resolver, &f.path));
             if file {
                 // Under Node's resolution an `import` in an ES module, and an `import()` anywhere, names the file in full.
                 let full = node && !imp.flags.require && (es_module || imp.flags.dynamic);
@@ -3068,7 +3085,7 @@ fn resolve_unlinked(resolver: &Resolvers, from: &Path, spec: &str, variant: Opti
         // past a nearer link to a directory that isn't there: an ES module
         // under Node's resolution imports a file of it by its full name
         // only, no directory, no added extension.
-        None if resolver.exports_of(&dir).is_some() || (further_up && spec.len() > pkg.len() && is_es_module(from) && node_resolution(resolver, from)) => return None,
+        None if resolver.exports_of(&dir).is_some() || (further_up && spec.len() > pkg.len() && is_es_module(resolver, from) && node_resolution(resolver, from)) => return None,
         None => resolver.plain.resolve_file(from, &source_request(&dir, spec[pkg.len()..].trim_start_matches('/'))).ok()?.into_path_buf(),
     };
     // With preserve_symlinks the import would stay at the link: an npm package.
@@ -4476,6 +4493,14 @@ export const f = (x) => [module.require("./g"), process.getBuiltinModule("fs"), 
         assert_eq!(manifest(&old, a.parent().unwrap()), Some((t.path("packages/a"), None)));
         assert_eq!(manifest(&old, b.parent().unwrap()), Some((t.0.clone(), Some("root".into()))));
         assert_eq!(manifest(&old, t.0.parent().unwrap()), None);
+        // Whether a file is an ES module, by the nearest package.json that can be read.
+        t.write("packages/c/package.json", r#"{ "type": "module" }"#);
+        let (c, d) = (t.path("packages/c/src/deep/c.js"), t.path("packages/a/src/d.js"));
+        assert!(is_es_module(&old, &c) && !is_es_module(&old, &d) && !is_es_module(&old, &b) && in_es_module_package(&c) && !in_es_module_package(&d));
+        assert!(is_es_module(&old, &t.path("packages/a/x.mts")) && !is_es_module(&old, &t.path("packages/c/x.cjs")));
+        t.write("packages/c/src/package.json", r#"{ "type": "commonjs" }"#);
+        t.write("package.json", r#"{ "name": "root", "type": "module" }"#);
+        assert!(is_es_module(&old, &c) && !is_es_module(&old, &b));
         // What a directory lists for TypeScript: its tsconfigs, in order, and the declarations in view.
         for (path, text) in [("tsconfig.json", "{}"), ("tsconfig.build.json", "{}"), ("env.d.ts", ""), (".hidden.d.ts", ""), ("x.d.css", ""), ("y.ts", "")] {
             t.write(&format!("packages/a/{path}"), text);
@@ -4499,6 +4524,7 @@ export const f = (x) => [module.require("./g"), process.getBuiltinModule("fs"), 
         assert_eq!(new.installed_dir(&b, "pkg"), Some(t.path("node_modules/pkg")));
         assert!(new.has_entry(&a, "other") && !new.has_entry(&b, "other") && new.installed_dir(&b, "other").is_none());
         assert_eq!(manifest(&new, b.parent().unwrap()), Some((t.path("packages/b"), Some("b".into()))));
+        assert!(!is_es_module(&new, &c) && is_es_module(&new, &t.path("src/x.js")) && !is_es_module(&new, &b));
         assert_eq!(listed(&old), before);
         let (tsconfigs, mut declarations) = listed(&new);
         declarations.sort();
