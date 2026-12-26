@@ -2750,6 +2750,43 @@ fn failed_imports_try_the_other_tsconfigs_that_govern_the_file() {
     assert_eq!(unresolvable(fixture), expected);
 }
 
+#[test]
+fn an_es_module_under_node_resolution_names_a_base_url_file_in_full() {
+    // The tsconfig.json at the root governs src/ with `nodenext` resolution
+    // and `baseUrl: "."`, in a package with `"type": "module"`. TypeScript
+    // takes a `baseUrl` name in an ES module as a file by its full name only:
+    // `vite` is not the folder vite/ there, it is the declared package;
+    // `vite/index.js` is the folder's file. A CommonJS file opens the folder.
+    //
+    // vite/tests has a tsconfig.json of its own, without `baseUrl`, where the
+    // import fails for want of an install. The one at the root names that
+    // file too and is tried then: it gives an ES module no folder either,
+    // and a `paths` name in full (`tiny`, `@lib/util.js`) as before.
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tsconfig-declared-package");
+    let targets = |dir: &std::path::Path| (targets_of(dir, "src/main.ts"), targets_of(dir, "src/legacy.cts"), targets_of(dir, "vite/tests/a.spec.ts"));
+    let commonjs = resolved(&[("vite", "vite/index.ts")]);
+    let fresh = (
+        resolved(&[("vite", "unresolvable"), ("vite/index.js", "vite/index.ts")]),
+        commonjs.clone(),
+        resolved(&[("vite", "unresolvable"), ("@lib/util.js", "lib/util.ts"), ("tiny", "lib/tiny.ts")]),
+    );
+    assert_eq!(targets(&fixture), fresh);
+    let dir = std::env::temp_dir().join(format!("detangle-base-url-in-full-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    copy_dir(&fixture, &dir);
+    std::fs::create_dir_all(dir.join("node_modules/vite")).unwrap();
+    std::fs::write(dir.join("node_modules/vite/package.json"), r#"{ "name": "vite", "version": "7.0.0", "main": "index.js" }"#).unwrap();
+    std::fs::write(dir.join("node_modules/vite/index.js"), "exports.build = 1;\n").unwrap();
+    let installed = targets(&dir);
+    std::fs::remove_dir_all(&dir).unwrap();
+    let package = (
+        resolved(&[("vite", "vite"), ("vite/index.js", "vite/index.ts")]),
+        commonjs,
+        resolved(&[("vite", "vite"), ("@lib/util.js", "lib/util.ts"), ("tiny", "lib/tiny.ts")]),
+    );
+    assert_eq!(installed, package);
+}
+
 #[cfg(unix)]
 #[test]
 fn a_dangling_workspace_link_stays_unresolvable() {

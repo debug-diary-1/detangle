@@ -1036,6 +1036,9 @@ struct Resolvers {
     /// The tsconfigs above a directory besides the nearest tsconfig.json,
     /// loaded when an import in it fails.
     projects: Projects,
+    /// The `paths` and `baseUrl` of the tsconfigs with Node's module
+    /// resolution (`node16`, `nodenext`), by path: `None` for any other.
+    node_names: Mutex<HashMap<PathBuf, Option<Arc<Fallback>>>>,
 }
 
 /// A tsconfig as the TypeScript program it describes.
@@ -1074,6 +1077,8 @@ struct Unlisted {
     options: Fallback,
     /// `allowJs`: without it no JavaScript file is in its program.
     allow_js: bool,
+    /// Whether its module resolution is Node's (`node16`, `nodenext`).
+    node: bool,
 }
 
 /// Programs whose tsconfig sets `customConditions`, each with its resolvers.
@@ -1171,9 +1176,25 @@ impl Resolvers {
         let mut map = self.unlisted.lock().unwrap();
         map.entry(nearest)
             .or_insert_with_key(|p| {
-                let options = Fallback::unlisted(p, &|name: &str| self.workspaces.linked(p, name))?;
+                let workspace = |name: &str| self.workspaces.linked(p, name);
+                let options = Fallback::unlisted(p, &workspace)?;
                 let co = &loaded.compiler_options;
-                Some(Arc::new(Unlisted { options, allow_js: co.allow_js.or(co.check_js) == Some(true) }))
+                let node = Emit::load(p, &workspace).node_exports() == Some(true);
+                Some(Arc::new(Unlisted { options, allow_js: co.allow_js.or(co.check_js) == Some(true), node }))
+            })
+            .clone()
+    }
+
+    /// The `paths` and `baseUrl` of the tsconfig at `path`, when its module
+    /// resolution is Node's (`node16`, `nodenext`), where an ES module names
+    /// a file in full.
+    fn node_names(&self, path: &Path) -> Option<Arc<Fallback>> {
+        let mut map = self.node_names.lock().unwrap();
+        map.entry(path.to_path_buf())
+            .or_insert_with_key(|p| {
+                let workspace = |name: &str| self.workspaces.linked(p, name);
+                let node = Emit::load(p, &workspace).node_exports() == Some(true);
+                node.then(|| Fallback::unlisted(p, &workspace)).flatten().map(Arc::new)
             })
             .clone()
     }
@@ -1510,6 +1531,7 @@ fn make_resolver(root: &Path, opts: &Options) -> Result<Resolvers> {
         exported: Mutex::default(),
         node_modules: Mutex::default(),
         projects: Projects::default(),
+        node_names: Mutex::default(),
     })
 }
 
@@ -1634,6 +1656,9 @@ struct DirMemo {
     /// The `node_modules` directories above the directory, nearest first,
     /// once asked.
     node_modules: Option<Arc<Vec<PathBuf>>>,
+    /// What an ES module's imports are instead of a file that the governing
+    /// tsconfig's `paths` or `baseUrl` don't name in full (`resolve_in_full`).
+    in_full: rustc_hash::FxHashMap<String, Option<Target>>,
     targets: rustc_hash::FxHashMap<String, Option<Target>>,
 }
 
@@ -1682,6 +1707,7 @@ impl DirMemo {
             self.own_packages.clear();
             self.node_modules = None;
             self.programs_above = None;
+            self.in_full.clear();
             self.targets.clear();
         }
     }
@@ -1696,10 +1722,57 @@ impl DirMemo {
                 t
             }
         };
+        if let Some(Target::Local(found)) = &t {
+            return self.resolve_in_full(resolver, from, spec, found).or(t);
+        }
         if !matches!(t, Some(Target::Unresolved)) {
             return t;
         }
         self.resolve_unlisted(resolver, from, spec).or_else(|| self.resolve_governing(resolver, from, spec)).or_else(|| self.resolve_referenced(resolver, from, spec, flags)).or(t)
+    }
+
+    /// In an ES module under `node16` or `nodenext` resolution, TypeScript
+    /// takes a name that `paths` or `baseUrl` give as a file by its full name
+    /// only (`vite/index.js`, which is `vite/index.ts`): it adds no extension
+    /// and opens no directory, where the resolver does both. So when the
+    /// governing tsconfig made `found` of a declared package's name that way
+    /// (a folder `vite` under `baseUrl`), the import is the package instead:
+    /// what `node_modules` has for it, or a package that isn't installed.
+    /// `None` when `found` stands.
+    fn resolve_in_full(&mut self, resolver: &Resolvers, from: &Path, spec: &str, found: &Path) -> Option<Target> {
+        if !is_bare(spec) || spec.starts_with('#') {
+            return None;
+        }
+        let tsconfig = self.tsconfig.as_ref()?;
+        let options = &tsconfig.compiler_options;
+        if options.base_url.is_none() && options.paths.is_none() {
+            return None;
+        }
+        let names = resolver.node_names(tsconfig.path())?;
+        if !is_es_module(from) || !resolver.workspaces.declares(from, package_name(spec)) {
+            return None;
+        }
+        if let Some(t) = self.in_full.get(spec) {
+            return t.clone();
+        }
+        let plain = resolver.plain.resolve_file(from, spec);
+        // Whether a name of the tsconfig's gives `found`, and in full; a
+        // `found` that none gives came another way, and stands.
+        let named = || {
+            names.candidates(spec, false).iter().find_map(|c| {
+                let name = c.to_string_lossy();
+                let in_full = named_in_full(&name, found);
+                (in_full || resolver.plain.resolve_file(from, &name).is_ok_and(|res| res.path() == found)).then_some(in_full)
+            })
+        };
+        let t = match plain {
+            Ok(res) if res.path() == found => None,
+            _ if named() != Some(false) => None,
+            Ok(res) => Some(classify(res.path(), spec)),
+            Err(_) => Some(Target::Unresolved),
+        };
+        self.in_full.insert(spec.to_string(), t.clone());
+        t
     }
 
     /// An import of one of the project's own packages that failed is tried
@@ -1766,23 +1839,27 @@ impl DirMemo {
     /// An import that fails in a file no tsconfig.json lists is tried with
     /// the `paths` and `baseUrl` of the nearest one: the file is in its
     /// program when a listed file imports it. A JavaScript file is only with
-    /// `allowJs`.
+    /// `allowJs`. An ES module takes its names in full (`full_names_only`).
     fn resolve_unlisted(&mut self, resolver: &Resolvers, from: &Path, spec: &str) -> Option<Target> {
         let unlisted = self.unlisted.get_or_insert_with(|| resolver.unlisted_for(from)).as_ref()?;
         let javascript = from.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e, "js" | "jsx" | "mjs" | "cjs"));
         if javascript && !unlisted.allow_js {
             return None;
         }
-        if let Some(t) = self.unlisted_targets.get(spec) {
+        let full = unlisted.node && full_names_only(resolver, from, spec);
+        if let Some(t) = self.unlisted_targets.get(spec).filter(|_| !full) {
             return t.clone();
         }
         // Nothing says a listed file reaches this one, so a link that an
         // install is yet to make isn't followed (`through_link`): the name
         // may as well be a package the file gets from node_modules after
         // it. The programs that do hold the file follow the link.
-        let found = unlisted.options.candidates(spec, false).iter().find_map(|c| resolver.plain.resolve_file(from, &c.to_string_lossy()).ok().filter(|res| !added_json(c, res.path())));
+        let named = |c: &PathBuf, res: &Resolution| !added_json(c, res.path()) && (!full || named_in_full(&c.to_string_lossy(), res.path()));
+        let found = unlisted.options.candidates(spec, false).iter().find_map(|c| resolver.plain.resolve_file(from, &c.to_string_lossy()).ok().filter(|res| named(c, res)));
         let t = found.map(|res| classify(res.path(), spec));
-        self.unlisted_targets.insert(spec.to_string(), t.clone());
+        if !full {
+            self.unlisted_targets.insert(spec.to_string(), t.clone());
+        }
         t
     }
 
@@ -1794,7 +1871,8 @@ impl DirMemo {
     /// file. Each applies its `paths`, `baseUrl` and `moduleSuffixes`, and
     /// its `customConditions` to a package's `exports`; the first that finds
     /// a file wins. The nearest tsconfig.json is one of them for a
-    /// JavaScript file it takes in with `checkJs` alone.
+    /// JavaScript file it takes in with `checkJs` alone. An ES module takes
+    /// the names of one with Node's resolution in full (`full_names_only`).
     fn resolve_governing(&mut self, resolver: &Resolvers, from: &Path, spec: &str) -> Option<Target> {
         let projects = self.projects.get_or_insert_with(|| resolver.projects_above(from)).clone();
         if self.governed_file != from {
@@ -1806,15 +1884,18 @@ impl DirMemo {
         for i in 0..self.governing.len() {
             let index = self.governing[i];
             let key = (index, spec.to_string());
-            let t = match self.project_targets.get(&key) {
+            let full = full_names_only(resolver, from, spec) && resolver.node_names(&projects[index].tsconfig).is_some();
+            let t = match self.project_targets.get(&key).filter(|_| !full) {
                 Some(t) => t.clone(),
                 None => {
                     let requests = projects[index].requests(spec, false);
-                    let found = requests.iter().find_map(|c| resolve_named(resolver, from, c));
+                    let found = requests.iter().find_map(|c| resolve_named(resolver, from, c).filter(|res| !full || named_in_full(c, res.path())));
                     let t = found.map(|res| classify(res.path(), spec));
                     let conditions = if package && t.is_none() { resolver.conditions_of(&projects[index].tsconfig) } else { None };
                     let t = t.or_else(|| resolve_with_conditions(resolver, from, spec, conditions.as_deref()?));
-                    self.project_targets.insert(key, t.clone());
+                    if !full {
+                        self.project_targets.insert(key, t.clone());
+                    }
                     t
                 }
             };
@@ -1824,6 +1905,19 @@ impl DirMemo {
         }
         None
     }
+}
+
+/// Whether an import of `spec` in `from` takes a name of a tsconfig with
+/// Node's resolution only in full (`resolve_in_full`): an ES module that
+/// imports a package a package.json declares.
+fn full_names_only(resolver: &Resolvers, from: &Path, spec: &str) -> bool {
+    is_bare(spec) && !spec.starts_with('#') && is_es_module(from) && resolver.workspaces.declares(from, package_name(spec))
+}
+
+/// Whether `name` is `found` in full: as written, or with the extension of
+/// the source that its output's stands for (`index.js` for `index.ts`).
+fn named_in_full(name: &str, found: &Path) -> bool {
+    Path::new(name) == found || crate::tsconfig_fallback::substituted(name).iter().any(|n| Path::new(n) == found)
 }
 
 /// The file that `name`, a path a tsconfig's `paths` or `baseUrl` gives for
@@ -2858,6 +2952,7 @@ struct Programs<'a> {
     /// The tsconfigs that another extends: with neither `files` nor
     /// `include` such a one is options for the others, and names no file.
     extended: HashSet<PathBuf>,
+    resolver: &'a Resolvers,
 }
 
 /// The tsconfigs with one set of options.
@@ -2867,6 +2962,9 @@ struct Group<'a> {
     referenced: Vec<Arc<Project>>,
     /// What the options resolve the project's specifiers to, where to anything.
     targets: HashMap<&'a str, Target>,
+    /// Those among them that the options don't name in full, when their
+    /// module resolution is Node's (`resolve_in_full`): none otherwise.
+    partly: HashSet<&'a str>,
 }
 
 /// An import that a tsconfig's `paths` and `baseUrl` are for: not relative.
@@ -2896,7 +2994,7 @@ impl<'a> Programs<'a> {
     /// finding a file for the import resolves to the same file. Where two
     /// programs name different files, TypeScript has two answers and the
     /// import stays unresolved.
-    fn answers(files: &'a [ScannedFile], tsconfigs: &[PathBuf], resolver: &Resolvers) -> Vec<(usize, usize, Target)> {
+    fn answers(files: &'a [ScannedFile], tsconfigs: &[PathBuf], resolver: &'a Resolvers) -> Vec<(usize, usize, Target)> {
         if resolver.manual_tsconfig.is_some() {
             return vec![];
         }
@@ -2914,12 +3012,12 @@ impl<'a> Programs<'a> {
         for p in all.iter().filter(|p| p.resolves()) {
             let at = *by_options.entry(p.options()).or_insert(groups.len());
             if at == groups.len() {
-                groups.push(Group { projects: vec![], referenced: vec![], targets: HashMap::new() });
+                groups.push(Group { projects: vec![], referenced: vec![], targets: HashMap::new(), partly: HashSet::new() });
             }
             groups[at].projects.push(p.clone());
         }
         // Few groups resolve any of the failed imports: only those are walked.
-        groups.par_iter_mut().for_each(|g| g.targets = Self::targets(resolver, &g.projects[0], &specs));
+        groups.par_iter_mut().for_each(|g| (g.targets, g.partly) = Self::targets(resolver, &g.projects[0], &specs));
         groups.retain(|g| g.targets.keys().any(|spec| failing.contains(spec)));
         let by_path: HashMap<&Path, &Arc<Project>> = all.iter().map(|p| (p.tsconfig.as_path(), p)).collect();
         for g in &mut groups {
@@ -2934,7 +3032,7 @@ impl<'a> Programs<'a> {
         }
         let paths: Vec<&Path> = files.iter().map(|f| f.path.as_path()).collect();
         let extended = all.iter().flat_map(|p| p.extends()).map(|base| crate::workspaces::normalize(base)).collect();
-        let programs = Programs { files, index: paths.iter().enumerate().map(|(i, p)| (*p, i)).collect(), paths, extended };
+        let programs = Programs { files, index: paths.iter().enumerate().map(|(i, p)| (*p, i)).collect(), paths, extended, resolver };
         let mut found: Vec<(usize, usize, &Target)> = groups.par_iter().flat_map_iter(|g| programs.walk(g)).collect();
         found.sort_by_key(|(i, j, _)| (*i, *j));
         found.dedup();
@@ -2946,8 +3044,9 @@ impl<'a> Programs<'a> {
     /// What the options of `project` resolve each of `specs` to, where they
     /// name a file that is there. Most name none (under `baseUrl` every
     /// specifier is a name), so one is looked for only when each directory
-    /// on its way lists what comes next.
-    fn targets(resolver: &Resolvers, project: &Project, specs: &HashSet<&'a str>) -> HashMap<&'a str, Target> {
+    /// on its way lists what comes next. And, for options with Node's
+    /// module resolution, which of them aren't named in full.
+    fn targets(resolver: &Resolvers, project: &Project, specs: &HashSet<&'a str>) -> (HashMap<&'a str, Target>, HashSet<&'a str>) {
         // A directory's entries in lower case, and each without its extensions.
         type Entries = (HashSet<String>, HashSet<String>);
         let listed: RefCell<HashMap<PathBuf, Rc<Entries>>> = RefCell::default();
@@ -2983,13 +3082,16 @@ impl<'a> Programs<'a> {
             }
             true
         };
+        let node = resolver.node_names(&project.tsconfig).is_some();
         let target = |spec: &&'a str| {
             // As TypeScript itself: nothing here stands in for the resolver.
             let requests = project.requests(spec, true);
-            let found = requests.iter().filter(|c| possible(c)).find_map(|c| resolve_named(resolver, &project.tsconfig, c))?;
-            Some((*spec, classify(found.path(), spec)))
+            let (name, found) = requests.iter().filter(|c| possible(c)).find_map(|c| Some((c, resolve_named(resolver, &project.tsconfig, c)?)))?;
+            Some((*spec, classify(found.path(), spec), node && !named_in_full(name, found.path())))
         };
-        specs.iter().filter_map(target).collect()
+        let found: Vec<(&'a str, Target, bool)> = specs.iter().filter_map(target).collect();
+        let partly = found.iter().filter(|(_, _, partly)| *partly).map(|(spec, _, _)| *spec).collect();
+        (found.into_iter().map(|(spec, target, _)| (spec, target)).collect(), partly)
     }
 
     /// The failed imports that the group's options resolve in the files its
@@ -3017,7 +3119,9 @@ impl<'a> Programs<'a> {
         let mut found = vec![];
         for (i, f) in self.files.iter().enumerate().filter(|(i, _)| inside[*i]) {
             for (j, imp) in f.imports.iter().enumerate().filter(|(_, imp)| failed(imp)) {
-                found.extend(group.targets.get(&*imp.specifier).map(|t| (i, j, t)));
+                // An ES module takes a name in full (`resolve_in_full`).
+                let partly = || group.partly.contains(&*imp.specifier) && full_names_only(self.resolver, &f.path, &imp.specifier);
+                found.extend(group.targets.get(&*imp.specifier).filter(|_| !partly()).map(|t| (i, j, t)));
             }
         }
         found

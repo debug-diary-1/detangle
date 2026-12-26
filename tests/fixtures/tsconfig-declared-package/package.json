@@ -1,0 +1,1 @@
+{ "name": "declared-package", "private": true, "type": "module", "dependencies": { "vite": "^7.0.0", "tiny": "^1.0.0" } }

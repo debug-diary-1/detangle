@@ -34,7 +34,13 @@ pub struct Workspaces {
     /// The package a directory's files can import by its own name: the name
     /// and directory of the nearest package.json, if it has `exports`.
     own: RwLock<HashMap<PathBuf, Option<(String, PathBuf)>>>,
+    /// What the package.json in a directory declares (`None` without one).
+    declared: RwLock<HashMap<PathBuf, Option<Arc<Declared>>>>,
 }
+
+/// The packages a package.json declares, each with whether its version is
+/// one that comes from the registry.
+type Declared = HashMap<String, bool>;
 
 /// By the directory whose `node_modules` holds the link: package name → the
 /// package's directory.
@@ -92,6 +98,32 @@ impl Workspaces {
         nearest.filter(|(name, _)| name == pkg).map(|(_, dir)| dir)
     }
 
+    /// Whether `pkg` is a package that an install brings for `from` from the
+    /// registry: the nearest package.json above it that declares `pkg` (or
+    /// its `@types` package) gives a version, not a directory.
+    pub fn declares(&self, from: &Path, pkg: &str) -> bool {
+        let types = match pkg.strip_prefix('@') {
+            Some(scoped) => format!("@types/{}", scoped.replacen('/', "__", 1)),
+            None => format!("@types/{pkg}"),
+        };
+        let found = from.ancestors().skip(1).find_map(|d| {
+            let declared = self.declared_in(d)?;
+            declared.get(pkg).or_else(|| declared.get(&types)).copied()
+        });
+        found == Some(true)
+    }
+
+    fn declared_in(&self, dir: &Path) -> Option<Arc<Declared>> {
+        if let Some(declared) = self.declared.read().unwrap().get(dir) {
+            return declared.clone();
+        }
+        let declared = read_json(&dir.join("package.json")).map(|json| {
+            let sections = DECLARED.iter().chain(&["peerDependencies"]).filter_map(|k| json.get(k)?.as_object());
+            Arc::new(sections.flatten().filter_map(|(name, version)| Some((name.clone(), from_registry(version.as_str()?)))).collect::<Declared>())
+        });
+        self.declared.write().unwrap().entry(dir.to_path_buf()).or_insert(declared).clone()
+    }
+
     /// The directory that `dir/node_modules/pkg` is a link to once the
     /// project is installed: only where an install puts the link in that
     /// very `node_modules`.
@@ -119,6 +151,14 @@ impl Workspaces {
 /// The package.json sections whose packages an install links for a
 /// workspace package.
 const DECLARED: [&str; 3] = ["dependencies", "devDependencies", "optionalDependencies"];
+
+/// Whether a dependency's version in package.json is one an install takes
+/// from the registry: a range, a tag or an alias, not a directory or a
+/// workspace package.
+fn from_registry(version: &str) -> bool {
+    const LOCAL: [&str; 8] = ["workspace:", "link:", "file:", "portal:", "catalog:", ".", "/", "~/"];
+    !LOCAL.iter().any(|prefix| version.starts_with(prefix))
+}
 
 fn read_json(p: &Path) -> Option<Value> {
     serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok()
