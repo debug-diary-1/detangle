@@ -3671,7 +3671,7 @@ impl<'a> Programs<'a> {
 /// program when a declaration outside its named files is asked about.
 struct Reached<'a> {
     files: &'a [ScannedFile],
-    index: OnceLock<HashMap<&'a Path, usize>>,
+    index: OnceLock<rustc_hash::FxHashMap<&'a Path, usize>>,
     /// The directories that hold a scanned file, at any depth.
     dirs: OnceLock<Vec<&'a Path>>,
     /// By tsconfig: for each scanned file, whether the program has it.
