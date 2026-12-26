@@ -652,7 +652,10 @@ impl Project {
             .iter()
             .flat_map(|json| json.get("references").and_then(Value::as_array).into_iter().flatten())
             .filter_map(|r| r.get("path").and_then(Value::as_str))
-            .map(|r| dir.join(r))
+            // One spelling for each project, however it is reached
+            // (`../b/../a` is `a`): projects that reference each other are
+            // then each loaded once.
+            .map(|r| PathBuf::from(absolute(dir, r).replace("\\[", "[").replace("\\]", "]")))
             .map(|p| if p.is_dir() { p.join("tsconfig.json") } else { p })
             .filter(|p| p.is_file())
             .collect();
@@ -824,6 +827,25 @@ impl Projects {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projects_that_reference_each_other_are_each_loaded_once() {
+        // Three projects that list one another under `references` with
+        // `../name`: however a path to one is spelled, it is one project.
+        let dir = std::env::temp_dir().join(format!("detangle-project-references-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (name, others) in [("a", ["b", "c"]), ("b", ["a", "c"]), ("c", ["a", "b"])] {
+            std::fs::create_dir_all(dir.join(name)).unwrap();
+            let refs: Vec<String> = others.iter().map(|o| format!(r#"{{ "path": "../{o}" }}"#)).collect();
+            std::fs::write(dir.join(name).join("tsconfig.json"), format!(r#"{{ "include": ["src"], "references": [{}] }}"#, refs.join(", "))).unwrap();
+        }
+        let projects = Projects::default();
+        let found = projects.above(&dir.join("a"), &dir, &|_: &Path, _: &str| None);
+        let mut names: Vec<String> = found.iter().map(|p| p.tsconfig.strip_prefix(&dir).unwrap().to_string_lossy().replace('\\', "/")).collect();
+        names.sort();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(names, ["a/tsconfig.json", "b/tsconfig.json", "c/tsconfig.json"]);
+    }
 
     #[test]
     fn candidates_follow_typescript_matching() {
