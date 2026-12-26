@@ -52,18 +52,31 @@ impl Workspaces {
     /// The directory an import of package `pkg` from file `from` would find
     /// through a `node_modules` link once the project is installed.
     pub fn linked(&self, from: &Path, pkg: &str) -> Option<PathBuf> {
+        self.link(from, pkg).map(|(dir, _)| dir)
+    }
+
+    /// `linked`, and whether a nearer link to a directory that isn't there
+    /// was passed over for it.
+    pub fn link(&self, from: &Path, pkg: &str) -> Option<(PathBuf, bool)> {
         let dir = from.parent()?;
         let cached = self.above.read().unwrap().get(dir).cloned();
         let roots = cached.unwrap_or_else(|| {
             let found: Vec<Arc<Root>> = dir.ancestors().filter_map(|d| self.root(d)).collect();
             self.above.write().unwrap().entry(dir.to_path_buf()).or_insert(Arc::new(found)).clone()
         });
-        roots
+        // Node looks in each ancestor's node_modules, nearest first.
+        let mut links = roots
             .iter()
             .filter(|r| r.names.contains(pkg))
-            // Node looks in each ancestor's node_modules, nearest first.
-            .find_map(|r| dir.ancestors().take_while(|d| d.starts_with(&r.dir)).find_map(|d| r.links.get(d)?.get(pkg)))
-            .cloned()
+            .flat_map(|r| dir.ancestors().take_while(|d| d.starts_with(&r.dir)).filter_map(|d| r.links.get(d)?.get(pkg)));
+        let nearest = links.next()?;
+        // A link to a directory that isn't there is no package to Node,
+        // which goes on up; when no link further up has one, the nearest
+        // stands: the import fails until its directory is made.
+        if nearest.is_dir() {
+            return Some((nearest.clone(), false));
+        }
+        Some(links.find(|target| target.is_dir()).map_or((nearest.clone(), false), |further| (further.clone(), true)))
     }
 
     /// The directory of the package `from` is a file of, when `pkg` is that

@@ -1532,6 +1532,16 @@ fn parse<'a>(alloc: &'a Allocator, path: &Path, source: &'a str, st: SourceType)
     Parser::new(alloc, source, st).with_options(options).parse()
 }
 
+/// Whether Node reads the file as an ES module: by its extension, else by
+/// the nearest package.json.
+fn is_es_module(path: &Path) -> bool {
+    match path.extension().and_then(|e| e.to_str()) {
+        Some("mts" | "mjs") => true,
+        Some("cts" | "cjs") => false,
+        _ => in_es_module_package(path),
+    }
+}
+
 /// Whether the nearest package.json makes its `.js` files ES modules.
 fn in_es_module_package(path: &Path) -> bool {
     path.ancestors()
@@ -1722,11 +1732,7 @@ fn resolve_own_output(resolver: &Resolvers, from: &Path, spec: &str) -> Option<T
     };
     let variant = resolver.variant(from);
     let conditions = &variant.as_ref().map_or(&resolver.main, |v| &v.main).options().condition_names;
-    let es_module = match from.extension().and_then(|e| e.to_str()) {
-        Some("mts" | "mjs") => true,
-        Some("cts" | "cjs") => false,
-        _ => in_es_module_package(from),
-    };
+    let es_module = is_es_module(from);
     for program in resolver.programs_of(from).iter().filter(|p| p.tsconfig.starts_with(package)) {
         let emit = program.emit.get_or_init(|| Emit::load(&program.tsconfig, &|name: &str| resolver.workspaces.linked(&program.tsconfig, name)));
         let sources = match (&emit.root_dir, emit.composite) {
@@ -1880,15 +1886,20 @@ fn resolve_unlinked_workspace(resolver: &Resolvers, from: &Path, spec: &str, fal
 /// importer has a tsconfig's `customConditions`.
 fn resolve_unlinked(resolver: &Resolvers, from: &Path, spec: &str, variant: Option<&Variant>) -> Option<Target> {
     let pkg = package_name(spec);
-    let (dir, own) = match resolver.workspaces.linked(from, pkg) {
-        Some(dir) => (dir, false),
-        None => (resolver.workspaces.own(from, pkg)?, true),
+    let (dir, own, further_up) = match resolver.workspaces.link(from, pkg) {
+        Some((dir, further_up)) => (dir, false, further_up),
+        None => (resolver.workspaces.own(from, pkg)?, true, false),
     };
     let (main, without) = variant.map_or((&resolver.main, &resolver.without_condition), |v| (&v.main, &v.without_condition));
     let through_exports = std::iter::once(main).chain(without).find_map(|r| r.resolve(&dir, spec).ok());
     let res = match through_exports {
         Some(res) => res,
         None if own => return None,
+        // A package found past a nearer link to a directory that isn't
+        // there is what its `exports` name, when it has them. Without them
+        // an ES module under Node's resolution imports a file of it by its
+        // full name only: no directory, no added extension.
+        None if further_up && (has_exports(&dir) || (spec.len() > pkg.len() && is_es_module(from) && node_resolution(resolver, from))) => return None,
         None => resolver.plain.resolve_file(from, &source_request(&dir, spec[pkg.len()..].trim_start_matches('/'))).ok()?,
     };
     // With preserve_symlinks the import would stay at the link: an npm package.
@@ -1930,6 +1941,21 @@ fn resolve_conditioned(resolver: &Resolvers, from: &Path, spec: &str, variant: &
         return None;
     }
     resolve_unlinked(resolver, from, spec, Some(variant))
+}
+
+/// Whether a tsconfig that names the file sets Node's module resolution
+/// (`node16`, `nodenext`).
+fn node_resolution(resolver: &Resolvers, file: &Path) -> bool {
+    resolver.programs_of(file).iter().any(|program| {
+        let emit = program.emit.get_or_init(|| Emit::load(&program.tsconfig, &|name: &str| resolver.workspaces.linked(&program.tsconfig, name)));
+        emit.node_exports() == Some(true)
+    })
+}
+
+/// Whether the package.json in `dir` has `exports`.
+fn has_exports(dir: &Path) -> bool {
+    let json = std::fs::read(dir.join("package.json")).ok().and_then(|text| serde_json::from_slice::<serde_json::Value>(&text).ok());
+    json.is_some_and(|package| package.get("exports").is_some())
 }
 
 /// What a declaration file of an installed package brings into view.

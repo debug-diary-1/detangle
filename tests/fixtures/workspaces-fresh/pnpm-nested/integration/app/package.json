@@ -1,0 +1,1 @@
+{ "name": "app", "dependencies": { "@n/core": "link:./linked-by-the-build", "@n/router": "link:./linked-by-the-build", "@n/gone": "link:./linked-by-the-build" } }

@@ -2985,3 +2985,28 @@ fn pnpm_public_hoisting_links_workspace_packages_into_the_root() {
     let nothing = [("@h/themes", "unresolvable"), unhoisted[0], unhoisted[1], ("@h/themes/aura/button", "unresolvable"), unhoisted[0], ("@h/themes", "unresolvable")];
     assert_eq!((off, none, pnpm_8), (resolved(&nothing), resolved(&nothing), resolved(&nothing)));
 }
+
+/// A link to a directory that isn't there (a nested project whose lockfile
+/// links a package to a folder a build step makes) is no package for Node
+/// or TypeScript: they go on to the next `node_modules` up, where the
+/// workspace around it links the package.
+#[test]
+fn a_link_to_a_missing_directory_gives_way_to_one_further_up() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/workspaces-fresh/pnpm-nested");
+    assert_eq!(
+        targets_of(&dir, "integration/app/src/main.ts"),
+        // @n/core has `exports` without an entry for the package itself,
+        // and nothing further up links @n/gone: still reported.
+        resolved(&[
+            ("@n/router", "packages/router/index.ts"),
+            ("@n/router/testing", "packages/router/testing/index.ts"),
+            ("@n/core", "unresolvable"),
+            ("@n/gone", "unresolvable"),
+        ])
+    );
+    // An ES module under `nodenext` can't import a directory of a package.
+    assert_eq!(targets_of(&dir, "integration/esm/all.ts"), resolved(&[("@n/router", "packages/router/index.ts"), ("@n/router/testing", "unresolvable")]));
+    // `check` reports the three, and its note on build output copes with
+    // `exports` that have no entry for the package itself.
+    assert_eq!(unresolvable("tests/fixtures/workspaces-fresh/pnpm-nested").len(), 3);
+}

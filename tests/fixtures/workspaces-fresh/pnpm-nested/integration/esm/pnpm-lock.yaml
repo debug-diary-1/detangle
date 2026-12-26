@@ -1,0 +1,9 @@
+lockfileVersion: '9.0'
+
+importers:
+
+  .:
+    dependencies:
+      '@n/router':
+        specifier: link:./linked-by-the-build
+        version: link:linked-by-the-build

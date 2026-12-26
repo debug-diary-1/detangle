@@ -1090,7 +1090,7 @@ impl Unbuilt {
                 out.iter_mut().for_each(|s| s.truncate(s.find('*').unwrap_or(s.len())));
             }
             (Some(""), None) => leaves(exports, &mut out),
-            (Some(""), Some(keys)) => leaves(&keys["."], &mut out),
+            (Some(""), Some(keys)) => keys.get(".").into_iter().for_each(|v| leaves(v, &mut out)),
             (Some(_), None) => {}
             (Some(sub), Some(keys)) => {
                 let sub = format!("./{sub}");
