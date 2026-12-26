@@ -1,0 +1,1 @@
+{ "name": "exports-array", "private": true, "workspaces": ["packages/*"], "dependencies": { "arr": "1.0.0" } }

@@ -1,0 +1,1 @@
+{ "compilerOptions": { "module": "esnext", "moduleResolution": "bundler", "customConditions": ["source"], "strict": true }, "include": ["src"] }

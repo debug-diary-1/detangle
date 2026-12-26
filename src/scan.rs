@@ -2168,7 +2168,8 @@ fn resolve(resolver: &Resolvers, from: &Path, spec: &str, fallback: Option<&Fall
                     return Some(classify(res.path(), spec));
                 }
             }
-            if let Some(t) = resolve_own_output(resolver, from, spec).or_else(|| resolve_unbuilt_workspace(resolver, from, spec, fallback)) {
+            let conditions = &variant.as_ref().map_or(&resolver.main, |v| &v.main).options().condition_names;
+            if let Some(t) = resolve_own_output(resolver, from, spec).or_else(|| resolve_unbuilt_workspace(resolver, from, spec, fallback)).or_else(|| resolve_listed(resolver, from, spec, conditions)) {
                 return Some(t);
             }
             // Types-only packages (`import type { X } from "estree"`) live in @types.
@@ -2543,17 +2544,22 @@ fn targets_of(map: &serde_json::Value, subpath: &str, conditions: Option<&[Strin
         }
     }
     let mut out = vec![];
+    if let Some((target, star)) = entry_of(map, subpath) {
+        collect(target, star, conditions, &mut out);
+    }
+    out
+}
+
+/// What a package.json `exports` or `imports` map has for `subpath`, and
+/// what the `*` of the pattern stands for when a pattern has it.
+fn entry_of<'m, 's>(map: &'m serde_json::Value, subpath: &'s str) -> Option<(&'m serde_json::Value, Option<&'s str>)> {
     let subpaths = map.as_object().filter(|o| o.keys().any(|k| k.starts_with(['.', '#'])));
     let Some(subpaths) = subpaths else {
         // `exports` without subpaths is the package itself.
-        if subpath == "." {
-            collect(map, None, conditions, &mut out);
-        }
-        return out;
+        return (subpath == ".").then_some((map, None));
     };
     if let Some(target) = subpaths.get(subpath) {
-        collect(target, None, conditions, &mut out);
-        return out;
+        return Some((target, None));
     }
     // A pattern: one `*`; the longest part before it wins.
     let patterns = subpaths.iter().filter_map(|(key, target)| {
@@ -2561,10 +2567,26 @@ fn targets_of(map: &serde_json::Value, subpath: &str, conditions: Option<&[Strin
         let star = subpath.strip_prefix(before)?.strip_suffix(after)?;
         (!star.is_empty()).then_some((before.len(), star, target))
     });
-    if let Some((_, star, target)) = patterns.max_by_key(|(before, _, _)| *before) {
-        collect(target, Some(star), conditions, &mut out);
+    patterns.max_by_key(|(before, _, _)| *before).map(|(_, star, target)| (target, Some(star)))
+}
+
+/// An import of a package installed in a `node_modules` above `from`, not
+/// one of the project's own, which failed where its `exports` have a list
+/// of targets (`"types": ["./x.d.ts", "./generic.d.ts"]`): the resolver, as
+/// Node, takes the first target of a list, there or not; TypeScript tries
+/// each in turn and takes the first whose file is there. The entry is read
+/// as for a package of the project's own (`exported_file`), under
+/// `conditions`. An entry without a list is left as the resolver found it.
+fn resolve_listed(resolver: &Resolvers, from: &Path, spec: &str, conditions: &[String]) -> Option<Target> {
+    fn has_list(target: &serde_json::Value) -> bool {
+        target.is_array() || target.as_object().is_some_and(|by_condition| by_condition.values().any(has_list))
     }
-    out
+    let pkg = package_name(spec);
+    let installed = resolver.node_modules_from(from.parent()?).iter().map(|modules| modules.join(pkg)).find(|dir| dir.is_dir())?;
+    let package = dunce::canonicalize(&installed).ok()?;
+    let map = resolver.exports_of(&package)?;
+    entry_of(&map, &format!(".{}", &spec[pkg.len()..])).filter(|(target, _)| has_list(target))?;
+    Some(classify(&exported_file(resolver, &package, spec, conditions)?, spec))
 }
 
 /// A workspace package of this project (linked into node_modules, its real

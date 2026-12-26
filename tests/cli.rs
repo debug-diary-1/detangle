@@ -99,6 +99,49 @@ fn exports_with_no_existing_target_stay_unresolvable() {
 }
 
 #[test]
+fn a_list_of_exports_targets_gives_the_first_file_that_is_there_in_an_installed_package_too() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/exports-array");
+    let targets = |dir: &std::path::Path| {
+        // `arr` is installed, and its `exports` have a list: TypeScript takes
+        // the first target whose file is there, past a `null` in the list;
+        // the resolver, as Node, stops at the first one. With no file of the
+        // list there, the import stays unresolved.
+        //
+        // As for a package of the project's own: without the `source`
+        // condition, the declaration that stands for every icon, for a name
+        // the entry has a file for.
+        assert_eq!(
+            targets_of(dir, "packages/app/src/a.ts"),
+            resolved(&[
+                ("@w/icons/icons/Add", "packages/icons/icon.d.ts"),
+                ("@w/icons/icons/Remove", "unresolvable"),
+                ("@w/icons/none/Add", "unresolvable"),
+                ("arr/x", "arr"),
+                ("arr/gone", "unresolvable"),
+            ])
+        );
+        // With the tsconfig's `source` condition: the file that one names.
+        assert_eq!(
+            targets_of(dir, "packages/parcel/src/a.ts"),
+            resolved(&[("@w/icons/icons/Add", "packages/icons/svg/Add.svg"), ("@w/icons/icons/Remove", "unresolvable")])
+        );
+    };
+    targets(&fixture);
+    // The same through the link an install makes.
+    #[cfg(unix)]
+    {
+        let dir = std::env::temp_dir().join(format!("detangle-exports-array-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        copy_dir(&fixture, &dir);
+        std::fs::create_dir_all(dir.join("node_modules/@w")).unwrap();
+        std::os::unix::fs::symlink("../../packages/icons", dir.join("node_modules/@w/icons")).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        targets(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[test]
 fn why_prints_shortest_chain() {
     let (out, code) = detangle(&["why", "src/index.ts", "helper.test.ts", "-C", FIXTURE]);
     assert_eq!(code, 0);
