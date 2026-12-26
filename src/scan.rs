@@ -560,13 +560,14 @@ impl Session {
         let r = &self.resolver;
         if r.use_custom_conditions && r.manual_tsconfig.is_none() {
             let reached = Reached::new(&self.files);
+            let elsewhere = r.conditioning(&self.tsconfigs);
             // Read first: what a program holds follows from every file's imports.
             self.conditioned = self
                 .files
                 .par_iter()
                 .enumerate()
                 .filter_map(|(i, f)| {
-                    let a = conditioned(r, &reached, f);
+                    let a = conditioned(r, &reached, &elsewhere, f);
                     (!a.is_empty()).then_some((i, a))
                 })
                 .collect();
@@ -1364,21 +1365,31 @@ impl Resolvers {
     /// each directory above it, nearest first. Also when a tsconfig of its
     /// own names the file: TypeScript resolves its imports in every program
     /// that holds it, each with its own options. A JavaScript file is only
-    /// in a program with `allowJs`.
-    fn conditions_reaching(&self, reached: &Reached, file: &Path) -> Vec<Arc<Variant>> {
+    /// in a program with `allowJs`. Then those of `elsewhere`, the programs
+    /// with `customConditions` anywhere in the project (`conditioning`): a
+    /// tool beside the application that imports the application's files
+    /// has them in its program as well.
+    fn conditions_reaching(&self, reached: &Reached, elsewhere: &Conditions, file: &Path) -> Vec<Arc<Variant>> {
         let mut found: Vec<Arc<Variant>> = vec![];
         let Some(dir) = file.parent() else { return found };
         let above = self.conditions_above(dir);
-        if above.is_empty() {
-            return found;
-        }
         let js = is_javascript(file);
-        for (program, v) in above.iter().filter(|(p, _)| (p.roots.allow_js || !js) && !p.roots.contains(file)) {
-            if !found.iter().any(|f| Arc::ptr_eq(f, v)) && reached.by(self, program, file) {
+        for (program, v) in above.iter().chain(elsewhere.iter()).filter(|(p, _)| p.roots.allow_js || !js) {
+            if !found.iter().any(|f| Arc::ptr_eq(f, v)) && reached.by(self, program, file) && !program.roots.contains(file) {
                 found.push(v.clone());
             }
         }
         found
+    }
+
+    /// The programs of `tsconfigs`, the project's, that set
+    /// `customConditions`, with those conditions.
+    fn conditioning(&self, tsconfigs: &[PathBuf]) -> Conditions {
+        let program = |tsconfig: &PathBuf| {
+            let variant = self.variant_of(tsconfig)?;
+            Some((self.programs_in(tsconfig.parent()?).iter().find(|p| p.tsconfig == *tsconfig)?.clone(), variant))
+        };
+        Arc::new(tsconfigs.iter().filter_map(program).collect())
     }
 
     /// The programs of the tsconfigs in `dir` and in each directory above it
@@ -2790,14 +2801,14 @@ fn resolve_unlinked(resolver: &Resolvers, from: &Path, spec: &str, variant: Opti
 /// tsconfig naming it: TypeScript compiles what the named files import with
 /// the same options. A file that no program reaches keeps Node's conditions,
 /// and its import of an unbuilt entry stays unresolved.
-fn conditioned(resolver: &Resolvers, reached: &Reached, f: &ScannedFile) -> Vec<(usize, Target)> {
+fn conditioned(resolver: &Resolvers, reached: &Reached, elsewhere: &Conditions, f: &ScannedFile) -> Vec<(usize, Target)> {
     let mut answers = vec![];
     let mut variants = None;
     for (j, imp) in f.imports.iter().enumerate() {
         if imp.target != Target::Unresolved || !is_bare(&imp.specifier) {
             continue;
         }
-        let variants = variants.get_or_insert_with(|| resolver.conditions_reaching(reached, &f.path));
+        let variants = variants.get_or_insert_with(|| resolver.conditions_reaching(reached, elsewhere, &f.path));
         if let Some(t) = variants.iter().find_map(|v| resolve_conditioned(resolver, &f.path, &imp.specifier, v)) {
             answers.push((j, t));
         }

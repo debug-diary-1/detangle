@@ -2929,7 +2929,8 @@ fn a_package_imports_itself_by_name_through_its_exports() {
 
 /// A file is in a TypeScript program when the tsconfig names it or a file
 /// the tsconfig names imports it (a JavaScript file only with `allowJs`),
-/// and then resolves with that tsconfig's `customConditions`.
+/// and then resolves with that tsconfig's `customConditions`, wherever in
+/// the project the tsconfig is.
 #[test]
 fn custom_conditions_apply_to_the_files_a_program_reaches() {
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/conditions-reached");
@@ -2947,6 +2948,9 @@ fn custom_conditions_apply_to_the_files_a_program_reaches() {
             // A file that a tsconfig of its own names, without the condition,
             // and that main.ts imports: the studio's program has it too.
             of("apps/studio/starter/src/button.ts"),
+            // A file that a program elsewhere in the project has: tools/cli,
+            // with the condition, imports it; its own tsconfig has none.
+            of("apps/far/src/index.ts"),
             // Still reported, as the package's other entry is build output:
             // a script nothing in the program imports, and a JavaScript file
             // imported in a program without `allowJs`.
@@ -2954,9 +2958,10 @@ fn custom_conditions_apply_to_the_files_a_program_reaches() {
             of("apps/plain/src/page.js"),
             // Beside it, a file only its own tsconfig has.
             of("apps/studio/starter/src/alone.ts"),
+            of("apps/far/src/alone.ts"),
         ]
     };
-    let want = [source, source, source, source, source, "unresolvable", "unresolvable", "unresolvable"].map(String::from);
+    let want = [source, source, source, source, source, source, "unresolvable", "unresolvable", "unresolvable", "unresolvable"].map(String::from);
     assert_eq!(targets(&fixture), want);
     // The same with the links an install makes.
     #[cfg(unix)]
