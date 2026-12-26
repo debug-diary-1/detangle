@@ -26,7 +26,7 @@ type Paths = Vec<(String, Vec<String>)>;
 pub type Workspace<'a> = &'a dyn Fn(&str) -> Option<PathBuf>;
 
 pub struct Fallback {
-    /// The tsconfig that failed to load.
+    /// The tsconfig that failed to load, or that doesn't list the file.
     pub tsconfig: PathBuf,
     /// The `extends` entries that can't be found, with the tsconfig naming
     /// each: in its own chain, or in that of a project it `references`.
@@ -198,7 +198,19 @@ impl Fallback {
         if out.missing.is_empty() && out.workspace.is_empty() {
             return None;
         }
-        let mut found = options(tsconfig, 0, workspace);
+        Some(Fallback::with(tsconfig, options(tsconfig, 0, workspace), out.missing, out.workspace))
+    }
+
+    /// The `paths` and `baseUrl` of a tsconfig that loads, for a file its
+    /// `files` and `include` don't name: TypeScript compiles what the named
+    /// files import as well, with the same options. `None` when the tsconfig
+    /// sets neither.
+    pub fn unlisted(tsconfig: &Path, workspace: Workspace) -> Option<Fallback> {
+        let found = options(tsconfig, 0, workspace);
+        (found.paths.is_some() || found.base_url.is_some()).then(|| Fallback::with(tsconfig, found, vec![], vec![]))
+    }
+
+    fn with(tsconfig: &Path, mut found: Found, missing: Vec<(PathBuf, String)>, workspace: Vec<(String, PathBuf)>) -> Fallback {
         // `${configDir}` is the directory of the tsconfig that is loaded,
         // also in a base that declares it.
         let config_dir = tsconfig.parent().unwrap_or(Path::new(".")).to_string_lossy().into_owned();
@@ -215,7 +227,7 @@ impl Fallback {
         // As in TypeScript: `paths` are relative to `baseUrl` when there is
         // one, else to the tsconfig that declares them.
         let paths_base = found.base_url.clone().unwrap_or(defined_in);
-        Some(Fallback { tsconfig: tsconfig.to_path_buf(), missing: out.missing, workspace: out.workspace, paths, paths_base, base_url: found.base_url })
+        Fallback { tsconfig: tsconfig.to_path_buf(), missing, workspace, paths, paths_base, base_url: found.base_url }
     }
 
     /// Where a bare `spec` may live, in the order TypeScript tries: the

@@ -818,6 +818,9 @@ struct Resolvers {
     /// Tsconfigs that failed to load, by path: their own `paths` and
     /// `baseUrl` (`None` when nothing in them is missing).
     fallbacks: Mutex<HashMap<PathBuf, Option<Arc<Fallback>>>>,
+    /// Tsconfigs that load but don't list a file under them, by path: their
+    /// `paths` and `baseUrl` (`None` when they set neither).
+    unlisted: Mutex<HashMap<PathBuf, Option<Arc<Unlisted>>>>,
     /// The project's workspace packages, for when nothing is installed.
     workspaces: crate::workspaces::Workspaces,
     /// Declaration files of installed packages that the project references,
@@ -825,6 +828,14 @@ struct Resolvers {
     declarations: Mutex<HashMap<PathBuf, Arc<Declarations>>>,
     /// The TypeScript programs of the tsconfigs in a directory.
     programs: Mutex<HashMap<PathBuf, Arc<Vec<Roots>>>>,
+}
+
+/// A tsconfig that loads but doesn't list a file under it.
+struct Unlisted {
+    /// Its `paths` and `baseUrl`.
+    options: Fallback,
+    /// `allowJs`: without it no JavaScript file is in its program.
+    allow_js: bool,
 }
 
 /// `main` and `without_condition` with extra leading condition names.
@@ -893,6 +904,26 @@ impl Resolvers {
         // A base config in a workspace package is found where an install
         // would link that package for the tsconfig's own folder.
         map.entry(tsconfig).or_insert_with_key(|p| Fallback::load(p, &|name: &str| self.workspaces.linked(p, name)).map(Arc::new)).clone()
+    }
+
+    /// The `paths` and `baseUrl` of the nearest tsconfig.json above `file`,
+    /// a file that no tsconfig.json governs: none names it in `files` or
+    /// `include` (they name entry points, say). TypeScript compiles what the
+    /// named files import too, with that tsconfig's options.
+    fn unlisted_for(&self, file: &Path) -> Option<Arc<Unlisted>> {
+        if self.manual_tsconfig.is_some() {
+            return None;
+        }
+        let nearest = file.ancestors().skip(1).map(|d| d.join("tsconfig.json")).find(|p| p.is_file())?;
+        let loaded = self.main.resolve_tsconfig(&nearest).ok()?;
+        let mut map = self.unlisted.lock().unwrap();
+        map.entry(nearest)
+            .or_insert_with_key(|p| {
+                let options = Fallback::unlisted(p, &|name: &str| self.workspaces.linked(p, name))?;
+                let co = &loaded.compiler_options;
+                Some(Arc::new(Unlisted { options, allow_js: co.allow_js.or(co.check_js) == Some(true) }))
+            })
+            .clone()
     }
 
     /// Notes about tsconfigs that failed to load.
@@ -997,6 +1028,7 @@ fn make_resolver(root: &Path, opts: &Options) -> Result<Resolvers> {
         builtins_add: r.builtins_add.clone(),
         manual_tsconfig: opts.tsconfig.as_ref().map(|p| root.join(p)),
         fallbacks: Mutex::default(),
+        unlisted: Mutex::default(),
         workspaces: Default::default(),
         declarations: Mutex::default(),
         programs: Mutex::default(),
@@ -1088,6 +1120,11 @@ struct DirMemo {
     tsconfig: Option<std::sync::Arc<oxc_resolver::TsConfig>>,
     /// When the governing tsconfig failed to load: its own `paths` and `baseUrl`.
     fallback: Option<Arc<Fallback>>,
+    /// When no tsconfig.json lists the file: the `paths` and `baseUrl` of the
+    /// nearest one, looked up at the first import that fails.
+    unlisted: Option<Option<Arc<Unlisted>>>,
+    /// What those resolve the imports that failed to.
+    unlisted_targets: rustc_hash::FxHashMap<String, Option<Target>>,
     targets: rustc_hash::FxHashMap<String, Option<Target>>,
 }
 
@@ -1102,7 +1139,10 @@ impl DirMemo {
         // A tsconfig that fails to load governs nothing; resolution then
         // falls back to the plain resolver, which ignores tsconfigs, plus the
         // failed tsconfig's own `paths` and `baseUrl`.
-        let (tsconfig, fallback) = match resolver.main.find_tsconfig(file) {
+        let found = resolver.main.find_tsconfig(file);
+        // Every tsconfig.json above the file loads, and none lists it.
+        let ungoverned = matches!(found, Ok(None));
+        let (tsconfig, fallback) = match found {
             Ok(t) => (t, None),
             Err(_) if same_place && self.tsconfig.is_none() && self.fallback.is_some() => (None, self.fallback.clone()),
             Err(_) => (None, resolver.fallback_for(file)),
@@ -1120,16 +1160,40 @@ impl DirMemo {
             self.dir = dir.to_path_buf();
             self.tsconfig = tsconfig;
             self.fallback = fallback;
+            self.unlisted = (!ungoverned).then_some(None);
+            self.unlisted_targets.clear();
             self.targets.clear();
         }
     }
 
     fn resolve(&mut self, resolver: &Resolvers, from: &Path, spec: &str) -> Option<Target> {
-        if let Some(t) = self.targets.get(spec) {
+        let t = match self.targets.get(spec) {
+            Some(t) => t.clone(),
+            None => {
+                let t = resolve(resolver, from, spec, self.fallback.as_deref());
+                self.targets.insert(spec.to_string(), t.clone());
+                t
+            }
+        };
+        if matches!(t, Some(Target::Unresolved)) { self.resolve_unlisted(resolver, from, spec).or(t) } else { t }
+    }
+
+    /// An import that fails in a file no tsconfig.json lists is tried with
+    /// the `paths` and `baseUrl` of the nearest one: the file is in its
+    /// program when a listed file imports it. A JavaScript file is only with
+    /// `allowJs`.
+    fn resolve_unlisted(&mut self, resolver: &Resolvers, from: &Path, spec: &str) -> Option<Target> {
+        let unlisted = self.unlisted.get_or_insert_with(|| resolver.unlisted_for(from)).as_ref()?;
+        let javascript = from.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e, "js" | "jsx" | "mjs" | "cjs"));
+        if javascript && !unlisted.allow_js {
+            return None;
+        }
+        if let Some(t) = self.unlisted_targets.get(spec) {
             return t.clone();
         }
-        let t = resolve(resolver, from, spec, self.fallback.as_deref());
-        self.targets.insert(spec.to_string(), t.clone());
+        let found = unlisted.options.candidates(spec).iter().find_map(|c| resolver.plain.resolve_file(from, &c.to_string_lossy()).ok());
+        let t = found.map(|res| classify(res.path(), spec));
+        self.unlisted_targets.insert(spec.to_string(), t.clone());
         t
     }
 }

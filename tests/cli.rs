@@ -1231,6 +1231,35 @@ fn tsconfig_extends_is_read_from_a_workspace_package_that_is_not_installed() {
     assert!(!stderr.contains("can't be found"), "{stderr}");
 }
 
+/// A tsconfig whose `files` name only the entry points: TypeScript compiles
+/// what they import too, with the same `paths`, so an alias in a file the
+/// tsconfig doesn't list resolves through it (here inherited by `extends`).
+#[test]
+fn tsconfig_paths_apply_to_files_its_entry_points_import() {
+    let fixture = "tests/fixtures/tsconfig-entry-files";
+    let (out, _) = detangle(&["graph", fixture, "-f", "json"]);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let modules = v["modules"].as_array().unwrap();
+    let deps_of = |id: &str| -> Vec<&str> {
+        let module = modules.iter().find(|m| m["id"] == id).unwrap();
+        module["dependencies"].as_array().unwrap().iter().map(|d| d["module"].as_str().unwrap()).collect()
+    };
+    let deps = deps_of("src/app.ts");
+    assert!(deps.contains(&"src/routes.ts"), "{deps:?}"); // "@/routes"
+    // A Vue component, which a tsconfig lists only when `include` names `.vue`.
+    assert_eq!(deps_of("src/App.vue"), ["src/routes.ts"]);
+    // An import that resolves without the tsconfig keeps its target: the
+    // installed package, also where `paths` has an entry for the name.
+    assert!(deps.contains(&"lib") && !deps.contains(&"src/local-lib.ts"), "{deps:?}");
+    // Still reported: the alias of a tsconfig that doesn't list the file,
+    // when one further up includes it; the alias in a file that another
+    // tsconfig, without it, includes; in a JavaScript file, which a tsconfig
+    // without `allowJs` never compiles; and an alias to a file that isn't there.
+    let s = |from: &str, to: &str| (from.to_string(), to.to_string());
+    let expected = [s("other/pkg/test.ts", "~/entry"), s("other/x.ts", "@/routes"), s("scripts/tool.mjs", "@/routes"), s("src/app.ts", "@/gone")];
+    assert_eq!(unresolvable(fixture), expected);
+}
+
 fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
     std::fs::create_dir_all(to).unwrap();
     for e in std::fs::read_dir(from).unwrap() {
