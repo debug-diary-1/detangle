@@ -1,0 +1,5 @@
+{
+  "extends": "../../../tsconfig.base.json",
+  "compilerOptions": { "composite": true, "paths": { "#lib/*": ["../src/*"] } },
+  "include": ["../src/a.ts", "../src/b.ts"]
+}

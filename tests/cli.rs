@@ -2670,3 +2670,56 @@ fn relative_imports_take_the_extension_typescript_substitutes() {
     let s = |from: &str, to: &str| (from.to_string(), to.to_string());
     assert_eq!(unresolvable(fixture), [s("src/main.ts", "./cross.mts"), s("src/main.ts", "./gone.ts")]);
 }
+
+/// An import that fails with the nearest tsconfig.json is tried with the
+/// other tsconfigs that govern the file: a `tsconfig.*.json` next to it or
+/// further up, a tsconfig.json above it, a project it `references`, each
+/// only for the files its `files`, `include` and `exclude` name.
+#[test]
+fn failed_imports_try_the_other_tsconfigs_that_govern_the_file() {
+    let fixture = "tests/fixtures/tsconfig-other-projects";
+    let (out, _) = detangle(&["graph", fixture, "-f", "json"]);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let modules = v["modules"].as_array().unwrap();
+    let target = |id: &str, spec: &str| {
+        let module = modules.iter().find(|m| m["id"] == id).unwrap();
+        let dep = module["dependencies"].as_array().unwrap().iter().find(|d| d["specifier"] == spec).unwrap();
+        dep["module"].as_str().unwrap().to_string()
+    };
+    // tsconfig.spec.json at the root names the tests, and has the alias.
+    assert_eq!(target("packages/app/src/main.spec.ts", "@acme/ui"), "packages/ui/src/index.ts");
+    // tsconfig.web.json next to the nearest tsconfig.json: `paths`, and
+    // `moduleSuffixes` for relative imports, index files and `paths` targets.
+    let main = "packages/app/src/main.ts";
+    assert_eq!(target(main, "~/util"), "packages/app/src/util.ts");
+    assert_eq!(target(main, "./Button"), "packages/app/src/Button.web.ts");
+    assert_eq!(target(main, "./Icon.js"), "packages/app/src/Icon.web.tsx");
+    assert_eq!(target(main, "./menu"), "packages/app/src/menu/index.web.ts");
+    assert_eq!(target(main, "~/Label"), "packages/app/src/Label.web.ts");
+    // The root tsconfig.json has an alias the nearer one lacks.
+    assert_eq!(target(main, "@root/ui/src/index"), "packages/ui/src/index.ts");
+    assert_eq!(target("apps/tool.ts", "@root/ui/src/index"), "packages/ui/src/index.ts");
+    // A project the nearest tsconfig.json references (the resolver finds a
+    // direct reference by itself; kept here as part of the same rule).
+    assert_eq!(target("packages/lib/src/a.ts", "#lib/b"), "packages/lib/src/b.ts");
+    // Still reported: an alias of a tsconfig that doesn't name the file (in
+    // `include`, or by `exclude`), or that names no files at all and is only
+    // there to be extended (tsconfig.aliases.json); a file that isn't there; and
+    // a name that only matches a file by adding `.json`.
+    let s = |from: &str, to: &str| (from.to_string(), to.to_string());
+    let expected = [
+        // `include: ["apps/*"]` names the files in apps, not below its folders.
+        s("apps/site/src/page.ts", "@root/ui/src/index"),
+        s("packages/app/src/main.spec.ts", "./Button"),
+        s("packages/app/src/main.spec.ts", "@acme/gone"),
+        s("packages/app/src/main.spec.ts", "@acme/settings"),
+        s("packages/app/src/main.spec.ts", "~/util"),
+        s("packages/app/src/main.ts", "./Gone"),
+        s("packages/app/src/main.ts", "@acme/ui"),
+        s("packages/app/src/native/n.ts", "@base/ui/src/index"),
+        s("packages/app/src/native/n.ts", "@root/ui/src/index"),
+        s("packages/app/src/native/n.ts", "~/util"),
+        s("packages/lib/src/c.ts", "#lib/b"),
+    ];
+    assert_eq!(unresolvable(fixture), expected);
+}

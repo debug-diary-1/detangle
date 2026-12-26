@@ -25,7 +25,7 @@ use serde::Serialize;
 
 use crate::aliases::{Aliases, Rewrite};
 use crate::config::Options;
-use crate::tsconfig_fallback::{Extras, Fallback, Roots};
+use crate::tsconfig_fallback::{Extras, Fallback, Project, Projects, Roots};
 use crate::sfc;
 
 pub const SOURCE_EXTS: &[&str] =
@@ -839,6 +839,9 @@ struct Resolvers {
     declarations: Mutex<HashMap<PathBuf, Arc<Declarations>>>,
     /// The TypeScript programs to look for a file in at a directory.
     programs: Mutex<HashMap<PathBuf, Arc<Vec<Arc<TsProgram>>>>>,
+    /// The tsconfigs above a directory besides the nearest tsconfig.json,
+    /// loaded when an import in it fails.
+    projects: Projects,
 }
 
 /// A tsconfig as the TypeScript program it describes.
@@ -961,6 +964,17 @@ impl Resolvers {
                 Some(Arc::new(Unlisted { options, allow_js: co.allow_js.or(co.check_js) == Some(true) }))
             })
             .clone()
+    }
+
+    /// The tsconfigs above `file` that set `paths`, `baseUrl` or
+    /// `moduleSuffixes`: next to the nearest tsconfig.json or further up, or
+    /// a project one of them `references`. None under an explicit
+    /// `options.tsconfig`, which is the one tsconfig for every file.
+    fn projects_above(&self, file: &Path) -> Arc<Vec<Arc<Project>>> {
+        match (&self.manual_tsconfig, file.parent()) {
+            (None, Some(dir)) => self.projects.above(dir, &self.root, &|tsconfig: &Path, name: &str| self.workspaces.linked(tsconfig, name)),
+            _ => Arc::default(),
+        }
     }
 
     /// Notes about tsconfigs that failed to load.
@@ -1131,6 +1145,7 @@ fn make_resolver(root: &Path, opts: &Options) -> Result<Resolvers> {
         workspaces: Default::default(),
         declarations: Mutex::default(),
         programs: Mutex::default(),
+        projects: Projects::default(),
     })
 }
 
@@ -1226,6 +1241,15 @@ struct DirMemo {
     unlisted: Option<Option<Arc<Unlisted>>>,
     /// What those resolve the imports that failed to.
     unlisted_targets: rustc_hash::FxHashMap<String, Option<Target>>,
+    /// The other tsconfigs above the directory, looked up at the first
+    /// import that fails.
+    projects: Option<Arc<Vec<Arc<Project>>>>,
+    /// The file whose imports were last tried with them, and which of them
+    /// govern it: files of one directory differ (`a.ts` and `a.spec.ts`).
+    governed_file: PathBuf,
+    governing: Vec<usize>,
+    /// What each of them resolves the imports that failed to.
+    project_targets: rustc_hash::FxHashMap<(usize, String), Option<Target>>,
     targets: rustc_hash::FxHashMap<String, Option<Target>>,
 }
 
@@ -1265,6 +1289,9 @@ impl DirMemo {
             self.governed = governed;
             self.unlisted = (!ungoverned).then_some(None);
             self.unlisted_targets.clear();
+            self.projects = None;
+            self.governed_file.clear();
+            self.project_targets.clear();
             self.targets.clear();
         }
     }
@@ -1279,7 +1306,7 @@ impl DirMemo {
                 t
             }
         };
-        if matches!(t, Some(Target::Unresolved)) { self.resolve_unlisted(resolver, from, spec).or(t) } else { t }
+        if matches!(t, Some(Target::Unresolved)) { self.resolve_unlisted(resolver, from, spec).or_else(|| self.resolve_governing(resolver, from, spec)).or(t) } else { t }
     }
 
     /// An import that fails in a file no tsconfig.json lists is tried with
@@ -1295,13 +1322,49 @@ impl DirMemo {
         if let Some(t) = self.unlisted_targets.get(spec) {
             return t.clone();
         }
-        // TypeScript never adds `.json` to a name: `oxlint` isn't `oxlint.json`.
-        let added_json = |c: &Path, found: &Path| found.extension().is_some_and(|e| e == "json") && c.extension().is_none_or(|e| e != "json");
         let found = unlisted.options.candidates(spec).iter().find_map(|c| resolver.plain.resolve_file(from, &c.to_string_lossy()).ok().filter(|res| !added_json(c, res.path())));
         let t = found.map(|res| classify(res.path(), spec));
         self.unlisted_targets.insert(spec.to_string(), t.clone());
         t
     }
+
+    /// An import that fails is tried with the other tsconfigs that govern
+    /// the file, as a TypeScript import resolver given several projects
+    /// does: a `tsconfig.*.json` next to the nearest tsconfig.json or
+    /// further up, a tsconfig.json above a nearer one, or a project one of
+    /// them `references`, when its `files`, `include` and `exclude` name the
+    /// file. Each applies its `paths`, `baseUrl` and `moduleSuffixes`; the
+    /// first that finds a file wins.
+    fn resolve_governing(&mut self, resolver: &Resolvers, from: &Path, spec: &str) -> Option<Target> {
+        let projects = self.projects.get_or_insert_with(|| resolver.projects_above(from)).clone();
+        if self.governed_file != from {
+            self.governed_file = from.to_path_buf();
+            self.governing = (0..projects.len()).filter(|i| projects[*i].resolves() && projects[*i].governs(from)).collect();
+        }
+        for i in 0..self.governing.len() {
+            let index = self.governing[i];
+            let key = (index, spec.to_string());
+            let t = match self.project_targets.get(&key) {
+                Some(t) => t.clone(),
+                None => {
+                    let requests = projects[index].requests(spec);
+                    let found = requests.iter().find_map(|c| resolver.plain.resolve_file(from, c).ok().filter(|res| !added_json(Path::new(c), res.path())));
+                    let t = found.map(|res| classify(res.path(), spec));
+                    self.project_targets.insert(key, t.clone());
+                    t
+                }
+            };
+            if t.is_some() {
+                return t;
+            }
+        }
+        None
+    }
+}
+
+/// TypeScript never adds `.json` to a name: `oxlint` isn't `oxlint.json`.
+fn added_json(requested: &Path, found: &Path) -> bool {
+    found.extension().is_some_and(|e| e == "json") && requested.extension().is_none_or(|e| e != "json")
 }
 
 /// A relative import that failed, written with an extension TypeScript

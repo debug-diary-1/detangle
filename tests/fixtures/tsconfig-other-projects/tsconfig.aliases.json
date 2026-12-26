@@ -1,0 +1,5 @@
+{
+  // Options for a tsconfig to extend, not a project: it names no files, so
+  // its alias is nobody's until a tsconfig that does extends it.
+  "compilerOptions": { "paths": { "@base/*": ["./packages/*"] } }
+}

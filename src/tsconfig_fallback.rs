@@ -421,6 +421,13 @@ fn lists(path: &Path, config_dir: &Path, depth: usize, workspace: Workspace) -> 
 
 impl Roots {
     pub fn load(tsconfig: &Path, workspace: Workspace) -> Roots {
+        Roots::read(tsconfig, workspace, false)
+    }
+
+    /// `wildcards` as TypeScript reads them: a pattern whose last part has
+    /// a wildcard names files (`apps/*` is the files in `apps`, not what is
+    /// below its folders); only one without is also a directory.
+    fn read(tsconfig: &Path, workspace: Workspace, wildcards: bool) -> Roots {
         let dir = tsconfig.parent().unwrap_or(Path::new("."));
         let l = lists(tsconfig, dir, 0, workspace);
         // TypeScript: with neither `files` nor `include`, everything under the tsconfig.
@@ -431,7 +438,9 @@ impl Roots {
             let mut b = globset::GlobSetBuilder::new();
             for p in patterns? {
                 // A pattern is a file, or a directory with everything below it.
-                for g in [p.clone(), format!("{}/**/*", p.trim_end_matches('/'))] {
+                let files_only = wildcards && p.rsplit('/').next().is_some_and(|last| last.contains(['*', '?']));
+                let below = (!files_only).then(|| format!("{}/**/*", p.trim_end_matches('/')));
+                for g in std::iter::once(p.clone()).chain(below) {
                     if let Ok(g) = globset::GlobBuilder::new(&g).literal_separator(true).build() {
                         b.add(g);
                     }
@@ -504,6 +513,168 @@ impl Extras {
     }
 }
 
+/// A tsconfig other than the nearest `tsconfig.json` that may govern a file:
+/// one next to it or further up (`tsconfig.spec.json`, `tsconfig.build.json`,
+/// a `tsconfig.json` above a nearer one), or a project one of those lists
+/// under `references`. An import that fails is tried with the options of
+/// each that names the importing file.
+pub struct Project {
+    pub tsconfig: PathBuf,
+    roots: Roots,
+    /// Whether it is a project of its own: a `tsconfig.json`, or one that
+    /// sets `files` or `include`. Any other is a set of options for others to
+    /// extend (`tsconfig.base.json`), which names every file below it only
+    /// because it names none.
+    project: bool,
+    /// Its `paths` and `baseUrl`, following `extends`.
+    options: Option<Fallback>,
+    /// `moduleSuffixes` in its order (`""` is the plain name), following
+    /// `extends`; just `""` when unset.
+    suffixes: Vec<String>,
+    references: Vec<PathBuf>,
+}
+
+/// `compilerOptions.moduleSuffixes` of the tsconfig, else of the first base
+/// that sets it.
+fn module_suffixes(path: &Path, depth: usize, workspace: Workspace) -> Option<Vec<String>> {
+    let json = read(path)?;
+    let own = json.get("compilerOptions").and_then(|c| c.get("moduleSuffixes")).and_then(Value::as_array);
+    if let Some(a) = own {
+        return Some(a.iter().filter_map(|s| s.as_str().map(String::from)).collect());
+    }
+    if depth >= 8 {
+        return None;
+    }
+    let dir = path.parent().unwrap_or(Path::new("."));
+    bases(&json, dir, workspace).into_iter().find_map(|b| module_suffixes(&b, depth + 1, workspace))
+}
+
+/// `name` with a `moduleSuffixes` entry, as TypeScript places it: before the
+/// extension of each file it tries (`./a.js` is `a.web.ts`, …), and for a
+/// name without one, after it and after the `index` of a directory.
+fn suffixed(name: &str, suffix: &str) -> Vec<String> {
+    if suffix.is_empty() {
+        return vec![name.to_string()];
+    }
+    match family(name) {
+        Some((stem, tried)) => tried.iter().map(|e| format!("{stem}{suffix}{e}")).collect(),
+        None => vec![format!("{name}{suffix}"), format!("{}/index{suffix}", name.trim_end_matches('/'))],
+    }
+}
+
+impl Project {
+    fn load(tsconfig: &Path, workspace: Workspace) -> Project {
+        let dir = tsconfig.parent().unwrap_or(Path::new("."));
+        let references = read(tsconfig)
+            .iter()
+            .flat_map(|json| json.get("references").and_then(Value::as_array).into_iter().flatten())
+            .filter_map(|r| r.get("path").and_then(Value::as_str))
+            .map(|r| dir.join(r))
+            .map(|p| if p.is_dir() { p.join("tsconfig.json") } else { p })
+            .filter(|p| p.is_file())
+            .collect();
+        let named = lists(tsconfig, tsconfig.parent().unwrap_or(Path::new(".")), 0, workspace);
+        Project {
+            tsconfig: tsconfig.to_path_buf(),
+            roots: Roots::read(tsconfig, workspace, true),
+            project: tsconfig.file_name().is_some_and(|n| n == "tsconfig.json") || named.files.is_some() || named.include.is_some(),
+            options: Fallback::unlisted(tsconfig, workspace),
+            suffixes: module_suffixes(tsconfig, 0, workspace).unwrap_or_else(|| vec![String::new()]),
+            references,
+        }
+    }
+
+    /// Whether it changes how any import resolves: it sets `paths`, `baseUrl`
+    /// or `moduleSuffixes`.
+    pub fn resolves(&self) -> bool {
+        self.options.is_some() || self.suffixed()
+    }
+
+    fn suffixed(&self) -> bool {
+        self.suffixes.iter().any(|s| !s.is_empty())
+    }
+
+    /// Whether `file` is one of its root files: a TypeScript or JavaScript
+    /// file that its `files`, `include` and `exclude` name.
+    pub fn governs(&self, file: &Path) -> bool {
+        let source = file.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e, "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs"));
+        source && self.project && self.roots.contains(file)
+    }
+
+    /// The names to try for `spec`, which failed to resolve, in TypeScript's
+    /// order: each target of `paths`, then `baseUrl`, each with the
+    /// `moduleSuffixes` in turn. A relative import has only its suffixed
+    /// names, and no name at all when the tsconfig has no suffixes.
+    pub fn requests(&self, spec: &str) -> Vec<String> {
+        let relative = spec.starts_with('.');
+        let names: Vec<String> = match &self.options {
+            _ if relative => vec![spec.to_string()],
+            Some(options) => options.candidates(spec).iter().map(|c| c.to_string_lossy().into_owned()).collect(),
+            None => vec![],
+        };
+        let suffixes = self.suffixes.iter().filter(|s| !(relative && s.is_empty()));
+        names.iter().flat_map(|name| suffixes.clone().flat_map(|s| suffixed(name, s))).collect()
+    }
+}
+
+/// The tsconfigs that may govern the files of a directory, besides the
+/// nearest `tsconfig.json`.
+#[derive(Default)]
+pub struct Projects {
+    by_dir: std::sync::Mutex<std::collections::HashMap<PathBuf, std::sync::Arc<Vec<std::sync::Arc<Project>>>>>,
+    by_path: std::sync::Mutex<std::collections::HashMap<PathBuf, std::sync::Arc<Project>>>,
+}
+
+impl Projects {
+    /// Every `tsconfig*.json` in `dir` and in each directory above it up to
+    /// `root`, nearest first (in a directory, `tsconfig.json` and then by
+    /// name), each followed by the projects it `references`. `linked` finds a
+    /// workspace package for a tsconfig, for a base that isn't installed.
+    pub fn above(&self, dir: &Path, root: &Path, linked: &dyn Fn(&Path, &str) -> Option<PathBuf>) -> std::sync::Arc<Vec<std::sync::Arc<Project>>> {
+        if let Some(found) = self.by_dir.lock().unwrap().get(dir) {
+            return found.clone();
+        }
+        let mut here: Vec<PathBuf> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("tsconfig") && n.ends_with(".json")))
+            .collect();
+        here.sort_by_key(|p| (p.file_name().is_none_or(|n| n != "tsconfig.json"), p.clone()));
+        let mut out: Vec<std::sync::Arc<Project>> = vec![];
+        for path in here {
+            self.add(&path, 0, &mut out, linked);
+        }
+        if let Some(parent) = dir.parent().filter(|p| p.starts_with(root)) {
+            for project in self.above(parent, root, linked).iter() {
+                if !out.iter().any(|p| p.tsconfig == project.tsconfig) {
+                    out.push(project.clone());
+                }
+            }
+        }
+        let out = std::sync::Arc::new(out);
+        self.by_dir.lock().unwrap().insert(dir.to_path_buf(), out.clone());
+        out
+    }
+
+    fn add(&self, path: &Path, depth: usize, out: &mut Vec<std::sync::Arc<Project>>, linked: &dyn Fn(&Path, &str) -> Option<PathBuf>) {
+        if depth > 8 || out.iter().any(|p| p.tsconfig == path) {
+            return;
+        }
+        let cached = self.by_path.lock().unwrap().get(path).cloned();
+        let project = cached.unwrap_or_else(|| {
+            let project = std::sync::Arc::new(Project::load(path, &|name: &str| linked(path, name)));
+            self.by_path.lock().unwrap().insert(path.to_path_buf(), project.clone());
+            project
+        });
+        out.push(project.clone());
+        for reference in &project.references {
+            self.add(reference, depth + 1, out, linked);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -531,6 +702,14 @@ mod tests {
         assert_eq!(c("theme.css"), ["/p/styles/theme.css", "/p/src/theme.css"]);
         assert_eq!(c("lodash"), ["/p/src/lodash"]);
         assert!(c("./a").is_empty());
+    }
+
+    #[test]
+    fn module_suffixes_go_before_the_extension() {
+        assert_eq!(suffixed("./a", ".web"), ["./a.web", "./a/index.web"]);
+        assert_eq!(suffixed("./a.js", ".web"), ["./a.web.ts", "./a.web.tsx", "./a.web.d.ts", "./a.web.js", "./a.web.jsx"]);
+        assert_eq!(suffixed("/p/a.d.mts", ".ios"), ["/p/a.ios.mts", "/p/a.ios.d.mts", "/p/a.ios.mjs"]);
+        assert_eq!(suffixed("./a", ""), ["./a"]);
     }
 
     #[test]
