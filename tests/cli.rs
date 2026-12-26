@@ -2255,3 +2255,25 @@ fn workspace_packages_without_a_lockfile_follow_the_package_manager() {
     assert_eq!(targets_of(&dir, "packages/a/a.ts")[0], ("b".to_string(), "b".to_string()));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn the_install_hint_leaves_out_workspace_packages() {
+    // The hint names the npm package that isn't installed, not the workspace
+    // package whose subpath is missing: installing wouldn't bring that.
+    let dir = std::env::temp_dir().join(format!("detangle-ws-hint-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let write = |rel: &str, body: &str| {
+        let p = dir.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, body).unwrap();
+    };
+    write("package.json", r#"{ "name": "root", "private": true, "workspaces": ["packages/*"] }"#);
+    write("packages/a/package.json", r#"{ "name": "a", "dependencies": { "b": "*", "dayjs": "1" } }"#);
+    write("packages/a/a.ts", "import 'b'; import 'b/missing'; import 'dayjs';");
+    write("packages/b/package.json", r#"{ "name": "b" }"#);
+    write("packages/b/index.ts", "");
+    let out = Command::new(env!("CARGO_BIN_EXE_detangle")).args(["check"]).current_dir(&dir).env("NO_COLOR", "1").output().unwrap();
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(err.contains("1 import of 1 declared package doesn't resolve because it isn't installed (dayjs)"), "{err}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

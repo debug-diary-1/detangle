@@ -339,7 +339,9 @@ impl Graph {
     /// packages that unresolvable imports name, with the number of such
     /// imports. Empty once anything is installed, so a single missing
     /// package stays an ordinary unresolvable import, and under Yarn
-    /// Plug'n'Play, which has no `node_modules`.
+    /// Plug'n'Play, which has no `node_modules`. The project's own workspace
+    /// packages aren't counted: they resolve without an install, so one
+    /// that doesn't is missing something an install wouldn't bring.
     pub fn not_installed(&self) -> std::collections::BTreeMap<String, usize> {
         let mut out = std::collections::BTreeMap::new();
         if self.root.join(".pnp.cjs").is_file()
@@ -349,6 +351,7 @@ impl Graph {
             return out;
         }
         let mut pkgs = PackageJsons::default();
+        let workspaces = crate::workspaces::Workspaces::default();
         let mut installed: HashMap<(PathBuf, String), bool> = HashMap::default();
         for e in &self.edges {
             let spec = &*e.specifier;
@@ -365,7 +368,7 @@ impl Graph {
             let here = *installed
                 .entry((dir, pkg.to_string()))
                 .or_insert_with_key(|(dir, pkg)| dir.ancestors().any(|d| d.join("node_modules").join(pkg).is_dir()));
-            if !here && pkgs.classify(&file, pkg, spec) != ["npm-undeclared"] {
+            if !here && pkgs.classify(&file, pkg, spec) != ["npm-undeclared"] && workspaces.linked(&file, pkg).is_none() {
                 *out.entry(pkg.to_string()).or_insert(0) += 1;
             }
         }
