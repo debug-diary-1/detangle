@@ -2927,6 +2927,42 @@ fn a_package_imports_itself_by_name_through_its_exports() {
     }
 }
 
+/// An `imports` entry that names a package (`"#lib/*": "@i/lib/*"`) is an
+/// import of that package, in Node as in TypeScript: of a workspace package
+/// before an install links it as after. The package's `exports` decide, an
+/// npm package that isn't installed stays reported, and a file whose
+/// nearest package.json has no `imports` has none.
+#[test]
+fn an_imports_entry_that_names_a_workspace_package_is_an_import_of_it() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/imports-package");
+    let targets = |dir: &std::path::Path| (targets_of(dir, "packages/app/src/main.ts"), targets_of(dir, "packages/app/src/deep/inner.ts"));
+    let pair = |spec: &str, to: &str| (spec.to_string(), to.to_string());
+    let want = (
+        vec![
+            pair("#lib", "packages/lib/src/index.ts"),
+            pair("#lib/util", "packages/lib/src/util.ts"),
+            pair("#by-condition", "packages/lib/src/third.ts"),
+            pair("#lib/gone", "unresolvable"),
+            pair("#npm", "unresolvable"),
+            pair("#local", "packages/app/src/local.ts"),
+        ],
+        vec![pair("#lib", "unresolvable")],
+    );
+    assert_eq!(targets(&fixture), want);
+    // The same with the link an install makes.
+    #[cfg(unix)]
+    {
+        let dir = std::env::temp_dir().join(format!("detangle-imports-package-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        copy_dir(&fixture, &dir);
+        std::fs::create_dir_all(dir.join("node_modules/@i")).unwrap();
+        std::os::unix::fs::symlink("../../packages/lib", dir.join("node_modules/@i/lib")).unwrap();
+        let linked = targets(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(linked, want);
+    }
+}
+
 /// A file is in a TypeScript program when the tsconfig names it or a file
 /// the tsconfig names imports it (a JavaScript file only with `allowJs`),
 /// and then resolves with that tsconfig's `customConditions`, wherever in
@@ -2937,6 +2973,7 @@ fn custom_conditions_apply_to_the_files_a_program_reaches() {
     let source = "packages/lib/src/index.ts";
     let targets = |dir: &std::path::Path| {
         let of = |file: &str| targets_of(dir, file).into_iter().find(|(spec, _)| spec == "@c/lib").map(|(_, to)| to).unwrap();
+        let through = |file: &str| targets_of(dir, file).into_iter().find(|(spec, _)| spec == "#lib").map(|(_, to)| to).unwrap();
         [
             // `include` is `src/**/*.ts`: index.ts imports author.js, which imports deep.js.
             of("apps/studio/src/schema/author.js"),
@@ -2959,9 +2996,14 @@ fn custom_conditions_apply_to_the_files_a_program_reaches() {
             // Beside it, a file only its own tsconfig has.
             of("apps/studio/starter/src/alone.ts"),
             of("apps/far/src/alone.ts"),
+            // Through the `imports` of the file's package, which name the
+            // workspace package: with the condition where tools/cli has the
+            // file, without it where only its own tsconfig does.
+            through("apps/far/src/index.ts"),
+            through("apps/far/src/alone.ts"),
         ]
     };
-    let want = [source, source, source, source, source, source, "unresolvable", "unresolvable", "unresolvable", "unresolvable"].map(String::from);
+    let want = [source, source, source, source, source, source, "unresolvable", "unresolvable", "unresolvable", "unresolvable", "packages/lib/src/other.ts", "unresolvable"].map(String::from);
     assert_eq!(targets(&fixture), want);
     // The same with the links an install makes.
     #[cfg(unix)]

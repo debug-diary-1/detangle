@@ -1,5 +1,8 @@
 {
   "name": "@c/lib",
   "version": "1.0.0",
-  "exports": { ".": { "source": "./src/index.ts", "default": "./dist/index.js" } }
+  "exports": {
+    ".": { "source": "./src/index.ts", "default": "./dist/index.js" },
+    "./other": { "source": "./src/other.ts", "default": "./dist/other.js" }
+  }
 }

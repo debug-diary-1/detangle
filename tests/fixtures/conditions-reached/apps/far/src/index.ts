@@ -1,2 +1,3 @@
 import { lib } from "@c/lib";
-export const far = lib;
+import { lib as again } from "#lib";
+export const far = [lib, again];

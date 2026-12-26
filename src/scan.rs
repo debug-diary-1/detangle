@@ -2219,8 +2219,46 @@ fn resolve(resolver: &Resolvers, from: &Path, spec: &str, fallback: Option<&Fall
             }
         }
         Err(ResolveError::Json(_)) if spec.starts_with('.') => Some(resolve_past_manifest(resolver, from, spec).unwrap_or(Target::Unresolved)),
-        Err(_) => Some(resolve_own_output(resolver, from, spec).unwrap_or(Target::Unresolved)),
+        Err(_) => Some(resolve_own_output(resolver, from, spec).or_else(|| resolve_through_imports(resolver, from, spec, fallback)).unwrap_or(Target::Unresolved)),
     }
+}
+
+/// The import of a package that the `imports` of the package `from` is in
+/// name for `spec` (`"#lib/*": "@x/lib/*"`): Node and TypeScript go on from
+/// there as for an import of that package from the package.json's folder.
+/// Only the nearest package.json counts, with `imports` or without, and of
+/// the conditions the first that matches, as in Node: one that names a file
+/// is no package. `None` too where a `node_modules` between the file and
+/// that folder has the package: the file would find it there, the
+/// package.json doesn't.
+fn imported_package(resolver: &Resolvers, from: &Path, spec: &str, conditions: &[String]) -> Option<String> {
+    use serde_json::Value;
+    fn named<'v>(target: &'v Value, conditions: &[String]) -> Option<&'v str> {
+        match target {
+            Value::String(name) => Some(name.as_str()).filter(|n| is_bare(n) && !n.starts_with('#')),
+            Value::Object(by_condition) => named(by_condition.iter().find(|(c, _)| *c == "default" || conditions.contains(c))?.1, conditions),
+            Value::Array(targets) => named(targets.first()?, conditions),
+            _ => None,
+        }
+    }
+    if !spec.starts_with('#') {
+        return None;
+    }
+    let package = from.ancestors().skip(1).take_while(|d| d.starts_with(&resolver.root)).find(|d| d.join("package.json").is_file())?;
+    let json: Value = serde_json::from_slice(&std::fs::read(package.join("package.json")).ok()?).ok()?;
+    let (target, star) = entry_of(json.get("imports")?, spec)?;
+    let name = named(target, conditions)?;
+    let name = star.map_or(name.to_string(), |star| name.replace('*', star));
+    let between = from.ancestors().skip(1).take_while(|d| *d != package);
+    (!between.into_iter().any(|d| d.join("node_modules").join(package_name(&name)).symlink_metadata().is_ok())).then_some(name)
+}
+
+/// An `imports` entry that names a workspace package nothing links yet:
+/// the package's `exports` entry, as for the file's import of it by name.
+fn resolve_through_imports(resolver: &Resolvers, from: &Path, spec: &str, fallback: Option<&Fallback>) -> Option<Target> {
+    let variant = resolver.variant(from);
+    let conditions = &variant.as_ref().map_or(&resolver.main, |v| &v.main).options().condition_names;
+    resolve_unbuilt_workspace(resolver, from, &imported_package(resolver, from, spec, conditions)?, fallback)
 }
 
 /// A relative import whose lookup stops at a `package.json` that isn't
@@ -2824,10 +2862,12 @@ fn resolve_conditioned(resolver: &Resolvers, from: &Path, spec: &str, variant: &
     if let Some(res) = resolvers().find_map(|r| r.resolve_file(from, spec).ok()) {
         return Some(classify(res.path(), spec));
     }
-    let pkg = package_name(spec);
     if spec.starts_with('#') {
-        return None;
+        // An entry that names a package: that package, with these conditions.
+        let named = imported_package(resolver, from, spec, &variant.main.options().condition_names)?;
+        return resolve_conditioned(resolver, from, &named, variant);
     }
+    let pkg = package_name(spec);
     // Installed or linked: what is there decides, a link that points at
     // nothing too. A linked package of the project's own is its `exports`
     // entry that is there, as before an install.

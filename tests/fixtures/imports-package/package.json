@@ -1,0 +1,1 @@
+{ "name": "imports-package", "private": true, "workspaces": ["packages/*"] }
