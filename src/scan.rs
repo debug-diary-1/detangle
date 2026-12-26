@@ -2291,7 +2291,8 @@ impl Ambient {
 fn names_missing_file(from: &Path, spec: &str) -> bool {
     let Some(at) = spec.find(":./").or_else(|| spec.find(":../")) else { return false };
     let path = spec[at + 1..].split(['?', '#']).next().unwrap_or_default();
-    from.parent().is_some_and(|dir| !dir.join(path).exists())
+    // A glob (`url:../pages/**/*.png`) names no one file.
+    !path.contains(['*', '{']) && from.parent().is_some_and(|dir| !dir.join(path).exists())
 }
 
 /// Whether TypeScript reads the file an import of this kind names. It
@@ -3304,6 +3305,19 @@ export const f = (x) => [module.require("./g"), process.getBuiltinModule("fs"), 
     /// A `declare module` that comes or goes changes how other files'
     /// imports resolve: in an editor buffer, in a saved file, with a file
     /// deleted, and with a package installed.
+    #[test]
+    fn a_scheme_in_front_of_a_relative_path_names_a_file() {
+        let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ambient/src/main.ts");
+        assert!(names_missing_file(&from, "url:./gone.css"));
+        assert!(names_missing_file(&from, "bundle-text:../gone.css?inline"));
+        assert!(!names_missing_file(&from, "url:./plain.js"));
+        assert!(!names_missing_file(&from, "url:./plain.js?raw"));
+        // No one file: a glob, a name that isn't a path, a plain relative import.
+        assert!(!names_missing_file(&from, "url:../pages/**/*.{png,jpg}"));
+        assert!(!names_missing_file(&from, "virtual:pages/a"));
+        assert!(!names_missing_file(&from, "./gone.css"));
+    }
+
     #[test]
     fn ambient_declarations_follow_every_kind_of_change() {
         let import = "import 'virtual:x'; import 'virtual:pkg';";
