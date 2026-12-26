@@ -3225,4 +3225,12 @@ fn a_workspace_package_with_exports_resolves_only_through_them() {
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(linked, want);
     }
+    // The note names what a build would make: `dist/`. Not the files that
+    // `exports` don't name, not `src/index.js`, the entry of another
+    // condition, whose source is there, and not the `.svg` of an icon the
+    // package doesn't have.
+    let out = Command::new(env!("CARGO_BIN_EXE_detangle")).args(["check", "-f", "json"]).current_dir(&fixture).output().unwrap();
+    let err = String::from_utf8(out.stderr).unwrap();
+    let note = "note: 12 imports point at build output that isn't there (packages/core/dist/, packages/typed/dist/): build the project and run again\n";
+    assert!(err.contains(note), "{err}");
 }

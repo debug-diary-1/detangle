@@ -1142,7 +1142,30 @@ impl Unbuilt {
             return self.missing_file(&target);
         }
         let entries = Self::entries(package, Some(subpath));
-        entries.iter().filter_map(|e| self.join(&home, e)).find_map(|e| self.absent(&e)).map(|(gone, dir)| self.show(&gone, dir))
+        // An entry written `.js` whose TypeScript source is there (under a
+        // condition the import doesn't match) is not what is missing.
+        let source_there = |e: &Path| e.to_str().is_some_and(|name| crate::tsconfig_fallback::substituted(name).iter().any(|source| Path::new(source).is_file()));
+        let gone: Vec<PathBuf> = entries.iter().filter_map(|e| self.join(&home, e)).filter(|e| !source_there(e) && self.absent(e).is_some()).collect();
+        // Every entry that isn't there has to be build output: where an
+        // entry point of the package is, or something a `.gitignore`
+        // ignores. One that is neither (`./exports/*.ts` or `./icons/*.svg`
+        // for a name the package has no such source for) says the import
+        // names something the package doesn't have, built or not.
+        let mut missing = None;
+        for entry in &gone {
+            let output = match self.missing_file(entry) {
+                Some(output) => output,
+                None => {
+                    let (absent, dir) = self.absent(entry)?;
+                    if !self.ignored(&absent, dir, false) {
+                        return None;
+                    }
+                    self.show(&absent, dir)
+                }
+            };
+            missing.get_or_insert(output);
+        }
+        missing
     }
 
     /// What `target`, a path an import names, is missing, when that is
