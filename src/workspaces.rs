@@ -217,7 +217,8 @@ fn pnpm_links(dir: &Path, lock: &str) -> Option<Links> {
 }
 
 /// Records what the lockfile resolved `name` to for `importer`: a directory
-/// (`link:../dir`), or, in lockfile 13, the workspace package of that name
+/// (`link:../dir`; a bare `link:` is the importer's own, for a package that
+/// depends on itself), or, in lockfile 13, the workspace package of that name
 /// (`workspace:*`), marked by an empty path until the packages are known.
 fn link(links: &mut Links, importer: &Path, name: &str, version: &str) {
     let target = match version.strip_prefix("link:") {
@@ -273,7 +274,8 @@ fn yaml_importers(dir: &Path, doc: &str, links: &mut Links) -> bool {
             _ => continue,
         }
         if section {
-            link(links, &importer, &name, value.trim());
+            // A link to the importer itself is quoted: `version: 'link:'`.
+            link(links, &importer, &name, &unquote(value));
         }
     }
     found
@@ -319,6 +321,10 @@ mod tests {
             let want = [("/r", "@p/other", "/r/packages/other"), ("/r/packages/app", "@p/lib", "/r/packages/lib")];
             assert_eq!(flat, want.map(|(a, b, c)| (a.to_string(), b.to_string(), c.to_string())));
         }
+        // A package that depends on itself: the link is to its own directory.
+        let own = "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    devDependencies:\n      self:\n        specifier: workspace:^\n        version: 'link:'\n\n  packages/app:\n    dependencies:\n      app:\n        specifier: workspace:*\n        version: 'link:'\n";
+        let links = pnpm_links(dir, own).unwrap();
+        assert_eq!((links[dir]["self"].as_path(), links[Path::new("/r/packages/app")]["app"].as_path()), (dir, Path::new("/r/packages/app")));
         assert!(pnpm_links(dir, "lockfileVersion: '9.0'\n\ndependencies:\n  a:\n    specifier: 1\n    version: 1.0.0\n").is_none());
     }
 }

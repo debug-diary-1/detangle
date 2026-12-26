@@ -2746,3 +2746,19 @@ fn a_dangling_workspace_link_stays_unresolvable() {
         "{got:?}"
     );
 }
+
+#[test]
+fn pnpm_links_a_package_that_depends_on_itself() {
+    // A package that lists itself in its devDependencies (`workspace:^`):
+    // pnpm links it into its own node_modules, and the lockfile records the
+    // link to the importer's own directory as a quoted `'link:'`. The tests
+    // have a package.json of their own, so Node's self-reference isn't it.
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/workspaces-fresh/pnpm-self");
+    // The directive resolves through `exports`, and brings the module it
+    // declares into the program of test/tsconfig.json.
+    let ambient = targets_of(&dir, "test/a.test.ts");
+    assert_eq!(ambient, resolved(&[("virtual:self", "src/client.d.ts"), ("selfpkg", "unresolvable")]));
+    // Still reported: the entry point that a build makes.
+    let s = |from: &str, to: &str| (from.to_string(), to.to_string());
+    assert_eq!(unresolvable("tests/fixtures/workspaces-fresh/pnpm-self"), [s("test/a.test.ts", "selfpkg")]);
+}

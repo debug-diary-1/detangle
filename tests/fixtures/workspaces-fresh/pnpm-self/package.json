@@ -1,0 +1,10 @@
+{
+  "name": "selfpkg",
+  "version": "1.0.0",
+  "type": "module",
+  "exports": {
+    ".": { "types": "./lib/index.d.ts", "default": "./lib/index.js" },
+    "./client": { "types": "./src/client.d.ts" }
+  },
+  "devDependencies": { "selfpkg": "workspace:^" }
+}
