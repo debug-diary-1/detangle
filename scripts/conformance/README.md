@@ -45,3 +45,16 @@ lists every finding added or removed on installed copies under `$CONFORMANCE_DIR
 `heldout.txt` lists projects that must not be cloned, run or looked at while resolver work is under way;
 `lib.mjs` refuses them. They are measured once, at the end, by someone who did not do the work
 (`HELDOUT_CHECK=final-check-agent-only`), and then move to `heldout-used.txt` and a new list is frozen.
+
+Both lists frozen so far have been used and are in `heldout-used.txt`; `heldout.txt` is empty until the next
+one is frozen. False errors on fresh clones, each list measured once:
+
+| list | projects | imports | 0.4.0 | branch | planted breaks reported |
+|---|---|---|---|---|---|
+| first (branch at `8ad0ef1`) | 9 | 119,192 | 14,041 | 1,119 | 703 of 703 |
+| second (branch at `b08cf2f`) | 10 | 80,627 | 3,295 | 33 | 529 of 529 |
+
+Of the 33, 22 are real: JavaScript importers of a workspace package behind a tsconfig custom condition (19)
+and a package importing itself by name (3). Known limit of `compare.mjs`: on installed copies it counts an
+import as unresolved when any module with the same id is unresolved, which over-counts false errors where a
+package resolves from some files and not from others.
