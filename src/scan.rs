@@ -604,11 +604,11 @@ impl Session {
                 let reached = Reached { programs: Mutex::new(held), ..Reached::new(&self.files) };
                 reached.link();
                 // The programs that could take one of the imports somewhere.
-                let mut packages: HashSet<&Path> = HashSet::new();
+                let mut packages: HashSet<(&Path, bool)> = HashSet::new();
                 for (i, imports) in &pending {
                     packages.extend(imports.iter().filter_map(|(j, package)| written_for(&self.files[*i].imports[*j], package)));
                 }
-                let wanted: HashSet<usize> = packages.iter().flat_map(|package| redirects.writing(r, package).to_vec()).collect();
+                let wanted: HashSet<usize> = packages.iter().flat_map(|(package, inside)| redirects.writing(r, package, *inside).to_vec()).collect();
                 let inside: Vec<_> = programs.par_iter().enumerate().map(|(at, program)| wanted.contains(&at).then(|| reached.held(r, program))).collect();
                 let holds = |at: usize, i: usize| inside[at].as_ref().and_then(|inside| inside.get()).is_some_and(|inside| inside[i]);
                 let found: Vec<(usize, Vec<(usize, Target)>)> = pending
@@ -2484,7 +2484,7 @@ struct Redirects<'a> {
     programs: &'a [Arc<TsProgram>],
     /// Package directory → the programs with a referenced project that
     /// writes its declarations there, by position.
-    into: Mutex<HashMap<PathBuf, Arc<Vec<usize>>>>,
+    into: Mutex<HashMap<(PathBuf, bool), Writers>>,
     /// What a program takes an import to, by `RedirectKey`.
     targets: Mutex<HashMap<RedirectKey, Option<Target>>>,
 }
@@ -2495,15 +2495,21 @@ struct Redirects<'a> {
 /// as the one condition when the name has to be the whole file name.
 type RedirectKey = (PathBuf, String, Vec<String>, usize);
 
+/// Programs by position: those with a referenced project that writes
+/// somewhere.
+type Writers = Arc<Vec<usize>>;
+
 impl Redirects<'_> {
-    /// The programs that have a referenced project with output in `package`.
-    fn writing(&self, resolver: &Resolvers, package: &Path) -> Arc<Vec<usize>> {
-        if let Some(known) = self.into.lock().unwrap().get(package) {
+    /// The programs that have a referenced project with output in `package`;
+    /// `inside`, with output that the directory `package` lies in.
+    fn writing(&self, resolver: &Resolvers, package: &Path, inside: bool) -> Writers {
+        let key = (package.to_path_buf(), inside);
+        if let Some(known) = self.into.lock().unwrap().get(&key) {
             return known.clone();
         }
-        let writes = |project: &Arc<TsProgram>| resolver.output_of(project).is_some_and(|(_, output)| output.starts_with(package) || package.starts_with(output));
+        let writes = |project: &Arc<TsProgram>| resolver.output_of(project).is_some_and(|(_, output)| package.starts_with(output) || (!inside && output.starts_with(package)));
         let found: Vec<usize> = (0..self.programs.len()).filter(|&at| resolver.referenced(&self.programs[at]).iter().any(writes)).collect();
-        self.into.lock().unwrap().entry(package.to_path_buf()).or_insert(Arc::new(found)).clone()
+        self.into.lock().unwrap().entry(key).or_insert(Arc::new(found)).clone()
     }
 
     fn target(&self, resolver: &Resolvers, key: RedirectKey) -> Option<Target> {
@@ -2553,9 +2559,11 @@ fn redirectable(resolver: &Resolvers, f: &ScannedFile) -> Vec<(usize, PathBuf)> 
 }
 
 /// The directory that a referenced project has to write into for `imp`,
-/// one of `redirectable` with its package or file, to be redirected.
-fn written_for<'p>(imp: &Import, package: &'p Path) -> Option<&'p Path> {
-    if imp.specifier.starts_with('.') { package.parent() } else { Some(package) }
+/// one of `redirectable` with its package or file, to be redirected: the
+/// package's, or the one a relative import's file is in, which then has to
+/// lie inside the project's output (true).
+fn written_for<'p>(imp: &Import, package: &'p Path) -> Option<(&'p Path, bool)> {
+    if imp.specifier.starts_with('.') { package.parent().map(|dir| (dir, true)) } else { Some((package, false)) }
 }
 
 /// The imports of `f` among `pending` (`redirectable`) that a program with
@@ -2573,8 +2581,8 @@ fn redirected(resolver: &Resolvers, redirects: &Redirects, f: &ScannedFile, pend
     for (j, package) in pending {
         let imp = &f.imports[*j];
         let file = imp.specifier.starts_with('.');
-        let Some(written) = written_for(imp, package) else { continue };
-        let programs = redirects.writing(resolver, written);
+        let Some((written, inside)) = written_for(imp, package) else { continue };
+        let programs = redirects.writing(resolver, written, inside);
         let found = programs.iter().filter(|&&at| holds(at)).find_map(|&at| {
             let own = own.get_or_insert_with(|| resolver.programs_of(&f.path));
             let options = if own.is_empty() { std::slice::from_ref(&redirects.programs[at]) } else { &own[..] };
