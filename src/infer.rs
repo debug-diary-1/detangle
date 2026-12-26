@@ -57,6 +57,16 @@ const MAX_NOTES: usize = 6;
 /// `fixtures`, `mock`, `mocks`, `example`, `examples` and `stories`, each
 /// with or without the double underscores.
 pub const LEFT_OUT: &str = r"(^|/)(__)?(tests?|testing|e2e|fixtures?|mocks?|examples?|stories)(__)?/";
+/// A folder that looks like templates, fixtures or examples: files that
+/// are not this project's code, whose imports often resolve only where they
+/// end up.
+const PLACEHOLDERS: &str = r"(^|/)(__)?(templates?|fixtures?|examples?)(__)?/";
+/// Fewest unresolvable imports under such a folder, and their share of the
+/// project's (1 in `MIN_SHARE`), for suggesting an `exclude`.
+const MIN_UNRESOLVABLE: usize = 10;
+const MIN_SHARE: usize = 10;
+/// Most folders suggested.
+const MAX_SUGGESTED: usize = 3;
 /// The same, for a comment.
 const LEFT_OUT_NAMES: &str = "test(s), testing, e2e, fixture(s), mock(s), example(s), stories, also written __tests__";
 
@@ -67,6 +77,8 @@ pub struct Inferred {
     pub baseline: Vec<BaselineEntry>,
     /// (name, comment) of each inferred rule.
     pub rules: Vec<(String, String)>,
+    /// Globs the file suggests adding to `options.exclude`, commented out.
+    pub suggested: Vec<String>,
 }
 
 struct Rule {
@@ -502,6 +514,41 @@ fn render(dirs: &[Dir], notes: &[String], header: &[String], broken: &BTreeMap<S
     Ok(text)
 }
 
+/// Template, fixture and example folders that hold a large share of the
+/// project's unresolvable imports: (comment line, glob), most imports first.
+/// The outermost such folder is named. Nothing is excluded: the line is a
+/// suggestion.
+fn placeholders(g: &Graph) -> Result<Vec<(String, String)>> {
+    let pattern = regex::Regex::new(PLACEHOLDERS).context("internal error: the pattern for template folders is invalid")?;
+    let mut under: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut total = 0;
+    for e in g.edges.iter().filter(|e| g.modules[e.to].kind == ModuleKind::Unresolved) {
+        total += 1;
+        let id = g.modules[e.from].id.as_str();
+        if let Some(m) = pattern.find(id) {
+            *under.entry(&id[..m.end()]).or_default() += 1;
+        }
+    }
+    let mut found: Vec<(&str, usize)> = under.into_iter().filter(|&(_, n)| n >= MIN_UNRESOLVABLE && n * MIN_SHARE >= total).collect();
+    found.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    found.truncate(MAX_SUGGESTED);
+    Ok(found
+        .into_iter()
+        .map(|(folder, n)| {
+            let name = folder.trim_end_matches('/').rsplit('/').next().unwrap_or(folder).trim_matches('_');
+            let why = if name.starts_with("template") {
+                "placeholder imports?"
+            } else if name.starts_with("fixture") {
+                "test inputs?"
+            } else {
+                "projects of their own?"
+            };
+            let glob = format!("{folder}**");
+            (format!("{n} of {total} unresolvable imports are under {folder} ({why}). To leave it out: exclude = [..., {}]", quoted(&glob)), glob)
+        })
+        .collect())
+}
+
 /// The starter config for the project behind `g` (built with the default
 /// options), with the rules its imports already follow. `packages` are the
 /// project's own workspace packages: (name, root-relative folder).
@@ -589,9 +636,19 @@ pub fn infer(g: &Graph, packages: &[(String, String)]) -> Result<Inferred> {
         header.push("They are ordinary rules: rename them, edit the folder lists, or delete the ones".to_string());
         header.push("that describe an accident rather than a decision.".to_string());
     }
-    let text = render(&dirs, &notes, &header, &broken, baseline.len())?;
+    let mut text = render(&dirs, &notes, &header, &broken, baseline.len())?;
+    let suggested = placeholders(g)?;
+    if !suggested.is_empty() {
+        // Under the starter's `exclude`.
+        const EXCLUDE: &str = "\nexclude = [";
+        let Some(end) = text.find(EXCLUDE).and_then(|at| text[at + 1..].find('\n').map(|i| at + 1 + i + 1)) else {
+            bail!("internal error: the starter config has no exclude option");
+        };
+        let lines: String = suggested.iter().map(|(line, _)| format!("# {line}\n")).collect();
+        text.insert_str(end, &lines);
+    }
     let cfg: Config = toml::from_str(&text).context("internal error: the inferred detangle.toml doesn't parse")?;
     rules::validate(&cfg).context("internal error: the inferred rules are invalid")?;
     let rules = dirs.iter().flat_map(|d| &d.rules).map(|r| (r.name.clone(), r.tally(broken.get(&r.name).copied().unwrap_or(0)))).collect();
-    Ok(Inferred { text, baseline, rules })
+    Ok(Inferred { text, baseline, rules, suggested: suggested.into_iter().map(|(_, glob)| glob).collect() })
 }

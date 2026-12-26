@@ -350,6 +350,12 @@ fn init_infer(path: &Path, file: &Path, force: bool, dry_run: bool, cache: &Cach
             e(format!("  {} {name}  {}", p.green("✓"), p.dim(comment)));
         }
     }
+    if !found.suggested.is_empty() {
+        e(format!(
+            "Many unresolvable imports are in template or fixture folders: the file suggests an `exclude` for {} (commented out).",
+            found.suggested.join(", ")
+        ));
+    }
     if !found.baseline.is_empty() {
         e(format!(
             "Already against these rules today: {}, {}. New ones fail `detangle check`.",

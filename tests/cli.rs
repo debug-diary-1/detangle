@@ -2216,6 +2216,40 @@ fn init_infer_counts_the_imports_that_check_reports() {
 }
 
 #[test]
+fn init_infer_suggests_excluding_a_template_folder_full_of_unresolvable_imports() {
+    // A project generator: the files under cli/template/ are copied into a
+    // new project, and their imports only resolve there.
+    let template = |i: usize| (format!("cli/template/extras/src/page{i}.tsx"), "import '~/env';\nimport './index.module.css';\n".to_string());
+    let mut files = layered_files();
+    files.extend((0..6).map(template));
+    files.push(("src/utils/broken.ts".into(), "import './gone';\n".into()));
+    let dir = infer_project("template", &files);
+    let (toml, err, code) = run_in(&dir, &["init", "--infer", "--dry-run"]);
+    assert_eq!(code, 0, "{err}");
+    let line = "# 12 of 13 unresolvable imports are under cli/template/ (placeholder imports?). To leave it out: exclude = [..., \"cli/template/**\"]\n";
+    assert!(toml.contains(&format!("\"**/.next/**\"]\n{line}")), "{toml}");
+    assert!(err.contains("suggests an `exclude` for cli/template/**"), "{err}");
+    // Nothing is excluded until the suggestion is taken.
+    let unresolvable = |dir: &std::path::Path| {
+        let (out, _, _) = run_in(dir, &["check", "-f", "json"]);
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        v.as_array().unwrap().iter().filter(|x| x["rule"] == "not-to-unresolvable").count()
+    };
+    assert_eq!(unresolvable(&dir), 13);
+    std::fs::write(dir.join("detangle.toml"), toml.replace("\"**/.next/**\"]", "\"**/.next/**\", \"cli/template/**\"]")).unwrap();
+    assert_eq!(unresolvable(&dir), 1);
+    // A few unresolvable imports in such a folder are not worth a suggestion.
+    std::fs::remove_file(dir.join("detangle.toml")).unwrap();
+    for i in 1..6 {
+        std::fs::remove_file(dir.join(template(i).0)).unwrap();
+    }
+    let (toml, err, code) = run_in(&dir, &["init", "--infer", "--dry-run"]);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(code, 0, "{err}");
+    assert!(!toml.contains("unresolvable imports are under") && toml.contains("inferred-layers-src-1"), "{toml}");
+}
+
+#[test]
 fn init_infer_writes_no_rules_for_a_project_without_layers() {
     // Flat: one folder. Tangled: two folders that import each other freely.
     let flat: Vec<(String, String)> = (0..8).map(|i| (format!("src/f{i}.ts"), format!("import './f{}';\n", (i + 1) % 8))).collect();
