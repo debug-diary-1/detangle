@@ -991,6 +991,10 @@ struct Unbuilt {
     exported: HashMap<(PathBuf, String), Option<String>>,
     /// Package directory → its entry points that aren't there.
     gone: HashMap<PathBuf, std::rc::Rc<Vec<GoneEntry>>>,
+    /// The directory of the importing file asked about last, and what each
+    /// import of its files is missing (`output`): the files of a directory
+    /// come together, and many import the same.
+    asked: (PathBuf, HashMap<String, Option<String>>),
     modules: ModulesDirs,
     /// Whether a path is there, each asked once.
     there: std::cell::RefCell<HashMap<PathBuf, bool>>,
@@ -1009,7 +1013,7 @@ impl Unbuilt {
         let root = dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
         let top = root.ancestors().find(|d| d.join(".git").exists()).unwrap_or(&root).to_path_buf();
         let elsewhere = regex::Regex::new(r"(^|/)(__)?(tests?|testing|e2e|fixtures?|mocks?|examples?|stories|templates?)(__)?/").ok();
-        Unbuilt { root, top, ignores: HashMap::default(), packages: HashMap::default(), own: HashMap::default(), exported: HashMap::default(), gone: HashMap::default(), modules: ModulesDirs::default(), there: Default::default(), workspaces, elsewhere }
+        Unbuilt { root, top, ignores: HashMap::default(), packages: HashMap::default(), own: HashMap::default(), exported: HashMap::default(), gone: HashMap::default(), asked: Default::default(), modules: ModulesDirs::default(), there: Default::default(), workspaces, elsewhere }
     }
 
     /// `rel` from `base`, without touching the disk; `None` outside the root.
@@ -1161,8 +1165,17 @@ impl Unbuilt {
 
     /// What the import `spec` in `file` is missing, when that is build output.
     fn output(&mut self, file: &Path, spec: &str) -> Option<String> {
-        let missing = self.missing(file, spec)?;
-        (!self.elsewhere.as_ref().is_some_and(|e| e.is_match(&missing))).then_some(missing)
+        // The answer is the same for every file of a directory.
+        let dir = file.parent()?;
+        if self.asked.0 != dir {
+            self.asked = (dir.to_path_buf(), HashMap::default());
+        }
+        if let Some(known) = self.asked.1.get(spec) {
+            return known.clone();
+        }
+        let missing = self.missing(file, spec).filter(|missing| !self.elsewhere.as_ref().is_some_and(|e| e.is_match(missing)));
+        self.asked.1.insert(spec.to_string(), missing.clone());
+        missing
     }
 
     fn missing(&mut self, file: &Path, spec: &str) -> Option<String> {

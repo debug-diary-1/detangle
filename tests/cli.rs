@@ -1340,6 +1340,30 @@ fn says_when_imports_point_at_build_output_that_is_not_built() {
 }
 
 #[test]
+fn the_note_on_build_output_asks_each_folder_for_itself() {
+    // The same import from two files of a folder, and the same text from
+    // another folder where it names something else: `./typegen` is build
+    // output (git-ignored) from src/ only.
+    let dir = std::env::temp_dir().join(format!("detangle-not-built-folders-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for d in ["src", "test"] {
+        std::fs::create_dir_all(dir.join(d)).unwrap();
+    }
+    std::fs::write(dir.join("package.json"), r#"{"name":"diffy"}"#).unwrap();
+    std::fs::write(dir.join(".gitignore"), "libesm/\nsrc/typegen.d.ts\n").unwrap();
+    std::fs::write(dir.join("src/more.ts"), "import './typegen';\n").unwrap();
+    std::fs::write(dir.join("src/types.ts"), "import './typegen';\n").unwrap();
+    std::fs::write(dir.join("test/a.js"), "import '../libesm/a.js';\n").unwrap();
+    std::fs::write(dir.join("test/b.js"), "import '../libesm/a.js';\nimport './typegen';\n").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_detangle")).args(["check", "-f", "json"]).current_dir(&dir).env("NO_COLOR", "1").output().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    let (out, err) = (String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap());
+    assert!(err.contains("4 imports point at build output that isn't there (libesm/, src/typegen.d.ts): build the project and run again"), "{err}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v.as_array().unwrap().iter().filter(|x| x["rule"] == "not-to-unresolvable").count(), 5, "{v:#}");
+}
+
+#[test]
 fn tsconfig_with_a_missing_extends_keeps_its_own_paths() {
     // `extends` names a package that isn't installed: TypeScript reports it
     // and still applies the file's own `paths` and `baseUrl`. So does detangle.
