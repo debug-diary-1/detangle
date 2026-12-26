@@ -122,6 +122,25 @@ fn the_module_sync_condition_matches() {
     assert_eq!(found, [vec![pair("sync", "sync"), pair("other", "unresolvable")], vec![pair("sync", "unresolvable")], vec![pair("sync", "unresolvable")]]);
 }
 
+/// Node matches a package subpath against `exports` as it is written, a
+/// `?` or `#` in it included: `require("pkg/queried?q=1")` is the entry
+/// `"./queried?q=1"`. A subpath that `exports` only have without the query
+/// isn't exported with it.
+#[test]
+fn an_exports_key_with_a_query_matches_the_subpath_as_written() {
+    let dir = std::env::temp_dir().join(format!("detangle-exports-query-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("node_modules/pkg")).unwrap();
+    std::fs::write(dir.join("package.json"), r#"{ "name": "q", "dependencies": { "pkg": "1.0.0" } }"#).unwrap();
+    std::fs::write(dir.join("node_modules/pkg/package.json"), r##"{ "name": "pkg", "version": "1.0.0", "exports": { "./sub": "./index.js", "./queried?q=1": "./index.js", "./both?q=1#h": "./index.js", "./gone?q=1": "./gone.js" } }"##).unwrap();
+    std::fs::write(dir.join("node_modules/pkg/index.js"), "module.exports = 1;\n").unwrap();
+    std::fs::write(dir.join("main.js"), "require('pkg/queried?q=1');\nrequire('pkg/both?q=1#h');\nrequire('pkg/queried?q=2');\nrequire('pkg/gone?q=1');\n").unwrap();
+    let found = targets_of(&dir, "main.js");
+    std::fs::remove_dir_all(&dir).unwrap();
+    let pair = |spec: &str, to: &str| (spec.to_string(), to.to_string());
+    assert_eq!(found, [pair("pkg/queried?q=1", "pkg"), pair("pkg/queried?q=2", "unresolvable"), pair("pkg/gone?q=1", "unresolvable")]);
+}
+
 /// With no condition's file on disk, the import is still unresolvable.
 #[test]
 fn exports_with_no_existing_target_stay_unresolvable() {

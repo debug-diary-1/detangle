@@ -2227,7 +2227,7 @@ fn resolve(resolver: &Resolvers, from: &Path, spec: &str, fallback: Option<&Fall
                 }
             }
             let conditions = &variant.as_ref().map_or(&resolver.main, |v| &v.main).options().condition_names;
-            if let Some(t) = resolve_own_output(resolver, from, spec).or_else(|| resolve_unbuilt_workspace(resolver, from, spec, fallback)).or_else(|| resolve_listed(resolver, from, spec, conditions)).or_else(|| resolve_module_sync(resolver, from, spec)) {
+            if let Some(t) = resolve_own_output(resolver, from, spec).or_else(|| resolve_unbuilt_workspace(resolver, from, spec, fallback)).or_else(|| resolve_listed(resolver, from, spec, conditions)).or_else(|| resolve_as_written(resolver, from, spec, conditions)).or_else(|| resolve_module_sync(resolver, from, spec)) {
                 return Some(t);
             }
             // Types-only packages (`import type { X } from "estree"`) live in @types.
@@ -2753,6 +2753,21 @@ fn resolve_module_sync(resolver: &Resolvers, from: &Path, spec: &str) -> Option<
         resolver.main.clone_with_options(ResolveOptions { condition_names, ..resolver.main.options().clone() })
     });
     Some(classify(with.resolve_file(from, spec).ok()?.path(), spec))
+}
+
+/// A subpath with a `?` or `#` in it that the `exports` of an installed
+/// package have as it is written (`"./queried?q=1"`): Node matches the
+/// subpath as it stands, where the resolver takes a query or fragment off
+/// first, as bundlers do. Only an exact key, whose file is there.
+fn resolve_as_written(resolver: &Resolvers, from: &Path, spec: &str, conditions: &[String]) -> Option<Target> {
+    if !spec.contains(['?', '#']) {
+        return None;
+    }
+    let pkg = package_name(spec);
+    let installed = resolver.node_modules_from(from.parent()?).iter().map(|modules| modules.join(pkg)).find(|dir| dir.is_dir())?;
+    let package = dunce::canonicalize(&installed).ok()?;
+    resolver.exports_of(&package)?.as_object()?.get(&format!(".{}", &spec[pkg.len()..]))?;
+    Some(classify(&exported_file(resolver, from, &package, spec, conditions)?, spec))
 }
 
 /// An import of a package installed in a `node_modules` above `from`, not
