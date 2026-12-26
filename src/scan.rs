@@ -1082,6 +1082,18 @@ struct Disk {
     /// What `referenced_entry` found: by the program's tsconfig, the
     /// package's directory, the import and the conditions.
     referenced: RwLock<HashMap<Referenced, Option<Target>>>,
+    /// What a `node_modules` has for a package, by `node_modules/<pkg>`.
+    entries: RwLock<HashMap<PathBuf, Entry>>,
+}
+
+/// What a `node_modules` has for a package.
+#[derive(Clone)]
+enum Entry {
+    Nothing,
+    /// A link that points at nothing, or a file.
+    NoDirectory,
+    /// A directory, with where it really is when that can be told.
+    Directory(Option<PathBuf>),
 }
 
 /// An import of a package of the project's own as a program with
@@ -1114,6 +1126,21 @@ struct Manifest {
 }
 
 impl Disk {
+    /// What is at `link`, a package's place in a `node_modules`: asked
+    /// once, where every directory below with an import of the package
+    /// asks, and follows the link to its end.
+    fn entry(&self, link: &Path) -> Entry {
+        if let Some(known) = self.entries.read().unwrap().get(link) {
+            return known.clone();
+        }
+        let entry = match link.symlink_metadata() {
+            Err(_) => Entry::Nothing,
+            Ok(_) if link.is_dir() => Entry::Directory(dunce::canonicalize(link).ok()),
+            Ok(_) => Entry::NoDirectory,
+        };
+        self.entries.write().unwrap().entry(link.to_path_buf()).or_insert(entry).clone()
+    }
+
     /// `in_es_module_package` for a file in `dir`: the package.json is read
     /// once for the directories below it, where every file with an import
     /// to redirect asks.
@@ -1704,13 +1731,13 @@ impl Resolvers {
     /// The first `node_modules/<pkg>` above the file `from` that is a
     /// directory, as Node looks for it.
     fn installed_dir(&self, from: &Path, pkg: &str) -> Option<PathBuf> {
-        self.node_modules_from(from.parent()?).iter().map(|m| m.join(pkg)).find(|p| p.is_dir())
+        self.node_modules_from(from.parent()?).iter().map(|m| m.join(pkg)).find(|p| matches!(self.disk.entry(p), Entry::Directory(_)))
     }
 
     /// Whether a `node_modules` above the file `from` has anything for
     /// `pkg`: a link that points at nothing too.
     fn has_entry(&self, from: &Path, pkg: &str) -> bool {
-        from.parent().is_some_and(|dir| self.node_modules_from(dir).iter().any(|m| m.join(pkg).symlink_metadata().is_ok()))
+        from.parent().is_some_and(|dir| self.node_modules_from(dir).iter().any(|m| !matches!(self.disk.entry(&m.join(pkg)), Entry::Nothing)))
     }
 
     fn resolve_file(&self, from: &Path, spec: &str) -> Result<Resolution, ResolveError> {
@@ -2644,14 +2671,14 @@ fn exported_file(resolver: &Resolvers, from: &Path, package: &Path, spec: &str, 
 fn own_package(resolver: &Resolvers, from: &Path, pkg: &str, node_modules: &[PathBuf]) -> Option<PathBuf> {
     let mut dangling = false;
     for link in node_modules.iter().map(|dir| dir.join(pkg)) {
-        if link.symlink_metadata().is_err() {
-            continue;
+        match resolver.disk.entry(&link) {
+            Entry::Nothing => continue,
+            Entry::Directory(real) => {
+                let real = real?;
+                return (real.starts_with(&resolver.root) && !real.components().any(|c| c.as_os_str() == "node_modules")).then_some(real);
+            }
+            Entry::NoDirectory => dangling = true,
         }
-        if link.is_dir() {
-            let real = dunce::canonicalize(&link).ok()?;
-            return (real.starts_with(&resolver.root) && !real.components().any(|c| c.as_os_str() == "node_modules")).then_some(real);
-        }
-        dangling = true;
     }
     if dangling { None } else { resolver.workspaces.linked(from, pkg) }
 }
@@ -3002,8 +3029,7 @@ fn resolve_listed(resolver: &Resolvers, from: &Path, spec: &str, conditions: &[S
         target.is_array() || target.as_object().is_some_and(|by_condition| by_condition.values().any(has_list))
     }
     let pkg = package_name(spec);
-    let installed = resolver.node_modules_from(from.parent()?).iter().map(|modules| modules.join(pkg)).find(|dir| dir.is_dir())?;
-    let package = dunce::canonicalize(&installed).ok()?;
+    let Entry::Directory(Some(package)) = resolver.disk.entry(&resolver.installed_dir(from, pkg)?) else { return None };
     let map = resolver.exports_of(&package)?;
     entry_of(&map, &format!(".{}", &spec[pkg.len()..])).filter(|(target, _)| has_list(target))?;
     Some(classify(&exported_file(resolver, from, &package, spec, conditions)?, spec))
@@ -3030,7 +3056,7 @@ fn resolve_unbuilt_workspace(resolver: &Resolvers, from: &Path, spec: &str, fall
         let dangling = resolver.has_entry(from, pkg);
         return if dangling { None } else { resolve_unlinked_workspace(resolver, from, spec, fallback) };
     };
-    let real = dunce::canonicalize(&linked).ok()?;
+    let Entry::Directory(Some(real)) = resolver.disk.entry(&linked) else { return None };
     if !real.starts_with(&resolver.root) || real.components().any(|c| c.as_os_str() == "node_modules") {
         return None;
     }
