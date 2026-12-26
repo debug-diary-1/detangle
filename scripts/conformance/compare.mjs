@@ -73,6 +73,7 @@ function falseErrorClass(e, o) {
   if (s.includes('?') || ASSET_RE.test(s.replace(/[?#].*$/, ''))) return 'asset-or-query';
   if (o.paths && (o.via === 'paths' || o.status === 'file')) return 'tsconfig-paths';
   if (o.via === 'baseUrl') return 'tsconfig-paths';
+  if (o.redirectedFrom) return 'project-reference';
   if (o.workspace && (o.status === 'file' || o.via === 'workspace')) return 'workspace-package';
   if (FRAMEWORK_RE.test(s) && o.status === 'ambient') return 'framework-alias';
   if (o.status === 'ambient') return 'ambient-module';
@@ -160,10 +161,10 @@ const res = {
   project, tier, binary: label, root, detangleExit: chk.code, detangleRules: rules,
   detangleSummary: graph.summary, oracleMeta: { ts: meta.ts, programs: meta.programs, skipped: meta.skipped, fallbackFiles: meta.fallbackFiles, seconds: meta.seconds },
   counts: {}, falseErrorClasses: {}, trueErrorClasses: {}, unjudgedReasons: {}, disagreeKinds: {},
-  falseErrors: [], disagreements: [], detangleOnly: [], trueErrors: [], bothUnresolvedNoProgram: [], declaredNotInstalled: [], notLinkedByInstall: [], unjudged: [], agreeSample: [],
+  falseErrors: [], disagreements: [], detangleOnly: [], trueErrors: [], bothUnresolvedNoProgram: [], declaredNotInstalled: [], notLinkedByInstall: [], unjudged: [], agreeSample: [], agreeRedirectSource: [],
 };
 const c = { importsTotal: edges.size, rawEdges, detangleUnresolvedEdges: unresEdges, checkNotToUnresolvable: checkUnres,
-  agree: 0, agreeAmbient: 0, agreeLinkedPackage: 0, agreeDetangleDtsOracleSource: 0, agreeTsImporterNodeOracle: 0, detangleOnlyNoProgram: 0, disagree: 0, falseErrors: 0, detangleOnly: 0, trueErrors: 0, trueErrorsSideEffectOnly: 0, bothUnresolvedNoProgram: 0,
+  agree: 0, agreeAmbient: 0, agreeRedirectSource: 0, agreeLinkedPackage: 0, agreeDetangleDtsOracleSource: 0, agreeTsImporterNodeOracle: 0, detangleOnlyNoProgram: 0, disagree: 0, falseErrors: 0, detangleOnly: 0, trueErrors: 0, trueErrorsSideEffectOnly: 0, bothUnresolvedNoProgram: 0,
   declaredNotInstalled: 0, declaredNotInstalledDetUnresolved: 0, declaredNotInstalledButAmbient: 0, declaredNotLinked: 0, notLinkedByInstall: 0, unjudged: 0, unjudgedDetUnresolved: 0, oracleOnly: 0 };
 const bump = (o, k) => { o[k] = (o[k] || 0) + 1; };
 const agreeAll = [];
@@ -175,13 +176,19 @@ for (const [k, e] of edges) {
     if (o.kind === 'relative') o = o.disk ? { ...o, status: 'file', target: o.disk, via: 'wildcard-ambient+file-on-disk' } : { ...o, status: 'unresolved', reason: 'wildcard ambient declaration matches, but no such file on disk', wildcardOnly: true };
     else if (e.det === 'unresolved' || e.det === 'local') o = { ...o, status: 'unjudged', reason: 'wildcard-ambient-only (pattern declaration is not evidence the target exists)' };
   }
-  // TypeScript maps a referenced project's output path back to its source, so it can "resolve" a file that is not built.
-  // Neither a clean false error nor a TS2307: kept apart as unjudged with its own reason.
-  if (o && o.status === 'file' && !existsRel(o.target)) o = { ...o, status: 'unjudged', target: null, phantom: o.target, reason: 'project-reference redirect to unbuilt output (the editor resolves it to source; tsc -p reports TS6305, not TS2307)' };
+  // TypeScript reads the source of a referenced project in place of its output, so it "resolves" a file that is not
+  // built. Where the oracle names that source (`redirectSource`), the source is the answer detangle is held to: the
+  // same file is an agreement counted apart, unresolved is a false error, another file a disagreement. An answer that
+  // is not there and has no such source (an oracle saved before it was recorded) is not judged.
+  if (o && o.status === 'file' && !existsRel(o.target)) {
+    if (o.redirectSource && existsRel(o.redirectSource)) o = { ...o, target: o.redirectSource, redirectedFrom: o.target };
+    else o = { ...o, status: 'unjudged', target: null, phantom: o.target, reason: 'project-reference redirect to unbuilt output (the editor resolves it to source; tsc -p reports TS6305, not TS2307)' };
+  }
   // A bare specifier with a ?query that the compiler cannot resolve is a bundler-loader import: not judged.
   if (o && o.status === 'unresolved' && o.kind === 'bare' && e.specifier.includes('?')) o = { ...o, status: 'unjudged', reason: 'bare specifier with ?query (bundler loader)' };
   const item = { file: e.file, specifier: e.specifier, detangle: e.det === 'unresolved' ? 'unresolved' : `${e.det}:${e.target}` };
   if (o) Object.assign(item, { oracle: o.oracle, status: o.status, target: o.target, tsconfig: o.tsconfig, reason: o.reason });
+  if (o && o.redirectedFrom) item.redirectedFrom = o.redirectedFrom;
   if (!o || o.status === 'unjudged') {
     const reason = o ? o.reason : (/\.(?:vue|svelte|astro|mdx?|css|scss|html)$/.test(e.file) ? 'no-oracle-row (not a TS/JS file)' : 'no-oracle-row');
     item.reason = reason;
@@ -198,12 +205,13 @@ for (const [k, e] of edges) {
   const oRes = RESOLVED.has(o.status);
   if (e.det !== 'unresolved' && oRes) {
     const a = agree(e, o);
-    if (a === 'agree') { c.agree++; agreeAll.push(item); }
+    if (o.redirectedFrom && (a === 'agree' || a === 'agree-dts')) { c.agreeRedirectSource++; if (res.agreeRedirectSource.length < 50) res.agreeRedirectSource.push(item); }
+    else if (a === 'agree') { c.agree++; agreeAll.push(item); }
     else if (a === 'agree-ambient') { c.agreeAmbient++; }
     else if (a === 'agree-linked') { c.agree++; c.agreeLinkedPackage++; }
     else if (a === 'agree-dts') { c.agree++; c.agreeDetangleDtsOracleSource++; }
     else if (a === 'agree-ts-importer') { c.agree++; c.agreeTsImporterNodeOracle++; }
-    else { c.disagree++; const dk = `${e.det} vs ${o.status}` + (o.status === 'file' && e.det === 'local' ? (stripAll(o.target) === stripAll(e.target) ? ` (same name, detangle ${path.extname(e.target)} / ${o.oracle} oracle ${path.extname(o.target)})` : /(^|\/)(dist|build|lib|out)\//.test(o.target) ? ' (oracle in build output)' : ' (different file)') : ''); item.kind = dk; bump(res.disagreeKinds, dk); res.disagreements.push(item); }
+    else { c.disagree++; const dk = `${e.det} vs ${o.status}` + (o.status === 'file' && e.det === 'local' ? (stripAll(o.target) === stripAll(e.target) ? ` (same name, detangle ${path.extname(e.target)} / ${o.oracle} oracle ${path.extname(o.target)})` : /(^|\/)(dist|build|lib|out)\//.test(o.target) ? ' (oracle in build output)' : ' (different file)') : '') + (o.redirectedFrom ? ' [oracle: source of a project-reference redirect]' : ''); item.kind = dk; bump(res.disagreeKinds, dk); res.disagreements.push(item); }
   } else if (e.det === 'unresolved' && oRes && tier === 'install-free' && o.status === 'ambient' && o.kind === 'bare' && declaredWhere(root, path.join(root, e.file), pkgNameOf(e.specifier))) {
     // A declared npm package that is not installed, which the project also declares as an ambient module: detangle's
     // install hint applies (owner's 0.2.5 decision), so it goes in the declared-not-installed column, not false errors.
@@ -245,4 +253,4 @@ if (unresEdges !== checkUnres) res.warning = `graph has ${unresEdges} unresolvab
 const outFile = path.join(resDir, `${project}.${tier}.${label}.json`);
 fs.writeFileSync(outFile, JSON.stringify(res, null, 1));
 const fe = Object.entries(res.falseErrorClasses).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${k}=${v}`).join(',') || '-';
-console.log(`${project} [${tier}, ${label}] imports=${c.importsTotal} agree=${c.agree}(+${c.agreeAmbient} ambient) disagree=${c.disagree} FALSE_ERRORS=${c.falseErrors} {${fe}} detangle-only=${c.detangleOnly} true-errors=${c.trueErrors} both-unresolved-no-program=${c.bothUnresolvedNoProgram} declared-not-installed=${c.declaredNotInstalled} not-linked-by-install=${c.notLinkedByInstall} unjudged=${c.unjudged} (of which detangle-unresolved ${c.unjudgedDetUnresolved}) oracle-only=${c.oracleOnly} | check exit=${chk.code} not-to-unresolvable=${checkUnres}${res.warning ? ' WARNING ' + res.warning : ''} -> ${outFile}`);
+console.log(`${project} [${tier}, ${label}] imports=${c.importsTotal} agree=${c.agree}(+${c.agreeAmbient} ambient, +${c.agreeRedirectSource} redirect source) disagree=${c.disagree} FALSE_ERRORS=${c.falseErrors} {${fe}} detangle-only=${c.detangleOnly} true-errors=${c.trueErrors} both-unresolved-no-program=${c.bothUnresolvedNoProgram} declared-not-installed=${c.declaredNotInstalled} not-linked-by-install=${c.notLinkedByInstall} unjudged=${c.unjudged} (of which detangle-unresolved ${c.unjudgedDetUnresolved}) oracle-only=${c.oracleOnly} | check exit=${chk.code} not-to-unresolvable=${checkUnres}${res.warning ? ' WARNING ' + res.warning : ''} -> ${outFile}`);

@@ -17,6 +17,10 @@ to check that a resolver change does not make them worse.
 - **Different file.** Both resolve, to different files. Read these before accepting a change: the compiler
   often picks a package's type declarations where detangle picks the file that runs, which is right for a
   dependency graph; anything else is a bug.
+- **Redirect source.** For an import of a referenced project whose output is not built, the compiler reads the
+  project's source instead, and the reference records which file. detangle is held to that file: the same file is
+  an agreement, counted apart (`agreeRedirectSource`); unresolved is a false error (class `project-reference`);
+  another file is a different file.
 - **Detangle only.** detangle resolves, the reference does not. Expected for a workspace package whose build
   output is absent (detangle resolves to its sources); otherwise a sign of over-resolution.
 - **Not linked by an install.** On a fresh clone the reference sees every workspace package as linked into the

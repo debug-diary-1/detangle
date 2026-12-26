@@ -2,6 +2,7 @@
 // oracle.mjs <project-dir> [--installed] [--out file.jsonl] [--max-files 4000] [--budget-sec 900]
 // What does TypeScript (as a full program per tsconfig), and failing that Node, say about every import specifier?
 // Output: JSON lines {file, specifier, oracle, status, target, tsconfig, kind, via, reason, ...}
+//   redirectSource: the import resolves to output of a referenced project, and the program reads this source file for it
 //   oracle: ts | node | noconfig (TS bundler resolution with no tsconfig, for files in no program) | disk | none
 //   status: file | package | ambient | builtin | unresolved | unjudged
 import ts from 'typescript';
@@ -72,6 +73,24 @@ function describeResolved(fileName, packageIdName) {
   }
   if (!r.startsWith(root + '/')) return { status: 'package', target: '(outside project) ' + r, resolvedFile: r };
   return { status: 'file', target: rel(r) };
+}
+// The source file a program reads in place of `fileName`, output of a project it references ("source of project
+// reference redirect"): the program's own answer, never worked out here. Null when the file is not such output.
+const DTS_RE = /\.d\.[cm]?ts$/;
+const canonical = f => (ts.sys.useCaseSensitiveFileNames ? f : f.toLowerCase());
+function redirectSource(program, fileName) {
+  if (!DTS_RE.test(fileName)) return null;
+  let sf;
+  try { sf = program.getSourceFile(fileName); } catch { sf = undefined; }
+  // a declaration file standing for another declaration file is a package met twice, not a project reference
+  if (!sf || sf.fileName === fileName || DTS_RE.test(sf.fileName)) return null;
+  if (typeof program.getRedirectFromOutput === 'function' && typeof ts.toPath === 'function') {
+    let r;
+    try { r = program.getRedirectFromOutput(ts.toPath(fileName, program.getCurrentDirectory(), canonical)); } catch { r = undefined; }
+    if (!r || !r.source || real(r.source) !== real(sf.fileName)) return null;
+  }
+  const src = real(sf.fileName);
+  return src.startsWith(root + '/') ? rel(src) : null;
 }
 function pathsMatch(options, spec) {
   for (const k of Object.keys(options.paths || {})) {
@@ -145,6 +164,7 @@ for (let qi = 0; qi < queue.length; qi++) {
   } catch (e) { skip('createProgram threw: ' + String(e.message).slice(0, 200)); continue; }
   nPrograms++;
   const options = program.getCompilerOptions();
+  const hasReferences = (program.getResolvedProjectReferences() || []).length > 0;
   let nSpec = 0, nFiles = 0;
   for (const sf of program.getSourceFiles()) {
     const fn = real(sf.fileName);
@@ -170,6 +190,7 @@ for (let qi = 0; qi < queue.length; qi++) {
         Object.assign(row, describeResolved(rm.resolvedFileName, rm.packageId && rm.packageId.name));
         row.via = row.kind === 'relative' ? 'relative' : pm && row.status === 'file' ? 'paths' : row.status === 'package' ? 'node_modules'
           : ws.byName.has(pkgNameOf(spec)) ? 'workspace' : options.baseUrl ? 'baseUrl' : 'other';
+        if (row.status === 'file' && hasReferences) { const src = redirectSource(program, rm.resolvedFileName); if (src) row.redirectSource = src; }
       } else {
         let sym;
         try { checker = checker || program.getTypeChecker(); sym = checker.getSymbolAtLocation(node); } catch { sym = undefined; }
