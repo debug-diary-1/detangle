@@ -8,6 +8,9 @@
 //!   linked into the `node_modules` of each package that declares it.
 //! - pnpm without a lockfile, and Yarn Plug'n'Play or Yarn's pnpm linker: a
 //!   workspace package is linked where a package declares it.
+//! - pnpm with public hoisting (`publicHoistPattern`, `shamefullyHoist`):
+//!   the workspace packages whose names match are linked into the root's
+//!   `node_modules` as well.
 //! - npm, Yarn's `node_modules` linker, Yarn classic and Bun: every workspace
 //!   package is linked into the workspace root's `node_modules`, and the root
 //!   package itself when a workspace package depends on it.
@@ -101,7 +104,8 @@ impl Root {
     fn load(dir: &Path) -> Option<Root> {
         let lock = dir.join("pnpm-lock.yaml");
         let pnpm = dir.join("pnpm-workspace.yaml").is_file();
-        let mut links = match std::fs::read_to_string(&lock).ok().and_then(|t| pnpm_links(dir, &t)) {
+        let lock_text = std::fs::read_to_string(&lock).ok();
+        let mut links = match lock_text.as_deref().and_then(|t| pnpm_links(dir, t)) {
             Some(mut links) => {
                 // Entries the lockfile names by package rather than by directory.
                 if links.values().flat_map(|l| l.values()).any(|t| t.as_os_str().is_empty()) {
@@ -149,9 +153,86 @@ impl Root {
                 }
             }
         };
+        if pnpm || lock_text.is_some() {
+            hoist_publicly(dir, lock_text.as_deref(), &mut links);
+        }
         links.retain(|_, l| !l.is_empty());
         let names = links.values().flat_map(|l| l.keys().cloned()).collect();
         Some(Root { dir: dir.to_path_buf(), links, names })
+    }
+}
+
+/// pnpm's public hoisting: with `publicHoistPattern` or `shamefullyHoist`
+/// (pnpm-workspace.yaml, or `public-hoist-pattern[]` and `shamefully-hoist`
+/// in .npmrc), pnpm links every workspace package whose name matches into
+/// the root's `node_modules`, declared or not. That is
+/// `hoistWorkspacePackages`, which is on unless set to false since pnpm 9
+/// (lockfile 9). A name the root's `node_modules` gets something else for
+/// is left out: one the root declares, or one the lockfile has an npm
+/// package for (pnpm hoists that one).
+fn hoist_publicly(dir: &Path, lock: Option<&str>, links: &mut Links) {
+    let unquote = |s: &str| s.trim().trim_matches(|c| c == '\'' || c == '"').to_string();
+    let (mut patterns, mut workspace_packages, mut hoisted_linker): (Vec<String>, Option<bool>, bool) = (vec![], None, false);
+    let mut set = |key: &str, value: &str| match key {
+        "shamefully-hoist" | "shamefullyHoist" if value == "true" => patterns.push("*".to_string()),
+        "public-hoist-pattern" | "public-hoist-pattern[]" | "publicHoistPattern" if !value.is_empty() => patterns.push(value.to_string()),
+        "hoist-workspace-packages" | "hoistWorkspacePackages" => workspace_packages = Some(value == "true"),
+        "node-linker" | "nodeLinker" => hoisted_linker = value == "hoisted",
+        _ => {}
+    };
+    for line in std::fs::read_to_string(dir.join(".npmrc")).unwrap_or_default().lines() {
+        if let Some((key, value)) = line.split_once('=').filter(|_| !line.trim_start().starts_with(['#', ';'])) {
+            set(key.trim(), &unquote(value));
+        }
+    }
+    // The settings are top-level keys; a list is in block or flow style.
+    let mut list = String::new();
+    for line in std::fs::read_to_string(dir.join("pnpm-workspace.yaml")).unwrap_or_default().lines() {
+        let code = line.split(" #").next().unwrap_or("").trim_end();
+        if let Some(item) = code.trim_start().strip_prefix('-').filter(|_| !list.is_empty()) {
+            set(&list, &unquote(item));
+        } else if let Some((key, value)) = code.split_once(':').filter(|_| !code.starts_with([' ', '#'])) {
+            list = if value.trim().is_empty() { key.to_string() } else { String::new() };
+            for item in value.trim().trim_start_matches('[').trim_end_matches(']').split(',') {
+                set(key, &unquote(item));
+            }
+        } else if !code.trim().is_empty() {
+            list.clear();
+        }
+    }
+    let since_pnpm_9 = lock.is_none_or(|l| {
+        let version = l.split_once("lockfileVersion").map_or("", |(_, rest)| rest.trim_start_matches(|c: char| !c.is_ascii_digit()));
+        version.split(|c: char| !c.is_ascii_digit()).next().and_then(|n| n.parse::<u32>().ok()).is_none_or(|n| n >= 9)
+    });
+    if patterns.is_empty() || hoisted_linker || !workspace_packages.unwrap_or(since_pnpm_9) {
+        return;
+    }
+    // pnpm's patterns: `*` is any run of characters, `!` leaves a name out.
+    let matches = |pattern: &str, name: &str| {
+        let mut parts = pattern.split('*');
+        let first = parts.next().unwrap_or("");
+        let Some(mut rest) = name.strip_prefix(first) else { return false };
+        let mut parts = parts.peekable();
+        while let Some(part) = parts.next() {
+            match (parts.peek().is_some(), rest.find(part)) {
+                (false, _) => return rest.ends_with(part),
+                (true, Some(at)) => rest = &rest[at + part.len()..],
+                (true, None) => return false,
+            }
+        }
+        rest.is_empty()
+    };
+    let hoisted = |name: &str| {
+        let (leave, take): (Vec<&String>, Vec<&String>) = patterns.iter().partition(|p| p.starts_with('!'));
+        take.iter().any(|p| matches(p, name)) && !leave.iter().any(|p| matches(&p[1..], name))
+    };
+    let root = read_json(&dir.join("package.json"));
+    let declared = |name: &str| DECLARED.iter().any(|k| root.as_ref().and_then(|p| p.get(k)?.get(name)).is_some());
+    let installed = |name: &str| lock.is_some_and(|l| [format!("\n  {name}@"), format!("\n  '{name}@"), format!("\n  /{name}@"), format!("\n  /{name}/"), format!("\"{name}@")].iter().any(|key| l.contains(key)));
+    for (member, package) in members(dir) {
+        if let Some(name) = package.get("name").and_then(Value::as_str).filter(|n| hoisted(n) && !declared(n) && !installed(n)) {
+            links.entry(dir.to_path_buf()).or_default().entry(name.to_string()).or_insert(member);
+        }
     }
 }
 

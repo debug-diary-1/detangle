@@ -1,0 +1,30 @@
+lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+importers:
+
+  .: {}
+
+  packages/app:
+    dependencies:
+      left-pad:
+        specifier: ^1.3.0
+        version: 1.3.0
+
+  packages/left-pad: {}
+
+  packages/plain: {}
+
+  packages/themes: {}
+
+packages:
+
+  left-pad@1.3.0:
+    resolution: {integrity: sha512-XI5MPzVNApjAyhQzphX8BkmKsKUxD4LdyK24iZeQGinBN9yTQT3bzwEvGllPeaPpgxv0R6hAh1gJkUvDsNKfKw==}
+
+snapshots:
+
+  left-pad@1.3.0: {}

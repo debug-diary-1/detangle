@@ -2936,3 +2936,52 @@ fn a_package_importing_its_own_output_gets_the_source() {
     got.sort();
     assert_eq!(got, resolved(&[("@own/core", "unresolvable"), ("elements", "unresolvable")]));
 }
+
+/// pnpm with `publicHoistPattern` or `shamefullyHoist` also links the
+/// workspace packages whose names match into the root's `node_modules`
+/// (`hoistWorkspacePackages`, on since pnpm 9), for every file below it.
+#[test]
+fn pnpm_public_hoisting_links_workspace_packages_into_the_root() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/workspaces-fresh/pnpm-hoist");
+    let targets = |dir: &std::path::Path| {
+        [
+            targets_of(dir, "packages/app/src/a.js"),
+            targets_of(dir, "packages/themes/src/presets/aura/index.js"),
+            targets_of(dir, "examples/site/main.js"),
+        ]
+        .concat()
+    };
+    let themes = ("@h/themes", "packages/themes/src/index.js");
+    let button = ("@h/themes/aura/button", "packages/themes/src/presets/aura/button/index.js");
+    // `publicHoistPattern: ['@h/*', 'left-*']`: no package declares
+    // @h/themes, and it resolves from a package, from under a nested
+    // package.json and from a folder that isn't a workspace package. `plain`
+    // matches no pattern. `left-pad` matches one, but the lockfile has an npm
+    // package of that name, which is what the root's node_modules gets.
+    let unhoisted = [("plain", "unresolvable"), ("left-pad", "unresolvable")];
+    assert_eq!(targets(&fixture), resolved(&[themes, unhoisted[0], unhoisted[1], button, unhoisted[0], themes]));
+    let dir = std::env::temp_dir().join(format!("detangle-pnpm-hoist-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    copy_dir(&fixture, &dir);
+    let workspace = "packages:\n  - 'packages/*'\n";
+    // `shamefully-hoist` in .npmrc: every workspace package.
+    std::fs::write(dir.join("pnpm-workspace.yaml"), workspace).unwrap();
+    std::fs::write(dir.join(".npmrc"), "registry=https://registry.npmjs.org/\nshamefully-hoist = true\n").unwrap();
+    let plain = ("plain", "packages/plain/index.js");
+    let shamefully = targets(&dir);
+    // Switched off, and without any pattern: only where declared.
+    std::fs::write(dir.join("pnpm-workspace.yaml"), format!("{workspace}shamefullyHoist: true\nhoistWorkspacePackages: false\n")).unwrap();
+    std::fs::remove_file(dir.join(".npmrc")).unwrap();
+    let off = targets(&dir);
+    std::fs::write(dir.join("pnpm-workspace.yaml"), workspace).unwrap();
+    let none = targets(&dir);
+    // Before pnpm 9 (lockfile 6) workspace packages weren't hoisted.
+    std::fs::write(dir.join("pnpm-workspace.yaml"), format!("{workspace}shamefullyHoist: true\n")).unwrap();
+    let lock = std::fs::read_to_string(dir.join("pnpm-lock.yaml")).unwrap();
+    std::fs::write(dir.join("pnpm-lock.yaml"), lock.replace("lockfileVersion: '9.0'", "lockfileVersion: '6.0'")).unwrap();
+    let pnpm_8 = targets(&dir);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(shamefully, resolved(&[themes, plain, unhoisted[1], button, plain, themes]));
+    let nothing = [("@h/themes", "unresolvable"), unhoisted[0], unhoisted[1], ("@h/themes/aura/button", "unresolvable"), unhoisted[0], ("@h/themes", "unresolvable")];
+    assert_eq!((off, none, pnpm_8), (resolved(&nothing), resolved(&nothing), resolved(&nothing)));
+}

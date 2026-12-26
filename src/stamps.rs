@@ -25,7 +25,7 @@ pub const LOCKFILES: &[&str] = &["package-lock.json", "npm-shrinkwrap.json", "pn
 
 /// The files beside package.json that say what a workspace's packages are
 /// and how the package manager links them.
-pub const WORKSPACE_FILES: &[&str] = &["pnpm-workspace.yaml", ".yarnrc.yml"];
+pub const WORKSPACE_FILES: &[&str] = &["pnpm-workspace.yaml", ".yarnrc.yml", ".npmrc"];
 
 /// (modified time, size), or `None` for a missing file.
 type Stamp = Option<(SystemTime, u64)>;
