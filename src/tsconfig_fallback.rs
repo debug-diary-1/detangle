@@ -4,6 +4,11 @@
 //! back to ignoring tsconfigs, which would also drop the file's own `paths`
 //! and `baseUrl`. TypeScript reports the missing base and still applies
 //! them; this keeps them too.
+//!
+//! A base in one of the project's own workspace packages is a special case:
+//! it is in the repository, only not linked into node_modules before an
+//! install. It is read from the package's directory, so the `paths` and
+//! `baseUrl` it declares apply as they do once the project is installed.
 
 use std::path::{Path, PathBuf};
 
@@ -11,8 +16,14 @@ use serde_json::Value;
 
 use crate::stamps::resolve_extends;
 
+/// TypeScript's template for the directory of the tsconfig being loaded.
+const CONFIG_DIR: &str = "${configDir}";
+
 /// `paths` patterns with their targets, in the tsconfig's order.
 type Paths = Vec<(String, Vec<String>)>;
+
+/// The directory of the project's own workspace package with this name.
+pub type Workspace<'a> = &'a dyn Fn(&str) -> Option<PathBuf>;
 
 pub struct Fallback {
     /// The tsconfig that failed to load.
@@ -20,6 +31,9 @@ pub struct Fallback {
     /// The `extends` entries that can't be found, with the tsconfig naming
     /// each: in its own chain, or in that of a project it `references`.
     pub missing: Vec<(PathBuf, String)>,
+    /// The `extends` entries that aren't installed and were read from a
+    /// workspace package, with that package's directory.
+    pub workspace: Vec<(String, PathBuf)>,
     /// `paths` patterns and their targets, which resolve against `paths_base`.
     paths: Paths,
     paths_base: PathBuf,
@@ -39,6 +53,45 @@ fn read(path: &Path) -> Option<Value> {
     serde_json::from_str(&text).ok()
 }
 
+/// Where an `extends` entry points.
+enum Base {
+    /// As TypeScript finds it: a file, or a package in node_modules.
+    Found(PathBuf),
+    /// Not installed, but in the workspace package with this directory.
+    Workspace(PathBuf, PathBuf),
+    Missing,
+}
+
+fn base(dir: &Path, spec: &str, workspace: Workspace) -> Base {
+    if let Some(found) = resolve_extends(dir, spec).filter(|p| p.is_file()) {
+        return Base::Found(found);
+    }
+    if spec.starts_with('.') || Path::new(spec).is_absolute() {
+        return Base::Missing;
+    }
+    let name = crate::scan::package_name(spec);
+    let Some(package) = workspace(name) else { return Base::Missing };
+    // As for an installed package: the file, with `.json`, or its tsconfig.json.
+    let p = package.join(spec[name.len()..].trim_start_matches('/'));
+    let json = PathBuf::from(format!("{}.json", p.display()));
+    match [p.clone(), json, p.join("tsconfig.json")].into_iter().find(|c| c.is_file()) {
+        Some(found) => Base::Workspace(found, package),
+        None => Base::Missing,
+    }
+}
+
+/// The bases of `json` that can be read, the last `extends` entry first.
+fn bases(json: &Value, dir: &Path, workspace: Workspace) -> Vec<PathBuf> {
+    extends_of(json)
+        .into_iter()
+        .rev()
+        .filter_map(|s| match base(dir, s, workspace) {
+            Base::Found(p) | Base::Workspace(p, _) => Some(p),
+            Base::Missing => None,
+        })
+        .collect()
+}
+
 fn extends_of(json: &Value) -> Vec<&str> {
     match json.get("extends") {
         Some(Value::String(s)) => vec![s],
@@ -49,7 +102,7 @@ fn extends_of(json: &Value) -> Vec<&str> {
 
 /// The tsconfig's own options, else the ones it inherits from the bases that
 /// do load (a later `extends` entry overrides an earlier one).
-fn options(path: &Path, depth: usize) -> Found {
+fn options(path: &Path, depth: usize, workspace: Workspace) -> Found {
     let Some(json) = read(path) else { return Found::default() };
     let dir = path.parent().unwrap_or(Path::new("."));
     let co = json.get("compilerOptions");
@@ -64,11 +117,11 @@ fn options(path: &Path, depth: usize) -> Found {
         base_url: co.and_then(|c| c.get("baseUrl")).and_then(Value::as_str).map(|b| dir.join(b)),
     };
     if depth < 8 {
-        for base in extends_of(&json).into_iter().rev().filter_map(|s| resolve_extends(dir, s)).filter(|p| p.is_file()) {
+        for base in bases(&json, dir, workspace) {
             if found.paths.is_some() && found.base_url.is_some() {
                 break;
             }
-            let inherited = options(&base, depth + 1);
+            let inherited = options(&base, depth + 1, workspace);
             found.paths = found.paths.or(inherited.paths);
             found.base_url = found.base_url.or(inherited.base_url);
         }
@@ -95,10 +148,20 @@ pub fn custom_conditions(path: &Path) -> Vec<String> {
     go(path, 0).unwrap_or_default()
 }
 
-/// The `extends` entries that can't be found, reached from `path` through
-/// `extends` and `references` (a solution-style tsconfig owns no files and
-/// hands each to a referenced project).
-fn missing(path: &Path, depth: usize, seen: &mut Vec<PathBuf>, out: &mut Vec<(PathBuf, String)>) {
+/// What the resolver couldn't load, reached from a tsconfig through `extends`
+/// and `references` (a solution-style tsconfig owns no files and hands each
+/// to a referenced project).
+#[derive(Default)]
+struct Unloaded {
+    seen: Vec<PathBuf>,
+    /// The `extends` entries that can't be found, with the tsconfig naming each.
+    missing: Vec<(PathBuf, String)>,
+    /// Those found in a workspace package instead, with its directory.
+    workspace: Vec<(String, PathBuf)>,
+}
+
+fn unloaded(path: &Path, depth: usize, out: &mut Unloaded, workspace: Workspace) {
+    let seen = &mut out.seen;
     if depth > 8 || seen.iter().any(|p| p == path) {
         return;
     }
@@ -106,9 +169,15 @@ fn missing(path: &Path, depth: usize, seen: &mut Vec<PathBuf>, out: &mut Vec<(Pa
     let Some(json) = read(path) else { return };
     let dir = path.parent().unwrap_or(Path::new("."));
     for spec in extends_of(&json) {
-        match resolve_extends(dir, spec).filter(|p| p.is_file()) {
-            Some(base) => missing(&base, depth + 1, seen, out),
-            None => out.push((path.to_path_buf(), spec.to_string())),
+        match base(dir, spec, workspace) {
+            Base::Found(base) => unloaded(&base, depth + 1, out, workspace),
+            Base::Workspace(base, package) => {
+                if !out.workspace.iter().any(|(s, _)| s == spec) {
+                    out.workspace.push((spec.to_string(), package));
+                }
+                unloaded(&base, depth + 1, out, workspace);
+            }
+            Base::Missing => out.missing.push((path.to_path_buf(), spec.to_string())),
         }
     }
     let references = json.get("references").and_then(Value::as_array).into_iter().flatten();
@@ -116,26 +185,37 @@ fn missing(path: &Path, depth: usize, seen: &mut Vec<PathBuf>, out: &mut Vec<(Pa
         let p = dir.join(r);
         let p = if p.is_dir() { p.join("tsconfig.json") } else { p };
         if p.is_file() {
-            missing(&p, depth + 1, seen, out);
+            unloaded(&p, depth + 1, out, workspace);
         }
     }
 }
 
 impl Fallback {
     /// `None` when the tsconfig can't be read, or nothing is missing from it.
-    pub fn load(tsconfig: &Path) -> Option<Fallback> {
-        let mut missing_bases = vec![];
-        missing(tsconfig, 0, &mut vec![], &mut missing_bases);
-        if missing_bases.is_empty() {
+    pub fn load(tsconfig: &Path, workspace: Workspace) -> Option<Fallback> {
+        let mut out = Unloaded::default();
+        unloaded(tsconfig, 0, &mut out, workspace);
+        if out.missing.is_empty() && out.workspace.is_empty() {
             return None;
         }
-        let missing = missing_bases;
-        let found = options(tsconfig, 0);
-        let (paths, defined_in) = found.paths.unwrap_or_default();
+        let mut found = options(tsconfig, 0, workspace);
+        // `${configDir}` is the directory of the tsconfig that is loaded,
+        // also in a base that declares it.
+        let config_dir = tsconfig.parent().unwrap_or(Path::new(".")).to_string_lossy().into_owned();
+        let in_config_dir = |p: &Path| p.to_str().and_then(|s| s.split_once(CONFIG_DIR)).map(|(_, rest)| PathBuf::from(format!("{config_dir}{rest}")));
+        if let Some(b) = found.base_url.as_deref().and_then(in_config_dir) {
+            found.base_url = Some(b);
+        }
+        let (mut paths, defined_in) = found.paths.unwrap_or_default();
+        for target in paths.iter_mut().flat_map(|(_, targets)| targets) {
+            if let Some(rest) = target.strip_prefix(CONFIG_DIR) {
+                *target = format!("{config_dir}{rest}");
+            }
+        }
         // As in TypeScript: `paths` are relative to `baseUrl` when there is
         // one, else to the tsconfig that declares them.
         let paths_base = found.base_url.clone().unwrap_or(defined_in);
-        Some(Fallback { tsconfig: tsconfig.to_path_buf(), missing, paths, paths_base, base_url: found.base_url })
+        Some(Fallback { tsconfig: tsconfig.to_path_buf(), missing: out.missing, workspace: out.workspace, paths, paths_base, base_url: found.base_url })
     }
 
     /// Where a bare `spec` may live, in the order TypeScript tries: the
@@ -180,33 +260,47 @@ impl Fallback {
     }
 }
 
+impl Fallback {
+    /// The bases read from workspace packages, for a note:
+    /// `"@acme/tsconfig/base.json" isn't installed, so it was read from packages/tsconfig`.
+    fn workspace_text(&self, root: &Path) -> String {
+        let mut dirs: Vec<String> = self.workspace.iter().map(|(_, dir)| rel(root, dir)).collect();
+        dirs.sort();
+        dirs.dedup();
+        let specs = self.workspace.iter().map(|(spec, _)| format!("\"{spec}\"")).collect::<Vec<_>>().join(", ");
+        format!("{specs} isn't installed, so it was read from {} in this workspace", dirs.join(", "))
+    }
+}
+
 fn rel(root: &Path, p: &Path) -> String {
     p.strip_prefix(root).unwrap_or(p).to_string_lossy().replace('\\', "/")
 }
 
-/// One note per set of missing bases, naming the tsconfigs they break.
+/// One note per set of missing bases, naming the tsconfigs they break, and
+/// one per set of bases read from workspace packages.
 pub fn notes<'a>(root: &Path, fallbacks: impl Iterator<Item = &'a Fallback>) -> Vec<String> {
     let mut by_missing: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    let mut by_workspace: std::collections::BTreeMap<String, Vec<String>> = Default::default();
     for f in fallbacks {
-        by_missing.entry(f.missing_text(root)).or_default().push(rel(root, &f.tsconfig));
+        let (map, text) = if f.missing.is_empty() { (&mut by_workspace, f.workspace_text(root)) } else { (&mut by_missing, f.missing_text(root)) };
+        map.entry(text).or_default().push(rel(root, &f.tsconfig));
     }
-    by_missing
-        .into_iter()
-        .map(|(missing, mut names)| {
-            // Shallowest first, so the project's own tsconfig leads.
-            names.sort_by_key(|n| (n.matches('/').count(), n.clone()));
-            let who = match names.as_slice() {
-                [one] => format!("imports resolve with {one}'s own `paths` and `baseUrl` only"),
-                [first, rest @ ..] => format!(
-                    "{first} and {} other {} resolve imports with their own `paths` and `baseUrl` only",
-                    rest.len(),
-                    if rest.len() == 1 { "tsconfig" } else { "tsconfigs" }
-                ),
-                [] => unreachable!(),
-            };
-            format!("tsconfig `extends` {missing} can't be found (is it installed?); {who}")
-        })
-        .collect()
+    // Shallowest first, so the project's own tsconfig leads.
+    let who = |mut names: Vec<String>, own: &str| {
+        names.sort_by_key(|n| (n.matches('/').count(), n.clone()));
+        match names.as_slice() {
+            [one] => format!("imports resolve with {one}'s {own}`paths` and `baseUrl` only"),
+            [first, rest @ ..] => format!(
+                "{first} and {} other {} resolve imports with their {own}`paths` and `baseUrl` only",
+                rest.len(),
+                if rest.len() == 1 { "tsconfig" } else { "tsconfigs" }
+            ),
+            [] => unreachable!(),
+        }
+    };
+    let missing = by_missing.into_iter().map(|(missing, names)| format!("tsconfig `extends` {missing} can't be found (is it installed?); {}", who(names, "own ")));
+    let workspace = by_workspace.into_iter().map(|(bases, names)| format!("tsconfig `extends` {bases}; {}", who(names, "")));
+    missing.chain(workspace).collect()
 }
 
 #[cfg(test)]
@@ -218,6 +312,7 @@ mod tests {
         let f = Fallback {
             tsconfig: PathBuf::from("/p/tsconfig.json"),
             missing: vec![],
+            workspace: vec![],
             paths: vec![
                 ("@app/*".into(), vec!["src/app/*".into(), "gen/*".into()]),
                 ("@app/core/*".into(), vec!["core/*".into()]),

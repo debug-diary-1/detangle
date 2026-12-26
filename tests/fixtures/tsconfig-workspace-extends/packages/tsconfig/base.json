@@ -1,0 +1,9 @@
+{
+  // Shared by every package; relative targets are relative to this file.
+  "compilerOptions": {
+    "paths": {
+      "@lib/*": ["../lib/src/*"],
+      "@here/*": ["${configDir}/src/*"]
+    }
+  }
+}

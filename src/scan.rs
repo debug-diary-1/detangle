@@ -780,6 +780,9 @@ struct Resolvers {
     /// Tsconfigs that failed to load, by path: their own `paths` and
     /// `baseUrl` (`None` when nothing in them is missing).
     fallbacks: Mutex<HashMap<PathBuf, Option<Arc<Fallback>>>>,
+    /// The project's workspace packages by name, listed the first time a
+    /// tsconfig `extends` a package that isn't installed.
+    workspace: std::sync::OnceLock<HashMap<String, PathBuf>>,
 }
 
 /// `main` and `without_condition` with extra leading condition names.
@@ -844,8 +847,9 @@ impl Resolvers {
             Some(p) => p.clone(),
             None => file.ancestors().skip(1).map(|d| d.join("tsconfig.json")).find(|p| p.is_file())?,
         };
+        let workspace = |name: &str| self.workspace.get_or_init(|| crate::groups::workspace_packages(&self.root)).get(name).cloned();
         let mut map = self.fallbacks.lock().unwrap();
-        map.entry(tsconfig).or_insert_with_key(|p| Fallback::load(p).map(Arc::new)).clone()
+        map.entry(tsconfig).or_insert_with_key(|p| Fallback::load(p, &workspace).map(Arc::new)).clone()
     }
 
     /// Notes about tsconfigs that failed to load.
@@ -919,6 +923,7 @@ fn make_resolver(root: &Path, opts: &Options) -> Result<Resolvers> {
         builtins_add: r.builtins_add.clone(),
         manual_tsconfig: opts.tsconfig.as_ref().map(|p| root.join(p)),
         fallbacks: Mutex::default(),
+        workspace: std::sync::OnceLock::new(),
     })
 }
 

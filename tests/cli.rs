@@ -1204,6 +1204,33 @@ fn tsconfig_with_a_missing_extends_keeps_its_own_paths() {
     }
 }
 
+#[test]
+fn tsconfig_extends_is_read_from_a_workspace_package_that_is_not_installed() {
+    // A fresh clone: packages/*/tsconfig.json extend "@acme/tsconfig/base.json",
+    // a package of this workspace that nothing has linked into node_modules.
+    // Its `paths` still apply, relative to the base (and to `${configDir}`).
+    let out = Command::new(env!("CARGO_BIN_EXE_detangle"))
+        .args(["check", "tests/fixtures/tsconfig-workspace-extends", "-f", "json"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    let (stdout, stderr) = (String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap());
+    let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let unresolvable: Vec<(&str, &str)> = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|x| x["rule"] == "not-to-unresolvable")
+        .map(|x| (x["from"].as_str().unwrap(), x["to"].as_str().unwrap()))
+        .collect();
+    // What's left is truly broken: a file that isn't there, and the base's
+    // alias in a tsconfig whose own `paths` replace the base's.
+    assert_eq!(unresolvable, [("packages/app/src/main.ts", "@lib/gone"), ("packages/web/src/index.ts", "@lib/util")], "{stdout}");
+    assert!(stderr.contains("\"@acme/tsconfig/base.json\" isn't installed") && stderr.contains("packages/tsconfig"), "{stderr}");
+    assert!(!stderr.contains("can't be found"), "{stderr}");
+}
+
 fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
     std::fs::create_dir_all(to).unwrap();
     for e in std::fs::read_dir(from).unwrap() {

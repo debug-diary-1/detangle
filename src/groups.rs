@@ -189,6 +189,32 @@ impl Workspaces {
     }
 }
 
+/// The project's own workspace packages: the directory of every
+/// `package.json` the package manager's workspaces match, by package name.
+/// Nothing needs to be installed for this.
+pub fn workspace_packages(root: &Path) -> std::collections::HashMap<String, std::path::PathBuf> {
+    let mut out = std::collections::HashMap::new();
+    let workspaces = workspace_globs(root);
+    if workspaces.include.is_empty() {
+        return out;
+    }
+    let walker = ignore::WalkBuilder::new(root).require_git(false).filter_entry(|e| e.file_name() != "node_modules").build();
+    for entry in walker.flatten().filter(|e| e.file_name() == "package.json") {
+        let Ok(manifest) = entry.path().strip_prefix(root) else { continue };
+        if !workspaces.is_match(&manifest.to_string_lossy().replace('\\', "/")) {
+            continue;
+        }
+        let name = std::fs::read_to_string(entry.path())
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .and_then(|p| p.get("name").and_then(Value::as_str).map(String::from));
+        if let (Some(name), Some(dir)) = (name, entry.path().parent()) {
+            out.entry(name).or_insert_with(|| dir.to_path_buf());
+        }
+    }
+    out
+}
+
 fn workspace_globs(root: &Path) -> Workspaces {
     let mut patterns: Vec<String> = vec![];
     let pkg = std::fs::read_to_string(root.join("package.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());

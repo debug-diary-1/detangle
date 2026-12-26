@@ -1,0 +1,5 @@
+{
+  "extends": "@acme/tsconfig/base.json",
+  // Its own `paths` replace the base's, as in TypeScript.
+  "compilerOptions": { "paths": { "~/*": ["./src/*"] } }
+}

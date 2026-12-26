@@ -1,0 +1,1 @@
+{ "name": "tsconfig-workspace-extends", "private": true, "workspaces": ["packages/*"] }
