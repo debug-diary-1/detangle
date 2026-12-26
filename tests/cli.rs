@@ -2638,3 +2638,35 @@ fn ambient_declarations_follow_the_program() {
         ]
     );
 }
+
+/// A relative import written with an extension whose file isn't there, where
+/// TypeScript takes another file of that name: `./types.ts` is `types.d.ts`,
+/// `./dom.d.ts` is `dom.ts`, each in the order TypeScript tries them.
+#[test]
+fn relative_imports_take_the_extension_typescript_substitutes() {
+    let fixture = "tests/fixtures/ts-extension-substitution";
+    let (out, _) = detangle(&["graph", fixture, "-f", "json"]);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let main = v["modules"].as_array().unwrap().iter().find(|m| m["id"] == "src/main.ts").unwrap();
+    let target = |spec: &str| {
+        let dep = main["dependencies"].as_array().unwrap().iter().find(|d| d["specifier"] == spec).unwrap();
+        dep["module"].as_str().unwrap().to_string()
+    };
+    // `.ts`: `.ts`, `.tsx`, `.d.ts`, `.js`, `.jsx`. The declaration file comes
+    // before the JavaScript one next to it.
+    assert_eq!(target("./schema.ts"), "src/schema.d.ts");
+    assert_eq!(target("./types.ts"), "src/types.d.ts");
+    assert_eq!(target("./panel.ts"), "src/panel.tsx");
+    // `.d.ts` is tried as `.ts` is.
+    assert_eq!(target("./dom.d.ts"), "src/dom.ts");
+    // `.tsx` and `.jsx`: `.tsx`, `.ts`, `.d.ts`, `.jsx`, `.js`.
+    assert_eq!(target("./view.tsx"), "src/view.ts");
+    assert_eq!(target("./widget.jsx"), "src/widget.ts");
+    // `.mts` and `.cts` stay in their own family.
+    assert_eq!(target("./mod.mts"), "src/mod.d.mts");
+    assert_eq!(target("./legacy.d.cts"), "src/legacy.cts");
+    // Still reported: no file of that name, and one only in another family
+    // (`cross.d.ts` doesn't answer `./cross.mts`).
+    let s = |from: &str, to: &str| (from.to_string(), to.to_string());
+    assert_eq!(unresolvable(fixture), [s("src/main.ts", "./cross.mts"), s("src/main.ts", "./gone.ts")]);
+}

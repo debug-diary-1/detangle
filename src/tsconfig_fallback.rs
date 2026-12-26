@@ -328,6 +328,26 @@ pub fn notes<'a>(root: &Path, fallbacks: impl Iterator<Item = &'a Fallback>) -> 
     missing.chain(workspace).collect()
 }
 
+/// The names TypeScript tries, in its order, for an import written with a
+/// TypeScript or JavaScript extension: it takes the extension off and tries
+/// the ones of the same family, whichever of them was written. So `./a.ts`
+/// is also `a.d.ts`, and `./a.d.ts` is also `a.ts`. A `.mts` or `.cts` name
+/// stays in its own family. Empty for any other name.
+pub fn substituted(spec: &str) -> Vec<String> {
+    family(spec).map(|(stem, tried)| tried.iter().map(|e| format!("{stem}{e}")).collect()).unwrap_or_default()
+}
+
+/// `spec` without its extension, and the extensions TypeScript tries for it.
+fn family(spec: &str) -> Option<(&str, &'static [&'static str])> {
+    const FAMILIES: [(&[&str], &[&str]); 4] = [
+        (&[".d.ts", ".ts", ".js"], &[".ts", ".tsx", ".d.ts", ".js", ".jsx"]),
+        (&[".tsx", ".jsx"], &[".tsx", ".ts", ".d.ts", ".jsx", ".js"]),
+        (&[".d.mts", ".mts", ".mjs"], &[".mts", ".d.mts", ".mjs"]),
+        (&[".d.cts", ".cts", ".cjs"], &[".cts", ".d.cts", ".cjs"]),
+    ];
+    FAMILIES.iter().find_map(|(written, tried)| written.iter().find_map(|e| spec.strip_suffix(e)).map(|stem| (stem, *tried)))
+}
+
 /// The files a tsconfig names with `files`, `include` and `exclude`: the
 /// roots of its TypeScript program. Files the program reaches only through
 /// imports aren't known here.
@@ -511,5 +531,15 @@ mod tests {
         assert_eq!(c("theme.css"), ["/p/styles/theme.css", "/p/src/theme.css"]);
         assert_eq!(c("lodash"), ["/p/src/lodash"]);
         assert!(c("./a").is_empty());
+    }
+
+    #[test]
+    fn substituted_extensions_follow_typescript() {
+        assert_eq!(substituted("./a.ts"), ["./a.ts", "./a.tsx", "./a.d.ts", "./a.js", "./a.jsx"]);
+        assert_eq!(substituted("./a.d.ts"), substituted("./a.ts"));
+        assert_eq!(substituted("../b/a.jsx"), ["../b/a.tsx", "../b/a.ts", "../b/a.d.ts", "../b/a.jsx", "../b/a.js"]);
+        assert_eq!(substituted("./a.d.mts"), ["./a.mts", "./a.d.mts", "./a.mjs"]);
+        assert_eq!(substituted("./a.cjs"), ["./a.cts", "./a.d.cts", "./a.cjs"]);
+        assert!(substituted("./a").is_empty() && substituted("./a.json").is_empty() && substituted("./a.ts?raw").is_empty());
     }
 }

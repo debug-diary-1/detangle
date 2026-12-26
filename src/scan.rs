@@ -1274,6 +1274,7 @@ impl DirMemo {
             Some(t) => t.clone(),
             None => {
                 let t = resolve(resolver, from, spec, self.fallback.as_deref());
+                let t = if matches!(t, Some(Target::Unresolved)) { resolve_substituted(resolver, from, spec).or(t) } else { t };
                 self.targets.insert(spec.to_string(), t.clone());
                 t
             }
@@ -1301,6 +1302,20 @@ impl DirMemo {
         self.unlisted_targets.insert(spec.to_string(), t.clone());
         t
     }
+}
+
+/// A relative import that failed, written with an extension TypeScript
+/// replaces: `./types.ts` where only `types.d.ts` is there, `./dom.d.ts`
+/// where only `dom.ts` is. The first name TypeScript would try that is a
+/// file, and that file exactly.
+fn resolve_substituted(resolver: &Resolvers, from: &Path, spec: &str) -> Option<Target> {
+    if !spec.starts_with('.') {
+        return None;
+    }
+    let dir = from.parent()?;
+    let name = crate::tsconfig_fallback::substituted(spec).into_iter().find(|name| dir.join(name).is_file())?;
+    let res = resolver.plain.resolve_file(from, &name).ok()?;
+    (res.path().file_name() == Path::new(&name).file_name()).then(|| classify(res.path(), spec))
 }
 
 /// Parses a script or module file. Node wraps a CommonJS module in a
