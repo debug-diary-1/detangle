@@ -863,12 +863,17 @@ impl Resolvers {
             return None;
         }
         let tsconfig = self.main.find_tsconfig(from).ok()??;
-        let path = tsconfig.path();
+        self.variant_of(tsconfig.path())
+    }
+
+    /// The resolvers for the `customConditions` of the tsconfig at `path`.
+    fn variant_of(&self, path: &Path) -> Option<Arc<Variant>> {
         let cached = self.custom_conditions.lock().unwrap().get(path).cloned();
         let names = match cached {
             Some(n) => n,
             None => {
-                let custom = crate::tsconfig_fallback::custom_conditions(path);
+                // A base config in a workspace package, as for `paths`.
+                let custom = crate::tsconfig_fallback::custom_conditions(path, &|name: &str| self.workspaces.linked(path, name));
                 let names = (!custom.is_empty()).then(|| {
                     let mut names = custom.clone();
                     names.extend(self.main.options().condition_names.iter().filter(|c| !custom.contains(c)).cloned());
@@ -951,7 +956,7 @@ impl Resolvers {
                     .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("tsconfig") && n.ends_with(".json")))
                     .collect();
                 found.sort();
-                let programs = Arc::new(found.iter().map(|p| Roots::load(p)).collect::<Vec<_>>());
+                let programs = Arc::new(found.iter().map(|p| Roots::load(p, &|_| None)).collect::<Vec<_>>());
                 self.programs.lock().unwrap().insert(dir.to_path_buf(), programs.clone());
                 programs
             });
@@ -1120,6 +1125,8 @@ struct DirMemo {
     tsconfig: Option<std::sync::Arc<oxc_resolver::TsConfig>>,
     /// When the governing tsconfig failed to load: its own `paths` and `baseUrl`.
     fallback: Option<Arc<Fallback>>,
+    /// Whether that tsconfig would govern the file if it loaded.
+    governed: bool,
     /// When no tsconfig.json lists the file: the `paths` and `baseUrl` of the
     /// nearest one, looked up at the first import that fails.
     unlisted: Option<Option<Arc<Unlisted>>>,
@@ -1155,11 +1162,13 @@ impl DirMemo {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
             (a, b) => a.is_none() && b.is_none(),
         };
-        if !same_place || !same_tsconfig || !same_fallback {
+        let governed = fallback.as_ref().is_some_and(|f| f.governs(file));
+        if !same_place || !same_tsconfig || !same_fallback || governed != self.governed {
             self.resolver = resolver.id;
             self.dir = dir.to_path_buf();
             self.tsconfig = tsconfig;
             self.fallback = fallback;
+            self.governed = governed;
             self.unlisted = (!ungoverned).then_some(None);
             self.unlisted_targets.clear();
             self.targets.clear();
@@ -1363,7 +1372,7 @@ fn resolve(resolver: &Resolvers, from: &Path, spec: &str, fallback: Option<&Fall
                     return Some(classify(res.path(), spec));
                 }
             }
-            if let Some(t) = resolve_unbuilt_workspace(resolver, from, spec) {
+            if let Some(t) = resolve_unbuilt_workspace(resolver, from, spec, fallback) {
                 return Some(t);
             }
             // Types-only packages (`import type { X } from "estree"`) live in @types.
@@ -1391,11 +1400,11 @@ fn resolve(resolver: &Resolvers, from: &Path, spec: &str, fallback: Option<&Fall
 ///
 /// Before an install there is no link at all: the import then resolves as it
 /// would through the link the project's package manager makes.
-fn resolve_unbuilt_workspace(resolver: &Resolvers, from: &Path, spec: &str) -> Option<Target> {
+fn resolve_unbuilt_workspace(resolver: &Resolvers, from: &Path, spec: &str, fallback: Option<&Fallback>) -> Option<Target> {
     let pkg = package_name(spec);
     let sub = spec[pkg.len()..].trim_start_matches('/');
     let Some(linked) = from.ancestors().skip(1).map(|d| d.join("node_modules").join(pkg)).find(|p| p.is_dir()) else {
-        return resolve_unlinked_workspace(resolver, from, spec);
+        return resolve_unlinked_workspace(resolver, from, spec, fallback);
     };
     let real = dunce::canonicalize(&linked).ok()?;
     if !real.starts_with(&resolver.root) || real.components().any(|c| c.as_os_str() == "node_modules") {
@@ -1423,11 +1432,17 @@ fn source_request(base: &Path, sub: &str) -> String {
 /// is installed): resolved as through the link an install would make. An
 /// import from the package's own directory resolves through its `exports`
 /// like one through the link (a package can import itself by name), with the
-/// importer's conditions; then the sources, as for a linked package.
-fn resolve_unlinked_workspace(resolver: &Resolvers, from: &Path, spec: &str) -> Option<Target> {
+/// importer's conditions; then the sources, as for a linked package. The
+/// conditions include the `customConditions` of a tsconfig that failed to
+/// load (`fallback`) and governs the importer: its `extends` names a
+/// workspace package, which an install links too.
+fn resolve_unlinked_workspace(resolver: &Resolvers, from: &Path, spec: &str, fallback: Option<&Fallback>) -> Option<Target> {
     let pkg = package_name(spec);
     let dir = resolver.workspaces.linked(from, pkg)?;
-    let variant = resolver.variant(from);
+    let variant = match fallback {
+        Some(f) if resolver.use_custom_conditions && f.governs(from) => resolver.variant_of(&f.tsconfig),
+        _ => resolver.variant(from),
+    };
     let (main, without) = variant.as_ref().map_or((&resolver.main, &resolver.without_condition), |v| (&v.main, &v.without_condition));
     let through_exports = std::iter::once(main).chain(without).find_map(|r| r.resolve(&dir, spec).ok());
     let res = match through_exports {

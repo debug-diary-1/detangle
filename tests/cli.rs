@@ -2222,6 +2222,35 @@ fn workspace_packages_resolve_before_an_install() {
 }
 
 #[test]
+fn workspace_packages_resolve_with_custom_conditions_from_a_workspace_tsconfig_base() {
+    // A fresh clone where packages/*/tsconfig.json extend "@w/tsconfig/base.json",
+    // a package of this workspace, which sets `customConditions`. Nothing is
+    // linked yet, so the tsconfig can't be loaded as a whole; its conditions
+    // still pick the `exports` entries they pick once the project is installed.
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/workspaces-fresh/conditions-extends");
+    let want = resolved(&[("@w/lib", "packages/lib/src/index.ts"), ("@w/lib/sub", "packages/lib/src/sub.ts")]);
+    // A file outside the tsconfig's `include` gets no conditions from it: the
+    // package's sources, and no subpath whose only other entry is build output.
+    let want_outside = resolved(&[("@w/lib", "packages/lib/index.js"), ("@w/lib/sub", "unresolvable")]);
+    let targets = |dir: &std::path::Path| (targets_of(dir, "packages/app/src/a.ts"), targets_of(dir, "packages/app/scripts/b.ts"));
+    assert_eq!(targets(&fixture), (want.clone(), want_outside.clone()));
+    // The same as with the links an install makes.
+    #[cfg(unix)]
+    {
+        let dir = std::env::temp_dir().join(format!("detangle-conditions-extends-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        copy_dir(&fixture, &dir);
+        std::fs::create_dir_all(dir.join("node_modules/@w")).unwrap();
+        for name in ["app", "lib", "tsconfig"] {
+            std::os::unix::fs::symlink(format!("../../packages/{name}"), dir.join("node_modules/@w").join(name)).unwrap();
+        }
+        let linked = targets(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(linked, (want, want_outside));
+    }
+}
+
+#[test]
 fn pnpm_links_a_workspace_package_only_where_it_is_declared() {
     // pnpm links a workspace package into the node_modules of the packages
     // that declare it (the lockfile's `link:` entries), so an undeclared

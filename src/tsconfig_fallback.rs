@@ -38,6 +38,8 @@ pub struct Fallback {
     paths: Paths,
     paths_base: PathBuf,
     base_url: Option<PathBuf>,
+    /// The files the tsconfig names, when it failed to load.
+    roots: Option<Roots>,
 }
 
 /// `paths` (with the directory they're relative to) and `baseUrl` (absolute).
@@ -131,9 +133,10 @@ fn options(path: &Path, depth: usize, workspace: Workspace) -> Found {
 
 /// `compilerOptions.customConditions` of the tsconfig, else of the first base
 /// (last `extends` entry first) that sets it: TypeScript replaces rather than
-/// merges them.
-pub fn custom_conditions(path: &Path) -> Vec<String> {
-    fn go(path: &Path, depth: usize) -> Option<Vec<String>> {
+/// merges them. A base in a workspace package that isn't installed is read
+/// from the package's directory, as for `paths`.
+pub fn custom_conditions(path: &Path, workspace: Workspace) -> Vec<String> {
+    fn go(path: &Path, depth: usize, workspace: Workspace) -> Option<Vec<String>> {
         let json = read(path)?;
         let own = json.get("compilerOptions").and_then(|c| c.get("customConditions")).and_then(Value::as_array);
         if let Some(a) = own {
@@ -143,9 +146,9 @@ pub fn custom_conditions(path: &Path) -> Vec<String> {
             return None;
         }
         let dir = path.parent().unwrap_or(Path::new("."));
-        extends_of(&json).into_iter().rev().filter_map(|s| resolve_extends(dir, s)).filter(|p| p.is_file()).find_map(|b| go(&b, depth + 1))
+        bases(&json, dir, workspace).into_iter().find_map(|b| go(&b, depth + 1, workspace))
     }
-    go(path, 0).unwrap_or_default()
+    go(path, 0, workspace).unwrap_or_default()
 }
 
 /// What the resolver couldn't load, reached from a tsconfig through `extends`
@@ -198,7 +201,17 @@ impl Fallback {
         if out.missing.is_empty() && out.workspace.is_empty() {
             return None;
         }
-        Some(Fallback::with(tsconfig, options(tsconfig, 0, workspace), out.missing, out.workspace))
+        let mut fallback = Fallback::with(tsconfig, options(tsconfig, 0, workspace), out.missing, out.workspace);
+        fallback.roots = Some(Roots::load(tsconfig, workspace));
+        Some(fallback)
+    }
+
+    /// Whether the tsconfig, which failed to load, would govern `file` if it
+    /// loaded: a TypeScript or JavaScript file that its `files`, `include`
+    /// and `exclude` name, as the resolver decides for a tsconfig that loads.
+    pub fn governs(&self, file: &Path) -> bool {
+        let source = file.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e, "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs"));
+        source && self.roots.as_ref().is_some_and(|r| r.contains(file))
     }
 
     /// The `paths` and `baseUrl` of a tsconfig that loads, for a file its
@@ -227,7 +240,7 @@ impl Fallback {
         // As in TypeScript: `paths` are relative to `baseUrl` when there is
         // one, else to the tsconfig that declares them.
         let paths_base = found.base_url.clone().unwrap_or(defined_in);
-        Fallback { tsconfig: tsconfig.to_path_buf(), missing, workspace, paths, paths_base, base_url: found.base_url }
+        Fallback { tsconfig: tsconfig.to_path_buf(), missing, workspace, paths, paths_base, base_url: found.base_url, roots: None }
     }
 
     /// Where a bare `spec` may live, in the order TypeScript tries: the
@@ -328,7 +341,8 @@ pub struct Roots {
 
 /// `files`, `include` and `exclude`, as absolute patterns with forward
 /// slashes: each is the tsconfig's own, else that of the first base that
-/// sets it, and is relative to the tsconfig that sets it.
+/// sets it (`workspace` finds a base that isn't installed), and is relative
+/// to the tsconfig that sets it.
 #[derive(Default)]
 struct Lists {
     allow_js: Option<bool>,
@@ -354,7 +368,7 @@ fn absolute(dir: &Path, rel: &str) -> String {
     parts.join("/")
 }
 
-fn lists(path: &Path, depth: usize) -> Lists {
+fn lists(path: &Path, depth: usize, workspace: Workspace) -> Lists {
     let Some(json) = read(path) else { return Lists::default() };
     let dir = path.parent().unwrap_or(Path::new("."));
     let own = |key: &str| json.get(key).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(|p| absolute(dir, p)).collect::<Vec<_>>());
@@ -364,11 +378,11 @@ fn lists(path: &Path, depth: usize) -> Lists {
     let allow_js = flag("allowJs").or(flag("checkJs").filter(|on| *on));
     let mut l = Lists { allow_js, files: own("files"), include: own("include"), exclude: own("exclude") };
     if depth < 8 {
-        for base in extends_of(&json).into_iter().rev().filter_map(|s| resolve_extends(dir, s)).filter(|p| p.is_file()) {
+        for base in bases(&json, dir, workspace) {
             if l.allow_js.is_some() && l.files.is_some() && l.include.is_some() && l.exclude.is_some() {
                 break;
             }
-            let inherited = lists(&base, depth + 1);
+            let inherited = lists(&base, depth + 1, workspace);
             l.allow_js = l.allow_js.or(inherited.allow_js);
             l.files = l.files.or(inherited.files);
             l.include = l.include.or(inherited.include);
@@ -379,9 +393,9 @@ fn lists(path: &Path, depth: usize) -> Lists {
 }
 
 impl Roots {
-    pub fn load(tsconfig: &Path) -> Roots {
+    pub fn load(tsconfig: &Path, workspace: Workspace) -> Roots {
         let dir = tsconfig.parent().unwrap_or(Path::new("."));
-        let l = lists(tsconfig, 0);
+        let l = lists(tsconfig, 0, workspace);
         // TypeScript: with neither `files` nor `include`, everything under the tsconfig.
         let include = l.include.or_else(|| l.files.is_none().then(|| vec![absolute(dir, "**/*")]));
         let set = |patterns: Option<Vec<String>>| {
@@ -428,6 +442,7 @@ mod tests {
             ],
             paths_base: PathBuf::from("/p"),
             base_url: Some(PathBuf::from("/p/src")),
+            roots: None,
         };
         let c = |s: &str| f.candidates(s).iter().map(|p| p.to_string_lossy().replace('\\', "/")).collect::<Vec<_>>();
         assert_eq!(c("@app/x"), ["/p/src/app/x", "/p/gen/x", "/p/src/@app/x"]);
