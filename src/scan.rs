@@ -1079,7 +1079,14 @@ struct Disk {
     /// Whether the nearest package.json at or above a directory says
     /// `"type": "module"`.
     modules: RwLock<HashMap<PathBuf, bool>>,
+    /// What `referenced_entry` found: by the program's tsconfig, the
+    /// package's directory, the import and the conditions.
+    referenced: RwLock<HashMap<Referenced, Option<Target>>>,
 }
+
+/// An import of a package of the project's own as a program with
+/// `references` reads it.
+type Referenced = (PathBuf, PathBuf, String, Vec<String>);
 
 /// The files of a directory that say what TypeScript has there, whatever
 /// git ignores: read once, as the programs and their declarations each ask.
@@ -2687,6 +2694,16 @@ fn referencing_conditions(resolver: &Resolvers, program: &TsProgram, flags: Impo
 /// package without `exports`, behind what TypeScript reads for the import
 /// (`unexported_declarations`).
 fn referenced_entry(resolver: &Resolvers, spec: &str, conditions: &[String], package: &Path, program: &TsProgram) -> Option<Target> {
+    // The same from every directory of the program: looked for once.
+    let key = (program.tsconfig.clone(), package.to_path_buf(), spec.to_string(), conditions.to_vec());
+    if let Some(known) = resolver.disk.referenced.read().unwrap().get(&key) {
+        return known.clone();
+    }
+    let found = referenced_entry_of(resolver, spec, conditions, package, program);
+    resolver.disk.referenced.write().unwrap().entry(key).or_insert(found).clone()
+}
+
+fn referenced_entry_of(resolver: &Resolvers, spec: &str, conditions: &[String], package: &Path, program: &TsProgram) -> Option<Target> {
     let name = package_name(spec);
     let subpath = format!(".{}", &spec[name.len()..]);
     let declarations: Vec<PathBuf> = match resolver.exports_of(package) {
