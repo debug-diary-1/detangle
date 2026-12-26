@@ -162,13 +162,26 @@ pub struct Project {
 
 impl Project {
     pub fn open(path: &Path, config: Option<&Path>, mode: Option<&str>, cache_args: &CacheArgs) -> Result<Self> {
+        Self::open_as(path, config, mode, cache_args, false)
+    }
+
+    /// Opens the project with the built-in config, whatever config it has.
+    pub fn open_with_defaults(path: &Path, cache_args: &CacheArgs) -> Result<Self> {
+        Self::open_as(path, None, None, cache_args, true)
+    }
+
+    fn open_as(path: &Path, config: Option<&Path>, mode: Option<&str>, cache_args: &CacheArgs, defaults: bool) -> Result<Self> {
         let dir = dunce::canonicalize(path).with_context(|| format!("{} not found", path.display()))?;
         if !dir.is_dir() {
             bail!("{} is not a directory", path.display());
         }
         let root = config::find_root(&dir);
         let t = std::time::Instant::now();
-        let loaded = config::load(&root, config)?;
+        let loaded = if defaults {
+            config::Loaded { config: Config::default(), path: None, notes: vec![] }
+        } else {
+            config::load(&root, config)?
+        };
         let mut cfg: Config = loaded.config;
         if let Some(m) = mode {
             cfg.options.config_env.mode = Some(m.to_string());

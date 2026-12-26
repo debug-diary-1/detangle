@@ -944,11 +944,16 @@ fn read_baseline(path: &Path) -> Result<Vec<BaselineEntry>> {
     serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
 }
 
+/// The baseline entries that record `vs`.
+pub fn baseline_entries(g: &Graph, vs: &[Violation]) -> Vec<BaselineEntry> {
+    vs.iter().map(|v| baseline_key(g, v)).collect()
+}
+
 /// Writes the baseline. With `shrink_only`, an existing baseline only loses
 /// the entries that no longer occur: new violations aren't added.
 /// Returns how many entries were written.
 pub fn write_baseline(g: &Graph, vs: &[Violation], path: &Path, shrink_only: bool) -> Result<usize> {
-    let current: Vec<BaselineEntry> = vs.iter().map(|v| baseline_key(g, v)).collect();
+    let current = baseline_entries(g, vs);
     let entries = if shrink_only && path.is_file() {
         let now: HashSet<&BaselineEntry> = current.iter().collect();
         read_baseline(path)?.into_iter().filter(|e| now.contains(e)).collect()
