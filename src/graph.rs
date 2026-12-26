@@ -377,10 +377,13 @@ impl Graph {
             let pkg = crate::scan::package_name(spec);
             let file = self.root.join(&self.modules[e.from].id);
             let dir = file.parent().unwrap_or(&self.root).to_path_buf();
-            let here = *installed
-                .entry((dir, pkg.to_string()))
-                .or_insert_with_key(|(dir, pkg)| dir.ancestors().any(|d| modules.has(d) && d.join("node_modules").join(pkg).is_dir()));
-            if !here && pkgs.classify(&file, pkg, spec) != ["npm-undeclared"] && workspaces.linked(&file, pkg).is_none() {
+            // The same for every import of the package from the directory:
+            // the name is as written, and neither question looks at the file.
+            let missing = *installed.entry((dir, pkg.to_string())).or_insert_with_key(|(dir, pkg)| {
+                let here = dir.ancestors().any(|d| modules.has(d) && d.join("node_modules").join(pkg).is_dir());
+                !here && pkgs.classify(&file, pkg, spec) != ["npm-undeclared"] && workspaces.linked(&file, pkg).is_none()
+            });
+            if missing {
                 *out.entry(pkg.to_string()).or_insert(0) += 1;
             }
         }

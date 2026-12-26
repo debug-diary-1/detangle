@@ -50,7 +50,9 @@ pub fn plural(n: usize, word: &str) -> String {
 /// aren't installed, build output that isn't built, or both. The imports
 /// stay reported; this says the one thing to do about them.
 pub fn not_installed_note(g: &Graph) -> Option<String> {
-    let notes: Vec<String> = [install_note(g), not_built_note(g)].into_iter().flatten().collect();
+    // Each looks at every unresolvable import: side by side.
+    let (install, built) = rayon::join(|| install_note(g), || not_built_note(g));
+    let notes: Vec<String> = [install, built].into_iter().flatten().collect();
     (!notes.is_empty()).then(|| notes.join(". Also, "))
 }
 
