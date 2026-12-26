@@ -1,0 +1,25 @@
+lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+importers:
+
+  .:
+    devDependencies:
+      '@p/other':
+        specifier: workspace:*
+        version: link:packages/other
+
+  packages/app:
+    dependencies:
+      '@p/lib':
+        specifier: workspace:*
+        version: link:../lib
+
+  packages/lib: {}
+
+  packages/other: {}
+
+  packages/undeclared: {}

@@ -178,13 +178,13 @@ fn infer_project_type(dir: &Path) -> &'static str {
 }
 
 /// package.json paths the package manager treats as workspace packages.
-struct Workspaces {
+pub(crate) struct Workspaces {
     include: globset::GlobSet,
     exclude: globset::GlobSet,
 }
 
 impl Workspaces {
-    fn is_match(&self, manifest: &str) -> bool {
+    pub(crate) fn is_match(&self, manifest: &str) -> bool {
         self.include.is_match(manifest) && !self.exclude.is_match(manifest)
     }
 }
@@ -216,6 +216,12 @@ pub fn workspace_packages(root: &Path) -> std::collections::HashMap<String, std:
 }
 
 fn workspace_globs(root: &Path) -> Workspaces {
+    workspaces_of(&workspace_patterns(root, true))
+}
+
+/// The workspace patterns declared at `root`: package.json `workspaces`,
+/// pnpm-workspace.yaml `packages` and, with `lerna`, lerna.json `packages`.
+pub(crate) fn workspace_patterns(root: &Path, lerna: bool) -> Vec<String> {
     let mut patterns: Vec<String> = vec![];
     let pkg = std::fs::read_to_string(root.join("package.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
     if let Some(ws) = pkg.as_ref().and_then(|p| p.get("workspaces")) {
@@ -225,7 +231,7 @@ fn workspace_globs(root: &Path) -> Workspaces {
     if let Ok(text) = std::fs::read_to_string(root.join("pnpm-workspace.yaml")) {
         patterns.extend(pnpm_packages(&text));
     }
-    if let Ok(text) = std::fs::read_to_string(root.join("lerna.json")) {
+    if lerna && let Ok(text) = std::fs::read_to_string(root.join("lerna.json")) {
         let listed: Vec<String> = serde_json::from_str::<Value>(&text)
             .ok()
             .and_then(|v| v.get("packages").and_then(Value::as_array).cloned())
@@ -235,6 +241,11 @@ fn workspace_globs(root: &Path) -> Workspaces {
             .collect();
         patterns.extend(if listed.is_empty() { vec!["packages/*".to_string()] } else { listed });
     }
+    patterns
+}
+
+/// The matcher for a list of workspace patterns (`!` negates).
+pub(crate) fn workspaces_of(patterns: &[String]) -> Workspaces {
     let glob = |p: &str| {
         let p = p.trim_start_matches("./").trim_end_matches('/');
         let p = if p.ends_with("package.json") { p.to_string() } else { format!("{p}/package.json") };

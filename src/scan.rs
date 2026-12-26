@@ -783,6 +783,8 @@ struct Resolvers {
     /// The project's workspace packages by name, listed the first time a
     /// tsconfig `extends` a package that isn't installed.
     workspace: std::sync::OnceLock<HashMap<String, PathBuf>>,
+    /// The project's workspace packages, for when nothing is installed.
+    workspaces: crate::workspaces::Workspaces,
 }
 
 /// `main` and `without_condition` with extra leading condition names.
@@ -924,6 +926,7 @@ fn make_resolver(root: &Path, opts: &Options) -> Result<Resolvers> {
         manual_tsconfig: opts.tsconfig.as_ref().map(|p| root.join(p)),
         fallbacks: Mutex::default(),
         workspace: std::sync::OnceLock::new(),
+        workspaces: Default::default(),
     })
 }
 
@@ -1245,25 +1248,54 @@ fn resolve(resolver: &Resolvers, from: &Path, spec: &str, fallback: Option<&Fall
 /// TypeScript's `node` module resolution does, by resolving the package's own
 /// path (no `exports`; `main`, then an index file) or the subpath in it.
 /// Installed packages are never resolved this way.
+///
+/// Before an install there is no link at all: the import then resolves as it
+/// would through the link the project's package manager makes.
 fn resolve_unbuilt_workspace(resolver: &Resolvers, from: &Path, spec: &str) -> Option<Target> {
     let pkg = package_name(spec);
     let sub = spec[pkg.len()..].trim_start_matches('/');
-    let linked = from.ancestors().skip(1).map(|d| d.join("node_modules").join(pkg)).find(|p| p.is_dir())?;
+    let Some(linked) = from.ancestors().skip(1).map(|d| d.join("node_modules").join(pkg)).find(|p| p.is_dir()) else {
+        return resolve_unlinked_workspace(resolver, from, spec);
+    };
     let real = dunce::canonicalize(&linked).ok()?;
     if !real.starts_with(&resolver.root) || real.components().any(|c| c.as_os_str() == "node_modules") {
         return None;
     }
     // With preserve_symlinks the link is kept, as it is for a built package.
     let base = if resolver.preserve_symlinks { linked } else { real };
+    let res = resolver.plain.resolve_file(from, &source_request(&base, sub)).ok()?;
+    Some(classify(res.path(), spec))
+}
+
+/// The path request for `sub` in the package at `base` (the package itself
+/// when empty), which resolves without the package's `exports`.
+fn source_request(base: &Path, sub: &str) -> String {
     // The package itself is a directory request (a trailing separator), so a
     // sibling file named like it (packages/lib.ts) can't match first.
-    let request = if sub.is_empty() {
+    if sub.is_empty() {
         format!("{}{}", base.display(), std::path::MAIN_SEPARATOR)
     } else {
         base.join(sub).to_string_lossy().into_owned()
+    }
+}
+
+/// A workspace package that isn't linked into any node_modules yet (nothing
+/// is installed): resolved as through the link an install would make. An
+/// import from the package's own directory resolves through its `exports`
+/// like one through the link (a package can import itself by name), with the
+/// importer's conditions; then the sources, as for a linked package.
+fn resolve_unlinked_workspace(resolver: &Resolvers, from: &Path, spec: &str) -> Option<Target> {
+    let pkg = package_name(spec);
+    let dir = resolver.workspaces.linked(from, pkg)?;
+    let variant = resolver.variant(from);
+    let (main, without) = variant.as_ref().map_or((&resolver.main, &resolver.without_condition), |v| (&v.main, &v.without_condition));
+    let through_exports = std::iter::once(main).chain(without).find_map(|r| r.resolve(&dir, spec).ok());
+    let res = match through_exports {
+        Some(res) => res,
+        None => resolver.plain.resolve_file(from, &source_request(&dir, spec[pkg.len()..].trim_start_matches('/'))).ok()?,
     };
-    let res = resolver.plain.resolve_file(from, &request).ok()?;
-    Some(classify(res.path(), spec))
+    // With preserve_symlinks the import would stay at the link: an npm package.
+    Some(if resolver.preserve_symlinks { Target::Npm(pkg.to_string()) } else { classify(res.path(), spec) })
 }
 
 struct Collector<'d> {

@@ -21,6 +21,7 @@ pub mod stamps;
 pub mod tsconfig_fallback;
 pub mod tui;
 pub mod watch;
+mod workspaces;
 
 pub use project::{Analysis, CacheArgs, FileViolation, Project};
 

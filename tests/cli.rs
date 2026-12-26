@@ -2138,3 +2138,120 @@ fn init_infer_writes_no_rules_for_a_project_without_layers() {
         assert!(!toml.contains("inferred-"), "{name}: {toml}");
     }
 }
+
+/// What each import of `file` resolves to in `graph -f json --externals`:
+/// (specifier, module id, or "unresolvable").
+fn targets_of(project: &std::path::Path, file: &str) -> Vec<(String, String)> {
+    let out = Command::new(env!("CARGO_BIN_EXE_detangle")).args(["graph", "-f", "json", "--externals"]).current_dir(project).output().unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let module = v["modules"].as_array().unwrap().iter().find(|m| m["id"] == file).unwrap_or_else(|| panic!("no {file} in {v:#}"));
+    module["dependencies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| {
+            let unresolvable = d["types"].as_array().unwrap().iter().any(|t| t == "unresolvable");
+            (d["specifier"].as_str().unwrap().to_string(), if unresolvable { "unresolvable".to_string() } else { d["module"].as_str().unwrap().to_string() })
+        })
+        .collect()
+}
+
+fn resolved(v: &[(&str, &str)]) -> Vec<(String, String)> {
+    v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+}
+
+#[test]
+fn workspace_packages_resolve_before_an_install() {
+    // A fresh clone of an npm workspace: nothing is linked into node_modules
+    // yet. Imports of the workspace's own packages resolve as they would
+    // through the links `npm install` makes: `exports` (with the importer's
+    // tsconfig customConditions), `main`, subpaths, and the sources of a
+    // package whose entry points are build output.
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/workspaces-fresh/npm");
+    assert_eq!(
+        targets_of(&dir, "packages/app/src/a.ts"),
+        resolved(&[
+            ("@w/lib", "packages/lib/src/index.ts"),
+            ("@w/lib/feature", "packages/lib/src/feature.ts"),
+            ("@w/lib/cond", "packages/lib/src/cond.ts"),
+            ("plain", "packages/plain/lib/main.js"),
+            ("plain/extra", "packages/plain/extra.js"),
+            ("@w/unbuilt", "packages/unbuilt/index.ts"),
+            // Still reported: a subpath that isn't there, and a package that isn't.
+            ("@w/lib/missing", "unresolvable"),
+            ("plain/missing", "unresolvable"),
+            ("@w/gone", "unresolvable"),
+        ])
+    );
+    let (out, code) = detangle(&["check", "tests/fixtures/workspaces-fresh/npm", "-f", "json"]);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let unresolvable: Vec<&str> = v.as_array().unwrap().iter().filter(|x| x["rule"] == "not-to-unresolvable").map(|x| x["to"].as_str().unwrap()).collect();
+    assert_eq!((unresolvable, code), (vec!["@w/gone", "@w/lib/missing", "plain/missing"], 1), "{out}");
+}
+
+#[test]
+fn pnpm_links_a_workspace_package_only_where_it_is_declared() {
+    // pnpm links a workspace package into the node_modules of the packages
+    // that declare it (the lockfile's `link:` entries), so an undeclared
+    // import fails after `pnpm install` and is reported before it too.
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/workspaces-fresh/pnpm");
+    assert_eq!(
+        targets_of(&dir, "packages/app/src/a.ts"),
+        resolved(&[
+            ("@p/lib", "packages/lib/index.ts"),
+            // Declared by the root: found in the root's node_modules.
+            ("@p/other", "packages/other/index.ts"),
+            ("@p/undeclared", "unresolvable"),
+        ])
+    );
+    // A file outside every package sees what the root declares.
+    assert_eq!(targets_of(&dir, "tools/t.ts"), resolved(&[("@p/other", "packages/other/index.ts"), ("@p/lib", "unresolvable")]));
+    // Lockfile 13 is JSON, and names a workspace package by its name.
+    let dir = dir.with_file_name("pnpm-13");
+    assert_eq!(
+        targets_of(&dir, "packages/app/src/a.ts"),
+        resolved(&[("@p/lib", "packages/lib/index.ts"), ("@p/other", "packages/other/index.ts"), ("@p/undeclared", "unresolvable")])
+    );
+}
+
+#[test]
+fn workspace_packages_without_a_lockfile_follow_the_package_manager() {
+    let dir = std::env::temp_dir().join(format!("detangle-ws-managers-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let write = |rel: &str, body: &str| {
+        let p = dir.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, body).unwrap();
+    };
+    write("package.json", r#"{ "name": "root", "private": true, "main": "root.ts", "workspaces": { "packages": ["packages/**", "!packages/skipped"] } }"#);
+    write("root.ts", "");
+    write("packages/a/package.json", r#"{ "name": "a", "dependencies": { "b": "workspace:*", "dayjs": "1", "root": "*" } }"#);
+    write("packages/a/a.ts", "import 'b'; import 'c'; import 'skipped'; import 'b/missing'; import 'dayjs';");
+    // npm links the root package as well when a workspace package depends on it.
+    write("packages/a/r.ts", "import 'root';");
+    write("packages/b/package.json", r#"{ "name": "b" }"#);
+    write("packages/b/index.ts", "");
+    write("packages/group/c/package.json", r#"{ "name": "c" }"#);
+    write("packages/group/c/index.ts", "");
+    write("packages/skipped/package.json", r#"{ "name": "skipped" }"#);
+    write("packages/skipped/index.ts", "");
+    let b = ("b", "packages/b/index.ts");
+    let rest = [("skipped", "unresolvable"), ("b/missing", "unresolvable"), ("dayjs", "unresolvable")];
+    // npm, Yarn classic, Bun: every workspace package is linked into the root.
+    assert_eq!(targets_of(&dir, "packages/a/a.ts"), resolved(&[&[b, ("c", "packages/group/c/index.ts")], &rest[..]].concat()));
+    assert_eq!(targets_of(&dir, "packages/a/r.ts"), resolved(&[("root", "root.ts")]));
+    // Yarn Plug'n'Play (Yarn 2+ without `nodeLinker: node-modules`) and pnpm: only where declared.
+    write(".yarnrc.yml", "enableTelemetry: false\n");
+    assert_eq!(targets_of(&dir, "packages/a/a.ts"), resolved(&[&[b, ("c", "unresolvable")], &rest[..]].concat()));
+    write(".yarnrc.yml", "nodeLinker: node-modules\n");
+    assert_eq!(targets_of(&dir, "packages/a/a.ts"), resolved(&[&[b, ("c", "packages/group/c/index.ts")], &rest[..]].concat()));
+    std::fs::remove_file(dir.join(".yarnrc.yml")).unwrap();
+    write("pnpm-workspace.yaml", "packages:\n  - 'packages/**'\n  - '!packages/skipped'\n");
+    assert_eq!(targets_of(&dir, "packages/a/a.ts"), resolved(&[&[b, ("c", "unresolvable")], &rest[..]].concat()));
+    // Once the package is linked, the link decides, as before.
+    std::fs::create_dir_all(dir.join("node_modules/b")).unwrap();
+    write("node_modules/b/package.json", r#"{ "name": "b", "main": "main.js" }"#);
+    write("node_modules/b/main.js", "");
+    assert_eq!(targets_of(&dir, "packages/a/a.ts")[0], ("b".to_string(), "b".to_string()));
+    std::fs::remove_dir_all(&dir).unwrap();
+}

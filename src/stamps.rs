@@ -23,6 +23,10 @@ pub enum Kind {
 /// The lockfiles package managers write at the root.
 pub const LOCKFILES: &[&str] = &["package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb"];
 
+/// The files beside package.json that say what a workspace's packages are
+/// and how the package manager links them.
+pub const WORKSPACE_FILES: &[&str] = &["pnpm-workspace.yaml", ".yarnrc.yml"];
+
 /// (modified time, size), or `None` for a missing file.
 type Stamp = Option<(SystemTime, u64)>;
 
@@ -43,8 +47,9 @@ impl Stamps {
     /// The polled set for a project at `root`, opened with the `config`
     /// file (the explicit one, or the one found), and, when its config
     /// loaded, its options:
-    /// - detangle.toml, package.json and tsconfig*.json at the root, and
-    ///   any of those names appearing at the root later;
+    /// - detangle.toml, package.json, tsconfig*.json and the workspace
+    ///   files at the root, and any of those names appearing at the root
+    ///   later;
     /// - the config file, wherever it is;
     /// - the Vite, webpack and Babel configs and the .env files the options
     ///   name, and the explicit tsconfig;
@@ -127,7 +132,7 @@ fn root_names(root: &Path) -> Vec<(String, Kind)> {
         .filter_map(|n| {
             if LOCKFILES.contains(&n.as_str()) {
                 Some((n, Kind::Lockfile))
-            } else if n == CONFIG_FILE || n == "package.json" || is_tsconfig(&n) {
+            } else if n == CONFIG_FILE || n == "package.json" || is_tsconfig(&n) || WORKSPACE_FILES.contains(&n.as_str()) {
                 Some((n, Kind::Config))
             } else {
                 None

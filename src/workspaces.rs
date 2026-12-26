@@ -1,0 +1,324 @@
+//! The project's own workspace packages, for imports of them before an
+//! install has linked them into `node_modules` (a fresh clone): which
+//! directory an import of a package would be linked to, by the rules of the
+//! package manager the project uses.
+//!
+//! - pnpm (a `pnpm-lock.yaml` with `importers`): the links the lockfile
+//!   records, which are the ones `pnpm install` makes: a workspace package is
+//!   linked into the `node_modules` of each package that declares it.
+//! - pnpm without a lockfile, and Yarn Plug'n'Play or Yarn's pnpm linker: a
+//!   workspace package is linked where a package declares it.
+//! - npm, Yarn's `node_modules` linker, Yarn classic and Bun: every workspace
+//!   package is linked into the workspace root's `node_modules`, and the root
+//!   package itself when a workspace package depends on it.
+//!
+//! A workspace root is any directory with a pnpm-workspace.yaml or a
+//! package.json with `workspaces`, at, above or below the project root.
+
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, RwLock};
+
+/// The workspace roots found so far. Everything is read on first use, so a
+/// project whose imports all resolve never pays for it.
+#[derive(Default)]
+pub struct Workspaces {
+    /// The workspace roots at or above a directory, nearest first.
+    above: RwLock<HashMap<PathBuf, Arc<Vec<Arc<Root>>>>>,
+    /// Whether a directory is a workspace root, and its links if so.
+    roots: RwLock<HashMap<PathBuf, Option<Arc<Root>>>>,
+}
+
+/// By the directory whose `node_modules` holds the link: package name → the
+/// package's directory.
+type Links = HashMap<PathBuf, HashMap<String, PathBuf>>;
+
+/// One workspace root's links, as an install would make them.
+struct Root {
+    dir: PathBuf,
+    links: Links,
+    /// Every linked name, to answer quickly for the npm packages.
+    names: HashSet<String>,
+}
+
+impl Workspaces {
+    /// The directory an import of package `pkg` from file `from` would find
+    /// through a `node_modules` link once the project is installed.
+    pub fn linked(&self, from: &Path, pkg: &str) -> Option<PathBuf> {
+        let dir = from.parent()?;
+        let cached = self.above.read().unwrap().get(dir).cloned();
+        let roots = cached.unwrap_or_else(|| {
+            let found: Vec<Arc<Root>> = dir.ancestors().filter_map(|d| self.root(d)).collect();
+            self.above.write().unwrap().entry(dir.to_path_buf()).or_insert(Arc::new(found)).clone()
+        });
+        roots
+            .iter()
+            .filter(|r| r.names.contains(pkg))
+            // Node looks in each ancestor's node_modules, nearest first.
+            .find_map(|r| dir.ancestors().take_while(|d| d.starts_with(&r.dir)).find_map(|d| r.links.get(d)?.get(pkg)))
+            .cloned()
+    }
+
+    fn root(&self, dir: &Path) -> Option<Arc<Root>> {
+        if let Some(r) = self.roots.read().unwrap().get(dir) {
+            return r.clone();
+        }
+        let r = Root::load(dir).map(Arc::new);
+        self.roots.write().unwrap().entry(dir.to_path_buf()).or_insert(r).clone()
+    }
+}
+
+/// The package.json sections whose packages an install links for a
+/// workspace package.
+const DECLARED: [&str; 3] = ["dependencies", "devDependencies", "optionalDependencies"];
+
+fn read_json(p: &Path) -> Option<Value> {
+    serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok()
+}
+
+impl Root {
+    fn load(dir: &Path) -> Option<Root> {
+        let lock = dir.join("pnpm-lock.yaml");
+        let pnpm = dir.join("pnpm-workspace.yaml").is_file();
+        let mut links = match std::fs::read_to_string(&lock).ok().and_then(|t| pnpm_links(dir, &t)) {
+            Some(mut links) => {
+                // Entries the lockfile names by package rather than by directory.
+                if links.values().flat_map(|l| l.values()).any(|t| t.as_os_str().is_empty()) {
+                    let by_name: HashMap<String, PathBuf> =
+                        members(dir).into_iter().filter_map(|(d, p)| Some((p.get("name")?.as_str()?.to_string(), d))).collect();
+                    for l in links.values_mut() {
+                        l.retain(|name, target| {
+                            if target.as_os_str().is_empty() {
+                                *target = by_name.get(name).cloned().unwrap_or_default();
+                            }
+                            !target.as_os_str().is_empty()
+                        });
+                    }
+                }
+                links
+            }
+            None => {
+                let pkg = read_json(&dir.join("package.json"));
+                if !pnpm && pkg.as_ref().is_none_or(|p| p.get("workspaces").is_none()) {
+                    return None;
+                }
+                let members = members(dir);
+                let by_name: HashMap<String, PathBuf> = members.iter().filter_map(|(d, p)| Some((p.get("name")?.as_str()?.to_string(), d.clone()))).collect();
+                if pnpm || lock.is_file() || yarn_is_strict(dir) {
+                    // Linked where declared: by each member, and by the root.
+                    let mut links = HashMap::new();
+                    for (d, p) in members.iter().map(|(d, p)| (d.as_path(), Some(p))).chain([(dir, pkg.as_ref())]) {
+                        let declared = DECLARED
+                            .iter()
+                            .filter_map(|k| p?.get(k)?.as_object())
+                            .flat_map(|deps| deps.keys())
+                            .filter_map(|name| Some((name.clone(), by_name.get(name)?.clone())));
+                        links.insert(d.to_path_buf(), declared.collect());
+                    }
+                    links
+                } else {
+                    // The root package is linked too once a member depends on it.
+                    let mut by_name = by_name;
+                    if let Some(name) = pkg.as_ref().and_then(|p| p.get("name")?.as_str())
+                        && members.iter().any(|(_, p)| DECLARED.iter().any(|k| p.get(k).is_some_and(|deps| deps.get(name).is_some())))
+                    {
+                        by_name.entry(name.to_string()).or_insert_with(|| dir.to_path_buf());
+                    }
+                    HashMap::from([(dir.to_path_buf(), by_name)])
+                }
+            }
+        };
+        links.retain(|_, l| !l.is_empty());
+        let names = links.values().flat_map(|l| l.keys().cloned()).collect();
+        Some(Root { dir: dir.to_path_buf(), links, names })
+    }
+}
+
+/// Whether Yarn (2 and later, which have a .yarnrc.yml) links only declared
+/// packages: Plug'n'Play, the default, and the pnpm linker.
+fn yarn_is_strict(dir: &Path) -> bool {
+    let Ok(rc) = std::fs::read_to_string(dir.join(".yarnrc.yml")) else { return false };
+    let linker = rc.lines().find_map(|l| l.strip_prefix("nodeLinker:")).map(|v| v.trim().trim_matches(|c| c == '\'' || c == '"'));
+    linker != Some("node-modules")
+}
+
+/// The workspace packages of the root at `dir`: each directory its patterns
+/// match that has a package.json, with that package.json.
+fn members(dir: &Path) -> Vec<(PathBuf, Value)> {
+    let patterns = crate::groups::workspace_patterns(dir, false);
+    let matcher = crate::groups::workspaces_of(&patterns);
+    let mut dirs = vec![];
+    for p in patterns.iter().filter(|p| !p.starts_with('!')) {
+        let p = p.trim_start_matches("./").trim_end_matches('/').trim_end_matches("/package.json");
+        expand(dir, &p.split('/').collect::<Vec<_>>(), &mut dirs);
+    }
+    dirs.sort();
+    dirs.dedup();
+    dirs.into_iter()
+        .filter(|d| {
+            let rel = d.strip_prefix(dir).unwrap_or(d).to_string_lossy().replace('\\', "/");
+            d != dir && matcher.is_match(&format!("{rel}/package.json"))
+        })
+        .filter_map(|d| read_json(&d.join("package.json")).map(|p| (d, p)))
+        .collect()
+}
+
+/// The directories under `dir` that the pattern's segments lead to.
+fn expand(dir: &Path, segments: &[&str], out: &mut Vec<PathBuf>) {
+    let Some((first, rest)) = segments.split_first() else {
+        if dir.join("package.json").is_file() {
+            out.push(dir.to_path_buf());
+        }
+        return;
+    };
+    let subdirs = |dir: &Path| -> Vec<(String, PathBuf)> {
+        let Ok(entries) = std::fs::read_dir(dir) else { return vec![] };
+        entries
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .filter_map(|e| Some((e.file_name().into_string().ok()?, e.path())))
+            .filter(|(name, _)| name != "node_modules" && name != ".git")
+            .collect()
+    };
+    if *first == "**" {
+        expand(dir, rest, out);
+        for (_, sub) in subdirs(dir) {
+            expand(&sub, segments, out);
+        }
+    } else if first.contains(['*', '?', '[', '{']) {
+        let Ok(glob) = globset::Glob::new(first) else { return };
+        let glob = glob.compile_matcher();
+        for (name, sub) in subdirs(dir) {
+            if glob.is_match(&name) {
+                expand(&sub, rest, out);
+            }
+        }
+    } else {
+        expand(&dir.join(first), rest, out);
+    }
+}
+
+/// The `link:` dependencies in the `importers` sections of a pnpm-lock.yaml
+/// at `dir`: for each importer, the packages pnpm links into its
+/// `node_modules` from a local directory. `None` without such a section (the
+/// lockfile of a project that isn't a workspace, or one that can't be read).
+/// pnpm 11 and later write a document for pnpm's own dependencies before the
+/// project's, and lockfile 13 writes the project's as JSON, with the
+/// importers under `projects`.
+fn pnpm_links(dir: &Path, lock: &str) -> Option<Links> {
+    let mut links = Links::new();
+    let mut found = false;
+    for doc in lock.split("\n---") {
+        let doc = doc.trim_start_matches("---").trim_start();
+        found |= if doc.starts_with('{') { json_importers(dir, doc, &mut links).is_some() } else { yaml_importers(dir, doc, &mut links) };
+    }
+    found.then_some(links)
+}
+
+/// Records what the lockfile resolved `name` to for `importer`: a directory
+/// (`link:../dir`), or, in lockfile 13, the workspace package of that name
+/// (`workspace:*`), marked by an empty path until the packages are known.
+fn link(links: &mut Links, importer: &Path, name: &str, version: &str) {
+    let target = match version.strip_prefix("link:") {
+        Some(target) => normalize(&importer.join(target)),
+        None if version.starts_with("workspace:") => PathBuf::new(),
+        None => return,
+    };
+    links.entry(importer.to_path_buf()).or_default().insert(name.to_string(), target);
+}
+
+fn json_importers(dir: &Path, doc: &str, links: &mut Links) -> Option<()> {
+    // A YAML flow mapping may have trailing commas, which JSON doesn't.
+    let mut doc = doc.to_string();
+    json_strip_comments::strip(&mut doc).ok()?;
+    let lock: Value = serde_json::from_str(&doc).ok()?;
+    // Lockfile 13 calls the importers `projects`.
+    for (importer, sections) in lock.get("importers").or_else(|| lock.get("projects"))?.as_object()? {
+        let importer = normalize(&dir.join(importer));
+        for deps in DECLARED.iter().filter_map(|k| sections.get(k)?.as_object()) {
+            for (name, dep) in deps {
+                if let Some(version) = dep.as_str().or_else(|| dep.get("version")?.as_str()) {
+                    link(links, &importer, name, version);
+                }
+            }
+        }
+    }
+    Some(())
+}
+
+/// Whether the document has an `importers` section.
+fn yaml_importers(dir: &Path, doc: &str, links: &mut Links) -> bool {
+    let unquote = |s: &str| s.trim().trim_matches(|c| c == '\'' || c == '"').to_string();
+    let (mut found, mut inside) = (false, false);
+    let (mut importer, mut section, mut name) = (PathBuf::new(), false, String::new());
+    for line in doc.lines() {
+        let text = line.trim_start();
+        let indent = line.len() - text.len();
+        if indent == 0 && !text.is_empty() {
+            inside = text.trim_end() == "importers:";
+            found |= inside;
+        }
+        if !inside {
+            continue;
+        }
+        let Some((key, value)) = text.split_once(':') else { continue };
+        match indent {
+            2 => importer = normalize(&dir.join(unquote(key))),
+            4 => section = DECLARED.contains(&key),
+            // Lockfile 5: `name: link:../dir`; 6 and later: `name:` with a
+            // `version: link:../dir` under it.
+            6 => name = unquote(key),
+            8 if key == "version" => {}
+            _ => continue,
+        }
+        if section {
+            link(links, &importer, &name, value.trim());
+        }
+    }
+    found
+}
+
+/// `a/b/../c` → `a/c`, without touching the disk.
+fn normalize(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pnpm_lockfile_links() {
+        let dir = Path::new("/r");
+        let v9 = "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    devDependencies:\n      '@p/other':\n        specifier: workspace:*\n        version: link:packages/other\n      typescript:\n        specifier: ^5\n        version: 5.9.3\n\n  packages/app:\n    dependencies:\n      '@p/lib':\n        specifier: workspace:*\n        version: link:../lib\n\npackages:\n\n  typescript@5.9.3:\n    resolution: {integrity: x}\n";
+        let v5 = "lockfileVersion: 5.4\n\nimporters:\n\n  .:\n    specifiers:\n      '@p/other': workspace:*\n    devDependencies:\n      '@p/other': link:packages/other\n\n  packages/app:\n    specifiers:\n      '@p/lib': workspace:*\n      left-pad: 1.3.0\n    dependencies:\n      '@p/lib': link:../lib\n      left-pad: 1.3.0\n\npackages:\n\n  /left-pad/1.3.0:\n    dev: false\n";
+        // pnpm 11 and later: a document for pnpm's own dependencies comes first.
+        let v9_two = format!("---\nlockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    configDependencies: {{}}\n\npackages:\n\n  a@1.0.0:\n    resolution: {{integrity: x}}\n\n---\n{v9}");
+        // A lockfile written as JSON.
+        let json = r#"{ "lockfileVersion": "13.0", "importers": { ".": { "devDependencies": { "@p/other": { "specifier": "workspace:*", "version": "link:packages/other" } } }, "packages/app": { "dependencies": { "@p/lib": "link:../lib", "left-pad": { "specifier": "1.3.0", "version": "1.3.0", }, }, }, } }"#;
+        let projects = json.replace("importers", "projects");
+        let json_two = format!("---\nlockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    configDependencies: {{}}\n\n---\n{projects}\n");
+        for lock in [v9, v5, &v9_two, json, &json_two] {
+            let links = pnpm_links(dir, lock).unwrap();
+            let mut flat: Vec<(String, String, String)> = links
+                .iter()
+                .flat_map(|(d, l)| l.iter().map(|(n, t)| (d.display().to_string(), n.clone(), t.display().to_string())))
+                .collect();
+            flat.sort();
+            let want = [("/r", "@p/other", "/r/packages/other"), ("/r/packages/app", "@p/lib", "/r/packages/lib")];
+            assert_eq!(flat, want.map(|(a, b, c)| (a.to_string(), b.to_string(), c.to_string())));
+        }
+        assert!(pnpm_links(dir, "lockfileVersion: '9.0'\n\ndependencies:\n  a:\n    specifier: 1\n    version: 1.0.0\n").is_none());
+    }
+}

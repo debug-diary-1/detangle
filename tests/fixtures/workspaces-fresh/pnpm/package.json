@@ -1,0 +1,1 @@
+{ "name": "fresh-pnpm", "private": true, "devDependencies": { "@p/other": "workspace:*" } }
