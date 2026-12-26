@@ -19,6 +19,13 @@ to check that a resolver change does not make them worse.
   dependency graph; anything else is a bug.
 - **Detangle only.** detangle resolves, the reference does not. Expected for a workspace package whose build
   output is absent (detangle resolves to its sources); otherwise a sign of over-resolution.
+- **Not linked by an install.** On a fresh clone the reference sees every workspace package as linked into the
+  root `node_modules`, which is what npm, Yarn classic and Bun do. pnpm links a package only where the lockfile
+  has a `link:` for it, and with public hoisting the packages whose names match (`links.mjs`). An import the
+  reference resolves only through a link pnpm would not make is not a false error: when a `package.json` declares
+  the package it is counted with the declared packages that are not installed (after an install it is a copy or the
+  registry version in `node_modules`), otherwise in its own column. The same goes for a declared package that a
+  base tsconfig, run as a program with classic resolution, finds as a same-named file beside the importer.
 - **Not judged.** Programs over the size cap (`--budget-sec`, 4,000 root files) and files that are not
   JavaScript or TypeScript. Never counted as correct.
 

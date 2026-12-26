@@ -5,7 +5,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { parseArgs, guardHeldOut, JOB_DIR, HARNESS_DIR, pkgNameOf, specKind, declaredWhere } from './lib.mjs';
+import { parseArgs, guardHeldOut, JOB_DIR, HARNESS_DIR, pkgNameOf, specKind, declaredWhere, listFiles, workspacePackages } from './lib.mjs';
+import { installLinks } from './links.mjs';
 
 const { pos, flags } = parseArgs(process.argv.slice(2), ['--name', '--oracle-args', '--results']);
 if (pos.length < 2) { console.error('usage: compare.mjs <project-dir> <detangle-binary> [--installed] [--name n] [--reuse-oracle]'); process.exit(2); }
@@ -135,16 +136,35 @@ function ownerPkg(relFile) {
   }
 }
 const RESOLVED = new Set(['file', 'package', 'ambient', 'builtin']);
+// Install-free tier: the oracle links every workspace package into the root node_modules. Under pnpm that link exists
+// only where the lockfile (or public hoisting) makes it; an answer that needs any other link is not what an install gives.
+const ws = tier === 'install-free' ? workspacePackages(root, listFiles(root)) : null;
+const linkedFor = ws ? installLinks(root, ws) : () => null;
+function overlayOnly(e, o) {
+  if (!ws || o.status !== 'file' || o.via !== 'workspace') return false;
+  const pkg = pkgNameOf(e.specifier);
+  // a package importing itself by name needs no link
+  if (!ws.byName.has(pkg) || ownerPkg(e.file) === pkg) return false;
+  return linkedFor(e.file, pkg) === false;
+}
+// A base tsconfig run as a program resolves `react` to a `react.tsx` beside the importer (classic resolution).
+function classicSibling(e, o) {
+  if (!ws || o.status !== 'file' || o.kind !== 'bare' || o.via !== 'other' || ws.byName.has(pkgNameOf(e.specifier))) return false;
+  for (let d = path.posix.dirname(e.file); ; d = path.posix.dirname(d)) {
+    if (stripAll(o.target) === path.posix.join(d, e.specifier)) return true;
+    if (d === '.') return false;
+  }
+}
 
 const res = {
   project, tier, binary: label, root, detangleExit: chk.code, detangleRules: rules,
   detangleSummary: graph.summary, oracleMeta: { ts: meta.ts, programs: meta.programs, skipped: meta.skipped, fallbackFiles: meta.fallbackFiles, seconds: meta.seconds },
   counts: {}, falseErrorClasses: {}, trueErrorClasses: {}, unjudgedReasons: {}, disagreeKinds: {},
-  falseErrors: [], disagreements: [], detangleOnly: [], trueErrors: [], bothUnresolvedNoProgram: [], declaredNotInstalled: [], unjudged: [], agreeSample: [],
+  falseErrors: [], disagreements: [], detangleOnly: [], trueErrors: [], bothUnresolvedNoProgram: [], declaredNotInstalled: [], notLinkedByInstall: [], unjudged: [], agreeSample: [],
 };
 const c = { importsTotal: edges.size, rawEdges, detangleUnresolvedEdges: unresEdges, checkNotToUnresolvable: checkUnres,
   agree: 0, agreeAmbient: 0, agreeLinkedPackage: 0, agreeDetangleDtsOracleSource: 0, agreeTsImporterNodeOracle: 0, detangleOnlyNoProgram: 0, disagree: 0, falseErrors: 0, detangleOnly: 0, trueErrors: 0, trueErrorsSideEffectOnly: 0, bothUnresolvedNoProgram: 0,
-  declaredNotInstalled: 0, declaredNotInstalledDetUnresolved: 0, declaredNotInstalledButAmbient: 0, unjudged: 0, unjudgedDetUnresolved: 0, oracleOnly: 0 };
+  declaredNotInstalled: 0, declaredNotInstalledDetUnresolved: 0, declaredNotInstalledButAmbient: 0, declaredNotLinked: 0, notLinkedByInstall: 0, unjudged: 0, unjudgedDetUnresolved: 0, oracleOnly: 0 };
 const bump = (o, k) => { o[k] = (o[k] || 0) + 1; };
 const agreeAll = [];
 for (const [k, e] of edges) {
@@ -190,6 +210,20 @@ for (const [k, e] of edges) {
     c.declaredNotInstalled++; c.declaredNotInstalledDetUnresolved++; c.declaredNotInstalledButAmbient++;
     item.reason = 'declared-not-installed (also an ambient module declaration)';
     if (res.declaredNotInstalled.length < 200) res.declaredNotInstalled.push(item);
+  } else if (e.det === 'unresolved' && oRes && (overlayOnly(e, o) || classicSibling(e, o))) {
+    // Resolved by the oracle only through a link the package manager does not make, or by a same-named file found by
+    // classic resolution. Declared: an install brings it (a copy, or the registry version), detangle's install hint
+    // applies. Not declared: it fails after an install too; counted apart, never as correct.
+    const overlay = o.via === 'workspace';
+    if (declaredWhere(root, path.join(root, e.file), pkgNameOf(e.specifier))) {
+      c.declaredNotInstalled++; c.declaredNotInstalledDetUnresolved++; c.declaredNotLinked++;
+      item.reason = overlay ? 'declared-not-installed (a workspace package the package manager does not link here)' : 'declared-not-installed (the oracle found a same-named file by classic resolution)';
+      if (res.declaredNotInstalled.length < 200) res.declaredNotInstalled.push(item);
+    } else if (overlay) {
+      c.notLinkedByInstall++; item.reason = 'workspace package not linked for this file by the package manager'; res.notLinkedByInstall.push(item);
+    } else {
+      c.falseErrors++; item.class = falseErrorClass(e, o); item.via = o.via; bump(res.falseErrorClasses, item.class); res.falseErrors.push(item);
+    }
   } else if (e.det === 'unresolved' && oRes) {
     c.falseErrors++; item.class = falseErrorClass(e, o); item.via = o.via; bump(res.falseErrorClasses, item.class); res.falseErrors.push(item);
   } else if (e.det !== 'unresolved' && !oRes) {
@@ -211,4 +245,4 @@ if (unresEdges !== checkUnres) res.warning = `graph has ${unresEdges} unresolvab
 const outFile = path.join(resDir, `${project}.${tier}.${label}.json`);
 fs.writeFileSync(outFile, JSON.stringify(res, null, 1));
 const fe = Object.entries(res.falseErrorClasses).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${k}=${v}`).join(',') || '-';
-console.log(`${project} [${tier}, ${label}] imports=${c.importsTotal} agree=${c.agree}(+${c.agreeAmbient} ambient) disagree=${c.disagree} FALSE_ERRORS=${c.falseErrors} {${fe}} detangle-only=${c.detangleOnly} true-errors=${c.trueErrors} both-unresolved-no-program=${c.bothUnresolvedNoProgram} declared-not-installed=${c.declaredNotInstalled} unjudged=${c.unjudged} (of which detangle-unresolved ${c.unjudgedDetUnresolved}) oracle-only=${c.oracleOnly} | check exit=${chk.code} not-to-unresolvable=${checkUnres}${res.warning ? ' WARNING ' + res.warning : ''} -> ${outFile}`);
+console.log(`${project} [${tier}, ${label}] imports=${c.importsTotal} agree=${c.agree}(+${c.agreeAmbient} ambient) disagree=${c.disagree} FALSE_ERRORS=${c.falseErrors} {${fe}} detangle-only=${c.detangleOnly} true-errors=${c.trueErrors} both-unresolved-no-program=${c.bothUnresolvedNoProgram} declared-not-installed=${c.declaredNotInstalled} not-linked-by-install=${c.notLinkedByInstall} unjudged=${c.unjudged} (of which detangle-unresolved ${c.unjudgedDetUnresolved}) oracle-only=${c.oracleOnly} | check exit=${chk.code} not-to-unresolvable=${checkUnres}${res.warning ? ' WARNING ' + res.warning : ''} -> ${outFile}`);
