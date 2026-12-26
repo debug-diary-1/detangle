@@ -1,0 +1,1 @@
+{ "name": "@x/selfy", "version": "1.0.0", "type": "module", "exports": { ".": { "types": "./lib/public.d.ts", "default": "./lib/index.js" }, "./gone": { "types": "./lib/gone.d.ts", "default": "./lib/gone.js" } } }

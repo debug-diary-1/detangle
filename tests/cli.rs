@@ -3337,6 +3337,20 @@ fn a_referenced_package_without_exports_resolves_to_its_source() {
     }
 }
 
+/// A package's import of itself by name is redirected like any other, where
+/// a program that references the package's build holds the file: the tests
+/// of `selfy` have their own tsconfig, which references the package's. Its
+/// `types` entry is a rolled-up declaration nothing is built from, so the
+/// `default` entry's declaration stands for `src/index.ts`. An entry with no
+/// source behind it stays unresolvable. pnpm links a package only where it
+/// is declared, so nothing links `selfy` to itself. TypeScript 5.9's answers.
+#[test]
+fn a_package_importing_itself_takes_its_referenced_build_to_the_source() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/workspace-self");
+    let want = resolved(&[("@x/selfy", "packages/selfy/src/index.ts"), ("@x/selfy/gone", "unresolvable")]);
+    assert_eq!(targets_of(&fixture, "packages/selfy/src/test/t.ts"), want);
+}
+
 /// A workspace package with `exports` resolves through them and nothing
 /// else, as it does for Node and the compiler: a subpath it doesn't export
 /// and an entry that isn't built are unresolvable, also where a file of that

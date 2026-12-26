@@ -2493,7 +2493,9 @@ impl Redirects<'_> {
 
 /// The imports of `f` that failed and name a package of the project's own:
 /// each by position, with the package's directory. They are the ones a
-/// program's `references` can take to a source file.
+/// program's `references` can take to a source file. The package `f` is a
+/// file of is one of them under its own name, when it has `exports`
+/// (Node's self-reference, which needs no link).
 fn redirectable(resolver: &Resolvers, f: &ScannedFile) -> Vec<(usize, PathBuf)> {
     let mut found = vec![];
     let (js, Some(dir)) = (is_javascript(&f.path), f.path.parent()) else { return found };
@@ -2505,7 +2507,7 @@ fn redirectable(resolver: &Resolvers, f: &ScannedFile) -> Vec<(usize, PathBuf)> 
         }
         let pkg = package_name(spec);
         let at = packages.iter().position(|(name, _)| *name == pkg).unwrap_or_else(|| {
-            let own = own_package(resolver, &f.path, pkg, &resolver.node_modules_from(dir));
+            let own = resolver.workspaces.own(&f.path, pkg).or_else(|| own_package(resolver, &f.path, pkg, &resolver.node_modules_from(dir)));
             packages.push((pkg, own));
             packages.len() - 1
         });
