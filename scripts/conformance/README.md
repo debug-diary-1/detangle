@@ -53,15 +53,24 @@ lists every finding added or removed on installed copies under `$CONFORMANCE_DIR
 `lib.mjs` refuses them. They are measured once, at the end, by someone who did not do the work
 (`HELDOUT_CHECK=final-check-agent-only`), and then move to `heldout-used.txt` and a new list is frozen.
 
-Both lists frozen so far have been used and are in `heldout-used.txt`; `heldout.txt` is empty until the next
+All three lists frozen so far have been used and are in `heldout-used.txt`; `heldout.txt` is empty until the next
 one is frozen. False errors on fresh clones, each list measured once:
 
 | list | projects | imports | 0.4.0 | branch | planted breaks reported |
 |---|---|---|---|---|---|
 | first (branch at `8ad0ef1`) | 9 | 119,192 | 14,041 | 1,119 | 703 of 703 |
 | second (branch at `b08cf2f`) | 10 | 80,627 | 3,295 | 33 | 529 of 529 |
+| third (branch at `cbb0b90`) | 10 | 131,731 | 6,308 | 170 | 569 of 569 |
 
 Of the 33, 22 are real: JavaScript importers of a workspace package behind a tsconfig custom condition (19)
 and a package importing itself by name (3). The second check also found two broken imports on an installed
 copy that the branch had stopped reporting (a workspace link pointing at unbuilt output); that is fixed after
 the check and covered by a test, and not measured on untouched projects.
+
+The third check also found: a scan that took 79 s instead of 0.9 s on a monorepo whose projects reference each
+other (fixed after the check), a declared scheme (`declare module "url:*"`) hiding a missing relative file
+(fixed after the check), and 554 imports that resolve on a fresh clone where neither Node nor the compiler
+resolves them before a build: a workspace package's subpath taken from the file of that name in its folder when
+its `exports` lead nowhere, as an installed project already resolves it. Whether to follow `exports` strictly
+there is open. The 170 left are all in one project (a `types` list TypeScript falls through, and the `source`
+condition for files outside the tsconfig that sets it).
