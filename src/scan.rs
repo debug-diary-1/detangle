@@ -2253,6 +2253,9 @@ impl Ambient {
     /// comes first so that what a program reaches is only worked out when
     /// the answer hangs on it.
     fn lookup(&self, resolver: &Resolvers, reached: &Reached, programs: &[Arc<TsProgram>], from: &Path, spec: &str) -> Option<Target> {
+        if !self.exact.contains_key(spec) && names_missing_file(from, spec) {
+            return None;
+        }
         let named = |d: &&Declared| d.by == from || programs.iter().any(|p| p.roots.contains(&d.by));
         let found = self.of(spec).find(named);
         let found = found.or_else(|| self.of(spec).find(|d| programs.iter().any(|p| reached.by(resolver, p, &d.by))));
@@ -2279,6 +2282,16 @@ impl Ambient {
         }
         answers
     }
+}
+
+/// Whether `spec` is a scheme in front of a relative path (`url:./logo.png`,
+/// `bundle-text:../a.css?x`) to a file that isn't there. A pattern
+/// declaration (`declare module "url:*"`) says what such an import gives,
+/// not that the file exists: a bundler fails on the missing file.
+fn names_missing_file(from: &Path, spec: &str) -> bool {
+    let Some(at) = spec.find(":./").or_else(|| spec.find(":../")) else { return false };
+    let path = spec[at + 1..].split(['?', '#']).next().unwrap_or_default();
+    from.parent().is_some_and(|dir| !dir.join(path).exists())
 }
 
 /// Whether TypeScript reads the file an import of this kind names. It

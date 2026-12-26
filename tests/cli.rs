@@ -2538,7 +2538,7 @@ fn ambient_module_declarations_resolve_imports() {
     // And "host-api" twice: src/plain.js isn't in the tsconfig's program, and
     // app/src/index.ts is in the program of app/tsconfig.json, which doesn't
     // name the declaring file.
-    assert_eq!(unresolvable, ["./missing.svg", "assets/missing.svg", "augmented", "host-api", "host-api", "host-apy", "virtual-hidden:x"]);
+    assert_eq!(unresolvable, ["./missing.svg", "assets/missing.svg", "augmented", "host-api", "host-api", "host-apy", "virtual-hidden:x", "virtual:./gone.css"]);
     // The declaration's own import of src/main.ts makes no cycle, and the
     // dev dependency that declares a virtual module isn't a runtime import.
     assert_eq!(other, 0);
@@ -2570,7 +2570,7 @@ fn ambient_module_declarations_resolve_imports() {
     let (unresolvable, _, _) = ambient_run(&dir, true);
     assert_eq!(
         unresolvable,
-        ["./missing.svg", "assets/missing.svg", "augmented", "host-api", "host-api", "host-apy", "virtual-hidden:x", "virtual:other", "virtual:pages/a", "virtual:pwa-info", "virtual:pwa-register", "~icons/mdi/home"]
+        ["./missing.svg", "assets/missing.svg", "augmented", "host-api", "host-api", "host-apy", "virtual-hidden:x", "virtual:./gone.css", "virtual:./plain.js", "virtual:other", "virtual:pages/a", "virtual:pwa-info", "virtual:pwa-register", "~icons/mdi/home"]
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }
