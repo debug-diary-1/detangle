@@ -1599,6 +1599,8 @@ impl Resolvers {
 }
 
 fn make_resolver(root: &Path, opts: &Options) -> Result<Resolvers> {
+    // A new resolver reads every tsconfig again.
+    crate::tsconfig_fallback::forget();
     let aliases = Aliases::load(root, opts)?;
     let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
     let tsconfig = match &opts.tsconfig {

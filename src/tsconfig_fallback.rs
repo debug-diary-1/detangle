@@ -11,6 +11,7 @@
 //! `baseUrl` it declares apply as they do once the project is installed.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, RwLock};
 
 use serde_json::Value;
 
@@ -49,10 +50,69 @@ struct Found {
     base_url: Option<PathBuf>,
 }
 
-fn read(path: &Path) -> Option<Value> {
+/// What the tsconfigs say and where their `extends` entries point, as first
+/// read. Every loader here follows the same chains from each tsconfig, and
+/// the tsconfigs of a project mostly share their bases, so each file was
+/// read and parsed many times over. The scan forgets it all with each new
+/// resolver (`forget`), which is also when it reads a changed tsconfig
+/// again: nothing here is older than the resolver that asks.
+#[derive(Default)]
+struct Seen {
+    /// Counts the times all was forgotten: what was read from the disk
+    /// before that is not kept after it.
+    generation: u64,
+    /// A tsconfig's contents, by path: `None` when it can't be read.
+    json: std::collections::HashMap<PathBuf, Option<Arc<Value>>>,
+    /// Where an `extends` entry of a tsconfig in a directory points on the
+    /// disk, when a file is there.
+    bases: std::collections::HashMap<(PathBuf, String), Option<PathBuf>>,
+}
+
+static SEEN: LazyLock<RwLock<Seen>> = LazyLock::new(RwLock::default);
+
+/// Forgets every tsconfig read so far: the next one to ask reads the disk.
+pub fn forget() {
+    let mut seen = SEEN.write().unwrap();
+    *seen = Seen { generation: seen.generation + 1, ..Seen::default() };
+}
+
+fn read(path: &Path) -> Option<Arc<Value>> {
+    let generation = {
+        let seen = SEEN.read().unwrap();
+        if let Some(json) = seen.json.get(path) {
+            return json.clone();
+        }
+        seen.generation
+    };
+    let json = parse(path).map(Arc::new);
+    let mut seen = SEEN.write().unwrap();
+    if seen.generation == generation {
+        seen.json.insert(path.to_path_buf(), json.clone());
+    }
+    json
+}
+
+fn parse(path: &Path) -> Option<Value> {
     let mut text = std::fs::read_to_string(path).ok()?;
     json_strip_comments::strip(&mut text).ok()?;
     serde_json::from_str(&text).ok()
+}
+
+/// The file an `extends` entry of a tsconfig in `dir` names, when it is there.
+fn extended_file(dir: &Path, spec: &str) -> Option<PathBuf> {
+    let generation = {
+        let seen = SEEN.read().unwrap();
+        if let Some(found) = seen.bases.get(&(dir.to_path_buf(), spec.to_string())) {
+            return found.clone();
+        }
+        seen.generation
+    };
+    let found = resolve_extends(dir, spec).filter(|p| p.is_file());
+    let mut seen = SEEN.write().unwrap();
+    if seen.generation == generation {
+        seen.bases.insert((dir.to_path_buf(), spec.to_string()), found.clone());
+    }
+    found
 }
 
 /// Where an `extends` entry points.
@@ -72,7 +132,7 @@ pub fn is_name(spec: &str) -> bool {
 }
 
 fn base(dir: &Path, spec: &str, workspace: Workspace) -> Base {
-    if let Some(found) = resolve_extends(dir, spec).filter(|p| p.is_file()) {
+    if let Some(found) = extended_file(dir, spec) {
         return Base::Found(found);
     }
     if !is_name(spec) {
@@ -861,6 +921,27 @@ mod tests {
         names.sort();
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(names, ["a/tsconfig.json", "b/tsconfig.json", "c/tsconfig.json"]);
+    }
+
+    /// A tsconfig and where its `extends` points are read once, until the
+    /// scan makes a new resolver and has everything forgotten: then a
+    /// changed file, and a base that has come since, are read from the disk.
+    #[test]
+    fn a_changed_tsconfig_is_read_again_by_the_next_resolver() {
+        let dir = std::env::temp_dir().join(format!("detangle-tsconfig-forget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tsconfig = dir.join("tsconfig.json");
+        let none: Workspace = &|_: &str| None;
+        std::fs::write(&tsconfig, r#"{ "extends": "./base.json", "compilerOptions": { "customConditions": ["one"] } }"#).unwrap();
+        assert_eq!(custom_conditions(&tsconfig, none), ["one"]);
+        assert!(matches!(base(&dir, "./base.json", none), Base::Missing));
+        // (Another test's resolver may forget in between: only what follows a `forget` is certain.)
+        std::fs::write(&tsconfig, r#"{ "extends": "./base.json" }"#).unwrap();
+        std::fs::write(dir.join("base.json"), r#"{ "compilerOptions": { "customConditions": ["two"] } }"#).unwrap();
+        forget();
+        assert_eq!(custom_conditions(&tsconfig, none), ["two"]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
