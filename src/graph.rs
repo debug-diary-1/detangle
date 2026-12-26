@@ -494,7 +494,7 @@ impl Graph {
             // `type-only` etc. describe the merged edge, not any one import.
             for fe in &mut f.edges {
                 let base =
-                    fe.types.iter().copied().filter(|t| !matches!(*t, "type-only" | "dynamic" | "require" | "reexport" | "resource")).collect();
+                    fe.types.iter().copied().filter(|t| !matches!(*t, "type-only" | "dynamic" | "require" | "reexport" | "resource" | "ambient")).collect();
                 fe.types = edge_types(base, fe.flags);
             }
             f.couplings = (0..f.modules.len())
@@ -544,8 +544,10 @@ impl Graph {
         i
     }
 
+    /// An import resolved through a `declare module` goes to a declaration,
+    /// which is as much a type-level fact as a type-only import.
     fn counts_for_cycles(&self, e: &Edge, ignore_type_only: bool) -> bool {
-        !(ignore_type_only && e.flags.type_only)
+        !(ignore_type_only && (e.flags.type_only || e.flags.ambient))
             && self.modules[e.to].kind == ModuleKind::Local
     }
 
@@ -794,6 +796,9 @@ fn edge_types(base: Vec<&'static str>, f: ImportFlags) -> &'static [&'static str
     if f.builtin_call {
         t.push("process-get-builtin-module");
     }
+    if f.ambient {
+        t.push("ambient");
+    }
     intern_types(t)
 }
 
@@ -836,7 +841,7 @@ fn intern_types(t: Vec<&'static str>) -> &'static [&'static str] {
 
 /// Dependency types derived from how a module is imported (not what it is).
 pub const IMPORT_KIND_TYPES: &[&str] =
-    &["type-only", "dynamic", "require", "reexport", "resource", "amd", "jsdoc", "triple-slash", "exotic-require", "process-get-builtin-module"];
+    &["type-only", "dynamic", "require", "reexport", "resource", "amd", "jsdoc", "triple-slash", "exotic-require", "process-get-builtin-module", "ambient"];
 
 #[derive(Default)]
 struct PackageDeps {

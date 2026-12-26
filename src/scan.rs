@@ -25,7 +25,7 @@ use serde::Serialize;
 
 use crate::aliases::{Aliases, Rewrite};
 use crate::config::Options;
-use crate::tsconfig_fallback::Fallback;
+use crate::tsconfig_fallback::{Fallback, Roots};
 use crate::sfc;
 
 pub const SOURCE_EXTS: &[&str] =
@@ -60,6 +60,12 @@ pub struct ImportFlags {
     pub exotic: u8,
     /// `process.getBuiltinModule("fs")` (with `options.builtin_module_calls`).
     pub builtin_call: bool,
+    /// Not an import: the file declares this module (`declare module "name"`
+    /// in a script file). Kept with the file's raw imports, never on an edge.
+    pub declares: bool,
+    /// Resolved through such a declaration, as TypeScript does when nothing
+    /// else resolves: the target is the declaring file, or its npm package.
+    pub ambient: bool,
 }
 
 impl ImportFlags {
@@ -77,12 +83,14 @@ impl ImportFlags {
             triple_slash: self.triple_slash || o.triple_slash,
             exotic: self.exotic.max(o.exotic),
             builtin_call: self.builtin_call || o.builtin_call,
+            declares: self.declares || o.declares,
+            ambient: self.ambient && o.ambient,
         }
     }
 
     /// Compact form for the parse cache: one bit per flag, the exotic index above.
     fn to_bits(self) -> u32 {
-        let b = [self.type_only, self.dynamic, self.require, self.reexport, self.resource, self.amd, self.jsdoc, self.triple_slash, self.builtin_call];
+        let b = [self.type_only, self.dynamic, self.require, self.reexport, self.resource, self.amd, self.jsdoc, self.triple_slash, self.builtin_call, self.declares, self.ambient];
         b.iter().enumerate().fold(u32::from(self.exotic) << 16, |acc, (i, &on)| acc | (u32::from(on) << i))
     }
 
@@ -98,6 +106,8 @@ impl ImportFlags {
             jsdoc: on(6),
             triple_slash: on(7),
             builtin_call: on(8),
+            declares: on(9),
+            ambient: on(10),
             exotic: (b >> 16) as u8,
         }
     }
@@ -173,7 +183,7 @@ mod cache {
 
     /// A compact binary file: it loads several times faster than JSON.
     const FILE: &str = "parse-cache.bin";
-    const MAGIC: &[u8] = b"detangle-parse-cache-1\n";
+    const MAGIC: &[u8] = b"detangle-parse-cache-2\n";
 
     #[derive(Clone)]
     struct Entry {
@@ -401,6 +411,8 @@ pub struct Session {
     /// Position of each file, by path; built on the first `update` (one-shot
     /// commands never need it).
     index: HashMap<PathBuf, usize>,
+    /// The modules declared by `declare module "name"`, as last applied.
+    ambient: Ambient,
     pub work: Work,
 }
 
@@ -441,8 +453,10 @@ impl Session {
             resolver,
             files,
             index: HashMap::new(),
+            ambient: Ambient::default(),
             work: Work::default(),
         };
+        s.apply_ambient(None);
         let n = s.files.len();
         s.work = Work { walked: true, reparsed: n, reresolved: n, graph_changed: true, scan_ms: ms(t) };
         Ok(s)
@@ -484,6 +498,24 @@ impl Session {
     fn resolve_all(&mut self) {
         let r = &self.resolver;
         self.files.par_iter_mut().for_each(|f| f.resolve(r));
+        self.apply_ambient(None);
+    }
+
+    /// Resolves imports that nothing else resolved through the project's
+    /// `declare module` declarations. `fresh` are the files just resolved
+    /// again; when the declarations themselves changed (or `fresh` is
+    /// `None`) every file is gone through, and the result says so.
+    fn apply_ambient(&mut self, fresh: Option<&[usize]>) -> bool {
+        let ambient = Ambient::collect(&self.files, &self.resolver);
+        let changed = ambient != self.ambient;
+        self.ambient = ambient;
+        let a = &self.ambient;
+        let r = &self.resolver;
+        match fresh {
+            Some(fresh) if !changed => fresh.iter().for_each(|&i| a.apply(r, &mut self.files[i])),
+            _ => self.files.par_iter_mut().for_each(|f| a.apply(r, f)),
+        }
+        changed
     }
 
     /// Brings the scan up to date after the given paths changed. Config
@@ -562,16 +594,21 @@ impl Session {
             .collect();
         work.reparsed = updated.len();
         work.reresolved = updated.len();
-        for (i, f) in updated {
-            let old = &self.files[i];
-            work.graph_changed |= old.imports != f.imports || old.parse_errors != f.parse_errors;
-            self.files[i] = f;
-        }
+        let old: Vec<ScannedFile> = updated.into_iter().map(|(i, f)| std::mem::replace(&mut self.files[i], f)).collect();
         if retry {
             // Every file was resolved, or may have been, without its aliases.
             self.resolve_all();
             work.reresolved = self.files.len();
             work.graph_changed = true;
+        } else if self.apply_ambient(Some(&dirty)) {
+            // A `declare module` came or went: imports of it, in any file,
+            // resolve differently.
+            work.reresolved = self.files.len();
+            work.graph_changed = true;
+        }
+        for (&i, old) in dirty.iter().zip(&old) {
+            let f = &self.files[i];
+            work.graph_changed |= old.imports != f.imports || old.parse_errors != f.parse_errors;
         }
         work.scan_ms = ms(t);
         self.work = work;
@@ -632,7 +669,8 @@ impl Session {
             self.files.len()
         } else {
             self.files[i].resolve(&self.resolver);
-            1
+            // A buffer that declares a module changes other files' imports.
+            if self.apply_ambient(Some(&[i])) { self.files.len() } else { 1 }
         };
         self.work = Work { reparsed: 1, reresolved, graph_changed: true, scan_ms: ms(t), ..Default::default() };
         true
@@ -782,6 +820,11 @@ struct Resolvers {
     fallbacks: Mutex<HashMap<PathBuf, Option<Arc<Fallback>>>>,
     /// The project's workspace packages, for when nothing is installed.
     workspaces: crate::workspaces::Workspaces,
+    /// Declaration files of installed packages that the project references,
+    /// by path: the modules each declares and the files it references.
+    declarations: Mutex<HashMap<PathBuf, Arc<Declarations>>>,
+    /// The TypeScript programs of the tsconfigs in a directory.
+    programs: Mutex<HashMap<PathBuf, Arc<Vec<Roots>>>>,
 }
 
 /// `main` and `without_condition` with extra leading condition names.
@@ -858,6 +901,37 @@ impl Resolvers {
         crate::tsconfig_fallback::notes(&self.root, map.values().flatten().map(|f| &**f))
     }
 
+    /// Whether TypeScript has `b` in the program of `a`: of the tsconfigs
+    /// (any `tsconfig*.json`) in the nearest directory above `a` where one
+    /// names `a`, one names `b` too. A tsconfig further up doesn't count: a
+    /// base config that others extend names every file below it.
+    fn in_one_program(&self, a: &Path, b: &Path) -> bool {
+        if a == b {
+            return true;
+        }
+        for dir in a.ancestors().skip(1).take_while(|d| d.starts_with(&self.root)) {
+            let cached = self.programs.lock().unwrap().get(dir).cloned();
+            let programs = cached.unwrap_or_else(|| {
+                let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("tsconfig") && n.ends_with(".json")))
+                    .collect();
+                found.sort();
+                let programs = Arc::new(found.iter().map(|p| Roots::load(p)).collect::<Vec<_>>());
+                self.programs.lock().unwrap().insert(dir.to_path_buf(), programs.clone());
+                programs
+            });
+            let mut with_a = programs.iter().filter(|p| p.contains(a)).peekable();
+            if with_a.peek().is_some() {
+                return with_a.any(|p| p.contains(b));
+            }
+        }
+        false
+    }
+
     fn resolve_file(&self, from: &Path, spec: &str) -> Result<Resolution, ResolveError> {
         let variant = self.variant(from);
         let main = variant.as_ref().map_or(&self.main, |v| &v.main);
@@ -924,6 +998,8 @@ fn make_resolver(root: &Path, opts: &Options) -> Result<Resolvers> {
         manual_tsconfig: opts.tsconfig.as_ref().map(|p| root.join(p)),
         fallbacks: Mutex::default(),
         workspaces: Default::default(),
+        declarations: Mutex::default(),
+        programs: Mutex::default(),
     })
 }
 
@@ -989,6 +1065,7 @@ impl ScannedFile {
             self.imports = self
                 .raw
                 .iter()
+                .filter(|(_, flags)| !flags.declares)
                 .filter_map(|(specifier, flags)| {
                     let target = m.resolve(resolver, &self.path, specifier)?;
                     Some(Import { specifier: specifier.clone(), flags: *flags, target })
@@ -1295,6 +1372,154 @@ fn resolve_unlinked_workspace(resolver: &Resolvers, from: &Path, spec: &str) -> 
     Some(if resolver.preserve_symlinks { Target::Npm(pkg.to_string()) } else { classify(res.path(), spec) })
 }
 
+/// What a declaration file of an installed package brings into view.
+#[derive(Default)]
+struct Declarations {
+    /// The modules it declares (`declare module "name"`).
+    names: Vec<Arc<str>>,
+    /// Its `/// <reference path|types>` directives, as written.
+    references: Vec<Arc<str>>,
+}
+
+/// The modules declared by `declare module "name" { … }`, which TypeScript
+/// resolves an import to when nothing else does. A declaration counts when
+/// it's in a scanned file, or in a declaration file of an installed package
+/// that a scanned file reaches through `/// <reference types|path>`
+/// directives, and when TypeScript would have that scanned file in the
+/// importing file's program: the tsconfig that names the importing file in
+/// its `files` and `include` names that file too.
+#[derive(Default, PartialEq)]
+struct Ambient {
+    exact: HashMap<Arc<str>, Vec<Declared>>,
+    /// `prefix*suffix` declarations with a prefix (`virtual:*`), longest
+    /// prefix first. A pattern without one (`*.svg`, `*?raw`) describes a
+    /// kind of file rather than a module, and is no evidence that the file an
+    /// import names exists, so those are left out.
+    patterns: Vec<(Arc<str>, usize, Declared)>,
+}
+
+/// Where a module is declared: what an import of it resolves to, and the
+/// scanned file that declares it or references the package that does.
+#[derive(Clone, PartialEq)]
+struct Declared {
+    target: Target,
+    by: PathBuf,
+}
+
+impl Ambient {
+    /// From the files in their sorted order, so that of the declarations an
+    /// importing file can see, the first file's is taken; one in the project
+    /// comes before one in a package.
+    fn collect(files: &[ScannedFile], resolver: &Resolvers) -> Ambient {
+        let mut a = Ambient::default();
+        for f in files {
+            for (name, _) in f.raw.iter().filter(|(_, flags)| flags.declares) {
+                a.add(name, Declared { target: Target::Local(f.path.clone()), by: f.path.clone() });
+            }
+        }
+        for f in files {
+            let mut seen: Vec<PathBuf> = vec![];
+            for imp in f.imports.iter().filter(|i| i.flags.triple_slash && !i.flags.amd && matches!(i.target, Target::Npm(_))) {
+                a.add_package_file(resolver, &f.path, &f.path, &imp.specifier, &mut seen);
+            }
+        }
+        a.patterns.sort_by_key(|(_, star, _)| std::cmp::Reverse(*star));
+        a
+    }
+
+    fn add(&mut self, name: &Arc<str>, d: Declared) {
+        let mut stars = name.match_indices('*').map(|(i, _)| i);
+        match (stars.next(), stars.next()) {
+            (None, _) => self.exact.entry(name.clone()).or_default().push(d),
+            // TypeScript takes one `*` as a wildcard; a name with more is no pattern.
+            (Some(star), None) if star > 0 => self.patterns.push((name.clone(), star, d)),
+            _ => {}
+        }
+    }
+
+    /// The declarations of the package file that `spec`, a reference
+    /// directive in `from`, names, and of the files it references in turn.
+    /// `by` is the scanned file the references start from.
+    fn add_package_file(&mut self, resolver: &Resolvers, by: &Path, from: &Path, spec: &str, seen: &mut Vec<PathBuf>) {
+        let Ok(res) = resolver.resolve_file(from, spec) else { return };
+        let path = res.path();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let is_declaration = [".d.ts", ".d.mts", ".d.cts"].iter().any(|e| name.ends_with(e));
+        if !is_declaration || seen.len() >= 256 || seen.iter().any(|p| p == path) {
+            return;
+        }
+        seen.push(path.to_path_buf());
+        let Some(pkg) = package_from_path(path) else { return };
+        let cached = resolver.declarations.lock().unwrap().get(path).cloned();
+        let decls = cached.unwrap_or_else(|| {
+            let d = Arc::new(Declarations::read(path));
+            resolver.declarations.lock().unwrap().insert(path.to_path_buf(), d.clone());
+            d
+        });
+        // `@types/foo` stands for `foo`, as for a types-only package.
+        let pkg = match pkg.strip_prefix("@types/") {
+            Some(t) if t.contains("__") => format!("@{}", t.replacen("__", "/", 1)),
+            Some(t) => t.to_string(),
+            None => pkg,
+        };
+        for name in &decls.names {
+            self.add(name, Declared { target: Target::Npm(pkg.clone()), by: by.to_path_buf() });
+        }
+        for r in &decls.references {
+            self.add_package_file(resolver, by, path, r, seen);
+        }
+    }
+
+    fn lookup(&self, resolver: &Resolvers, from: &Path, spec: &str) -> Option<&Target> {
+        let exact = self.exact.get(spec).into_iter().flatten();
+        let patterns = self
+            .patterns
+            .iter()
+            .filter(|(p, star, _)| spec.len() >= p.len() - 1 && spec.starts_with(&p[..*star]) && spec.ends_with(&p[star + 1..]))
+            .map(|(_, _, d)| d);
+        exact.chain(patterns).find(|d| resolver.in_one_program(from, &d.by)).map(|d| &d.target)
+    }
+
+    /// Resolves the imports of `f` that nothing else resolved, and puts
+    /// back the ones resolved through a declaration that is gone.
+    fn apply(&self, resolver: &Resolvers, f: &mut ScannedFile) {
+        for imp in &mut f.imports {
+            if imp.flags.ambient {
+                imp.flags.ambient = false;
+                imp.target = Target::Unresolved;
+            }
+            // A relative or absolute specifier names a file, which is there or isn't.
+            if imp.target == Target::Unresolved
+                && is_bare(&imp.specifier)
+                && let Some(t) = self.lookup(resolver, &f.path, &imp.specifier)
+            {
+                imp.target = t.clone();
+                imp.flags.ambient = true;
+            }
+        }
+    }
+}
+
+impl Declarations {
+    fn read(path: &Path) -> Declarations {
+        let Ok(source) = std::fs::read_to_string(path) else { return Declarations::default() };
+        let (raw, _) = ALLOC.with(|a| {
+            let mut alloc = a.borrow_mut();
+            alloc.reset();
+            extract(&alloc, path, &source, &Detect::default())
+        });
+        let mut d = Declarations::default();
+        for (spec, flags) in raw {
+            if flags.declares {
+                d.names.push(spec);
+            } else if flags.triple_slash && !flags.amd {
+                d.references.push(spec);
+            }
+        }
+        d
+    }
+}
+
 struct Collector<'d> {
     out: Vec<(Arc<str>, ImportFlags)>,
     decorator_depth: usize,
@@ -1340,6 +1565,27 @@ impl Collector<'_> {
         }
     }
 
+    /// Ambient module declarations: `declare module "name" { … }` at the top
+    /// level of a script. In a file with a top-level import or export the
+    /// same syntax augments a module that must exist already, and declares
+    /// nothing.
+    fn declarations(&mut self, program: &Program) {
+        let is_module = program.body.iter().any(|s| match s {
+            Statement::TSImportEqualsDeclaration(d) => matches!(d.module_reference, TSModuleReference::ExternalModuleReference(_)),
+            s => s.as_module_declaration().is_some(),
+        });
+        if is_module {
+            return;
+        }
+        for s in &program.body {
+            if let Statement::TSModuleDeclaration(d) = s
+                && let TSModuleDeclarationName::StringLiteral(name) = &d.id
+            {
+                self.push(name.value.as_str(), ImportFlags { declares: true, ..Default::default() });
+            }
+        }
+    }
+
     /// AMD dependency arrays: `define([...], f)`, `define("id", [...], f)`,
     /// `require([...], f)`.
     fn amd(&mut self, args: &[Argument]) {
@@ -1378,6 +1624,11 @@ fn static_string<'a>(e: &'a Expression<'_>) -> Option<&'a str> {
 }
 
 impl<'a> Visit<'a> for Collector<'_> {
+    fn visit_program(&mut self, it: &Program<'a>) {
+        self.declarations(it);
+        walk::walk_program(self, it);
+    }
+
     fn visit_import_declaration(&mut self, it: &ImportDeclaration<'a>) {
         let all_type_specifiers = it.specifiers.as_ref().is_some_and(|s| {
             !s.is_empty()
@@ -1601,7 +1852,7 @@ export const f = (x) => [module.require("./g"), process.getBuiltinModule("fs"), 
 
     #[test]
     fn import_flags_round_trip_through_bits() {
-        let f = ImportFlags { type_only: true, reexport: true, triple_slash: true, builtin_call: true, exotic: 3, ..Default::default() };
+        let f = ImportFlags { type_only: true, reexport: true, triple_slash: true, builtin_call: true, declares: true, ambient: true, exotic: 3, ..Default::default() };
         assert_eq!(ImportFlags::from_bits(f.to_bits()), f);
         assert_eq!(ImportFlags::from_bits(ImportFlags::default().to_bits()), ImportFlags::default());
     }
@@ -1967,6 +2218,53 @@ export const f = (x) => [module.require("./g"), process.getBuiltinModule("fs"), 
         assert_matches_disk_plus(&s, &t, &[("src/a.ts", "import 'pkg'; import 'other';")]);
         s.refresh_resolution().unwrap();
         assert!(!s.work.graph_changed);
+    }
+
+    /// A `declare module` that comes or goes changes how other files'
+    /// imports resolve: in an editor buffer, in a saved file, with a file
+    /// deleted, and with a package installed.
+    #[test]
+    fn ambient_declarations_follow_every_kind_of_change() {
+        let import = "import 'virtual:x'; import 'virtual:pkg';";
+        let declare = "declare module 'virtual:x' {}";
+        let t = Tmp::new("ambient-live", &[("package.json", "{}"), ("tsconfig.json", "{}"), ("src/a.ts", import), ("src/x.d.ts", ""), ("src/env.d.ts", "/// <reference types=\"pkg/client\" />")]);
+        let mut s = t.session();
+        let targets = |s: &Session| -> Vec<Target> { s.files().iter().find(|f| f.path.ends_with("a.ts")).unwrap().imports.iter().map(|i| i.target.clone()).collect() };
+        let x = t.path("src/x.d.ts");
+        assert_eq!(targets(&s), [Target::Unresolved, Target::Unresolved]);
+        // Declared in an editor buffer: the import in a.ts, a file that
+        // didn't change, resolves to the declaring file.
+        assert!(s.overlay(&x, declare));
+        assert!(s.work.graph_changed);
+        assert_eq!(targets(&s), [Target::Local(x.clone()), Target::Unresolved]);
+        assert_matches_disk_plus(&s, &t, &[("src/x.d.ts", declare)]);
+        // The buffer made into an augmentation declares nothing.
+        assert!(s.overlay(&x, "export {}; declare module 'virtual:x' {}"));
+        assert_eq!(targets(&s), [Target::Unresolved, Target::Unresolved]);
+        // Saved to disk.
+        t.write("src/x.d.ts", declare);
+        s.update(std::slice::from_ref(&x)).unwrap();
+        assert!(s.work.graph_changed);
+        assert_eq!(targets(&s), [Target::Local(x.clone()), Target::Unresolved]);
+        assert_matches_disk_plus(&s, &t, &[]);
+        // An unrelated save changes nothing.
+        t.write("src/a.ts", &format!("{import} "));
+        s.update(&[t.path("src/a.ts")]).unwrap();
+        assert!(!s.work.graph_changed);
+        assert_eq!(targets(&s), [Target::Local(x.clone()), Target::Unresolved]);
+        // A package that declares a module is installed.
+        t.write("node_modules/pkg/package.json", r#"{ "name": "pkg", "exports": { "./client": { "types": "./client.d.ts" } } }"#);
+        t.write("node_modules/pkg/client.d.ts", "declare module 'virtual:pkg' {}");
+        s.refresh_resolution().unwrap();
+        assert!(s.work.graph_changed);
+        assert_eq!(targets(&s), [Target::Local(x.clone()), Target::Npm("pkg".into())]);
+        assert_matches_disk_plus(&s, &t, &[]);
+        // The declaring file is deleted.
+        std::fs::remove_file(&x).unwrap();
+        s.update(std::slice::from_ref(&x)).unwrap();
+        assert!(s.work.graph_changed);
+        assert_eq!(targets(&s), [Target::Unresolved, Target::Npm("pkg".into())]);
+        assert_matches_disk_plus(&s, &t, &[]);
     }
 
     /// A workspace package whose `exports` and `main` point at build output

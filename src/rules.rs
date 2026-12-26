@@ -76,6 +76,7 @@ pub fn canonical_type(name: &str) -> Option<&'static str> {
         "triple-slash" | "triple-slash-directive" | "triple-slash-file-reference" | "triple-slash-type-reference"
         | "triple-slash-amd-dependency" => "triple-slash",
         "process-get-builtin-module" => "process-get-builtin-module",
+        "ambient" => "ambient",
         "reexport" | "export" => "reexport",
         "resource" => "resource",
         "relative" => "relative",
@@ -474,6 +475,7 @@ impl<'g> Ctx<'g> {
             "triple-slash" => flags.triple_slash,
             "exotic-require" => flags.exotic != 0,
             "process-get-builtin-module" => flags.builtin_call,
+            "ambient" => flags.ambient,
             "import" => flags.is_import(),
             "relative" => spec.starts_with('.') || spec.starts_with('/'),
             "aliased" => g.modules[e.to].kind == ModuleKind::Local && is_bare(spec),
@@ -569,7 +571,8 @@ impl Compiled<'_> {
         let is = |want: Option<bool>, actual: bool| want.is_none_or(|w| w == actual);
         let ok = is(t.circular, e.circular)
             && is(t.could_not_resolve, to.kind == ModuleKind::Unresolved)
-            && is(t.type_only, e.flags.type_only)
+            // A dependency known only from a `declare module` is type-level too.
+            && is(t.type_only, e.flags.type_only || e.flags.ambient)
             && is(t.dynamic, e.flags.dynamic)
             && is(t.more_than_one_dependency_type, e.multi_type)
             && is(t.more_unstable, to.kind == ModuleKind::Local && g.instability(e.to) > g.instability(e.from));

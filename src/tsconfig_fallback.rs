@@ -303,6 +303,101 @@ pub fn notes<'a>(root: &Path, fallbacks: impl Iterator<Item = &'a Fallback>) -> 
     missing.chain(workspace).collect()
 }
 
+/// The files a tsconfig names with `files`, `include` and `exclude`: the
+/// roots of its TypeScript program. Files the program reaches only through
+/// imports aren't known here.
+pub struct Roots {
+    /// `allowJs` or `checkJs`: without one, JavaScript files aren't in it.
+    allow_js: bool,
+    files: Vec<String>,
+    include: Option<globset::GlobSet>,
+    exclude: Option<globset::GlobSet>,
+}
+
+/// `files`, `include` and `exclude`, as absolute patterns with forward
+/// slashes: each is the tsconfig's own, else that of the first base that
+/// sets it, and is relative to the tsconfig that sets it.
+#[derive(Default)]
+struct Lists {
+    allow_js: Option<bool>,
+    files: Option<Vec<String>>,
+    include: Option<Vec<String>>,
+    exclude: Option<Vec<String>>,
+}
+
+/// `dir` joined with `rel`, with `.` and `..` resolved in the text.
+fn absolute(dir: &Path, rel: &str) -> String {
+    let mut parts: Vec<&str> = vec![];
+    let dir = dir.to_string_lossy().replace('\\', "/");
+    let escaped = globset::escape(&dir);
+    for part in escaped.split('/').chain(rel.split(['/', '\\'])) {
+        match part {
+            "." => {}
+            ".." => {
+                parts.pop();
+            }
+            p => parts.push(p),
+        }
+    }
+    parts.join("/")
+}
+
+fn lists(path: &Path, depth: usize) -> Lists {
+    let Some(json) = read(path) else { return Lists::default() };
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let own = |key: &str| json.get(key).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(|p| absolute(dir, p)).collect::<Vec<_>>());
+    let co = json.get("compilerOptions");
+    let flag = |key: &str| co.and_then(|c| c.get(key)).and_then(Value::as_bool);
+    // `checkJs` implies `allowJs` unless that is set too.
+    let allow_js = flag("allowJs").or(flag("checkJs").filter(|on| *on));
+    let mut l = Lists { allow_js, files: own("files"), include: own("include"), exclude: own("exclude") };
+    if depth < 8 {
+        for base in extends_of(&json).into_iter().rev().filter_map(|s| resolve_extends(dir, s)).filter(|p| p.is_file()) {
+            if l.allow_js.is_some() && l.files.is_some() && l.include.is_some() && l.exclude.is_some() {
+                break;
+            }
+            let inherited = lists(&base, depth + 1);
+            l.allow_js = l.allow_js.or(inherited.allow_js);
+            l.files = l.files.or(inherited.files);
+            l.include = l.include.or(inherited.include);
+            l.exclude = l.exclude.or(inherited.exclude);
+        }
+    }
+    l
+}
+
+impl Roots {
+    pub fn load(tsconfig: &Path) -> Roots {
+        let dir = tsconfig.parent().unwrap_or(Path::new("."));
+        let l = lists(tsconfig, 0);
+        // TypeScript: with neither `files` nor `include`, everything under the tsconfig.
+        let include = l.include.or_else(|| l.files.is_none().then(|| vec![absolute(dir, "**/*")]));
+        let set = |patterns: Option<Vec<String>>| {
+            let mut b = globset::GlobSetBuilder::new();
+            for p in patterns? {
+                // A pattern is a file, or a directory with everything below it.
+                for g in [p.clone(), format!("{}/**/*", p.trim_end_matches('/'))] {
+                    if let Ok(g) = globset::GlobBuilder::new(&g).literal_separator(true).build() {
+                        b.add(g);
+                    }
+                }
+            }
+            b.build().ok()
+        };
+        Roots { allow_js: l.allow_js.unwrap_or(false), files: l.files.unwrap_or_default().iter().map(|f| f.replace("\\[", "[").replace("\\]", "]")).collect(), include: set(include), exclude: set(l.exclude) }
+    }
+
+    /// Whether `file` is one of the program's root files.
+    pub fn contains(&self, file: &Path) -> bool {
+        let f = file.to_string_lossy().replace('\\', "/");
+        if !self.allow_js && [".js", ".jsx", ".mjs", ".cjs"].iter().any(|e| f.ends_with(e)) {
+            return false;
+        }
+        self.files.contains(&f)
+            || (self.include.as_ref().is_some_and(|g| g.is_match(&f)) && !self.exclude.as_ref().is_some_and(|g| g.is_match(&f)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

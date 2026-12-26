@@ -2278,3 +2278,86 @@ fn the_install_hint_leaves_out_workspace_packages() {
     assert!(err.contains("1 import of 1 declared package doesn't resolve because it isn't installed (dayjs)"), "{err}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// `check` and `graph` on a copy of the ambient fixture: the unresolvable
+/// specifiers, the `no-circular` and `not-to-dev-dep` hits, and where each
+/// import of src/main.ts goes, as (specifier, module, types).
+type AmbientRun = (Vec<String>, usize, Vec<(String, String, Vec<String>)>);
+
+fn ambient_run(dir: &std::path::Path, cache: bool) -> AmbientRun {
+    let run = |args: &[&str]| {
+        let mut args = args.to_vec();
+        if cache {
+            args.push("--cache");
+        }
+        let out = Command::new(env!("CARGO_BIN_EXE_detangle")).args(&args).current_dir(dir).env("NO_COLOR", "1").output().unwrap();
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    let check = run(&["check", "-f", "json"]);
+    let hits = check.as_array().unwrap();
+    let mut unresolvable: Vec<String> =
+        hits.iter().filter(|x| x["rule"] == "not-to-unresolvable").map(|x| x["to"].as_str().unwrap().to_string()).collect();
+    unresolvable.sort();
+    let other = hits.iter().filter(|x| x["rule"] == "no-circular" || x["rule"] == "not-to-dev-dep").count();
+    let graph = run(&["graph", "-f", "json", "--externals"]);
+    let main = graph["modules"].as_array().unwrap().iter().find(|m| m["id"] == "src/main.ts").unwrap().clone();
+    let deps = main["dependencies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| {
+            let types = d["types"].as_array().unwrap().iter().map(|t| t.as_str().unwrap().to_string()).collect();
+            (d["specifier"].as_str().unwrap().to_string(), d["module"].as_str().unwrap().to_string(), types)
+        })
+        .collect();
+    (unresolvable, other, deps)
+}
+
+#[test]
+fn ambient_module_declarations_resolve_imports() {
+    let dir = std::env::temp_dir().join(format!("detangle-ambient-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    copy_dir(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ambient"), &dir);
+    let (unresolvable, other, deps) = ambient_run(&dir, false);
+    // Still reported: a misspelt name, a name only augmented (the file is a
+    // module), a declaration in a package file nothing references, a file
+    // that only a `*.svg` declaration matches, and a missing relative file.
+    // And "host-api" twice: src/plain.js isn't in the tsconfig's program, and
+    // app/src/index.ts is in the program of app/tsconfig.json, which doesn't
+    // name the declaring file.
+    assert_eq!(unresolvable, ["./missing.svg", "assets/missing.svg", "augmented", "host-api", "host-api", "host-apy", "virtual-hidden:x"]);
+    // The declaration's own import of src/main.ts makes no cycle, and the
+    // dev dependency that declares a virtual module isn't a runtime import.
+    assert_eq!(other, 0);
+    let target = |spec: &str| deps.iter().find(|d| d.0 == spec).map(|d| (d.1.as_str(), d.2.iter().map(String::as_str).collect::<Vec<_>>())).unwrap();
+    // One dependency per target: "~icons/mdi/home" and "virtual:other" are
+    // behind the first, with "host-api".
+    assert_eq!(target("host-api"), ("types/host.d.ts", vec!["local", "ambient"]));
+    assert_eq!(target("virtual:pages/a"), ("types/pages.d.ts", vec!["local", "ambient"]));
+    // Declared in an installed package, reached through `/// <reference types>`
+    // (and from there `/// <reference path>`): a use of that package.
+    assert_eq!(target("virtual:pwa-register"), ("pwa-plugin", vec!["npm-dev", "ambient"]));
+
+    // The same from a warm parse cache, which keeps each file's declarations.
+    let cold = ambient_run(&dir, true);
+    assert!(dir.join("node_modules/.cache/detangle/parse-cache.bin").is_file());
+    assert_eq!(ambient_run(&dir, true), cold);
+    assert_eq!(cold, (unresolvable.clone(), other, deps));
+
+    // Without the reference the package's declarations aren't in view, and
+    // its modules fall to "virtual:*", as "virtual:pages/a" does without
+    // its own pattern.
+    std::fs::write(dir.join("types/pages.d.ts"), "export {};\n").unwrap();
+    std::fs::remove_file(dir.join("types/env.d.ts")).unwrap();
+    let (still, _, deps) = ambient_run(&dir, true);
+    assert_eq!(still, unresolvable);
+    assert!(deps.iter().all(|d| d.1 != "pwa-plugin" && d.1 != "types/pages.d.ts"), "{deps:?}");
+    // With the patterns gone, each import they answered is reported again.
+    std::fs::write(dir.join("types/host.d.ts"), "declare module \"host-api\";\n").unwrap();
+    let (unresolvable, _, _) = ambient_run(&dir, true);
+    assert_eq!(
+        unresolvable,
+        ["./missing.svg", "assets/missing.svg", "augmented", "host-api", "host-api", "host-apy", "virtual-hidden:x", "virtual:other", "virtual:pages/a", "virtual:pwa-info", "virtual:pwa-register", "~icons/mdi/home"]
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}

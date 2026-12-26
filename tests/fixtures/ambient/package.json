@@ -1,0 +1,7 @@
+{
+  "name": "ambient-fixture",
+  "private": true,
+  "devDependencies": {
+    "pwa-plugin": "1.0.0"
+  }
+}
