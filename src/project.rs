@@ -270,6 +270,7 @@ impl Project {
         if let Some(e) = &graph.problem {
             bail!("{e}");
         }
+        graph.share(self.session.workspaces());
         graph.assign_groups(&self.groups, self.cfg.options.group_match == config::GroupMatch::Deepest);
         timing("graph", t);
         let t = std::time::Instant::now();

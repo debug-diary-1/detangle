@@ -483,6 +483,12 @@ impl Session {
         self.resolver.notes()
     }
 
+    /// The project's workspace packages as the scan read them, for what
+    /// else asks about them (`Graph::share`).
+    pub(crate) fn workspaces(&self) -> Arc<crate::workspaces::Workspaces> {
+        self.resolver.workspaces.clone()
+    }
+
     /// Why the scanned imports can't be trusted, if they can't: an alias
     /// regex failed while matching, so imports may have missed their alias.
     /// The next `update`, or `overlay` that changes a file, resolves every
@@ -1028,7 +1034,7 @@ struct Resolvers {
     /// `paths` and `baseUrl` (`None` when they set neither).
     unlisted: Mutex<HashMap<PathBuf, Option<Arc<Unlisted>>>>,
     /// The project's workspace packages, for when nothing is installed.
-    workspaces: crate::workspaces::Workspaces,
+    workspaces: Arc<crate::workspaces::Workspaces>,
     /// What the retries of a failed import ask the disk, each asked once.
     disk: Disk,
     /// Declaration files that aren't scanned, by path: those of installed

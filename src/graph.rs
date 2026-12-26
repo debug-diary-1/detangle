@@ -112,6 +112,9 @@ pub struct Graph {
     pub group_roots: Vec<String>,
     /// Group graphs only: the module-graph edges behind each edge.
     pub members: Vec<Vec<usize>>,
+    /// The project's workspace packages, for the notes on what isn't
+    /// installed or built: the scan's, when it shared them (`share`).
+    workspaces: std::sync::Arc<crate::workspaces::Workspaces>,
 }
 
 /// Scratch space for `path_where`, reused across searches.
@@ -148,6 +151,7 @@ impl Graph {
             groups: None,
             group_roots: vec![],
             members: vec![],
+            workspaces: Default::default(),
         };
         for f in files {
             let id = g.rel(&f.path);
@@ -242,6 +246,12 @@ impl Graph {
         g
     }
 
+    /// Takes the workspace packages the scan read (`Session::workspaces`),
+    /// so that the notes don't read every lockfile and package.json again.
+    pub(crate) fn share(&mut self, workspaces: std::sync::Arc<crate::workspaces::Workspaces>) {
+        self.workspaces = workspaces;
+    }
+
     /// Builds adjacency lists and finds cycles once modules and edges are set.
     fn link(&mut self) {
         self.out = vec![vec![]; self.modules.len()];
@@ -275,6 +285,7 @@ impl Graph {
             groups: None,
             group_roots: vec![],
             members: vec![],
+            workspaces: Default::default(),
         };
         self.group_of = vec![None; self.modules.len()];
         if !defs.is_empty() {
@@ -351,7 +362,7 @@ impl Graph {
             return out;
         }
         let mut pkgs = PackageJsons::default();
-        let workspaces = crate::workspaces::Workspaces::default();
+        let workspaces = &self.workspaces;
         let mut installed: HashMap<(PathBuf, String), bool> = HashMap::default();
         for e in &self.edges {
             let spec = &*e.specifier;
@@ -401,7 +412,7 @@ impl Graph {
             if self.modules[e.to].kind != ModuleKind::Unresolved {
                 continue;
             }
-            let look = look.get_or_insert_with(|| Unbuilt::new(&self.root));
+            let look = look.get_or_insert_with(|| Unbuilt::new(&self.root, self.workspaces.clone()));
             let file = look.root.join(&self.modules[e.from].id);
             if let Some(missing) = look.output(&file, &e.specifier) {
                 *found.entry(missing).or_insert(0) += 1;
@@ -435,6 +446,7 @@ impl Graph {
                 groups: None,
                 group_roots: vec![],
                 members: vec![],
+                workspaces: Default::default(),
             }),
         }
     }
@@ -478,6 +490,7 @@ impl Graph {
                 groups: None,
                 group_roots: vec![],
                 members: vec![],
+                workspaces: Default::default(),
             };
             for (m, module) in self.modules.iter().enumerate() {
                 if module.kind != ModuleKind::Local {
@@ -958,7 +971,7 @@ struct Unbuilt {
     exported: HashMap<(PathBuf, String), Option<String>>,
     /// Package directory → its entry points that aren't there.
     gone: HashMap<PathBuf, std::rc::Rc<Vec<GoneEntry>>>,
-    workspaces: crate::workspaces::Workspaces,
+    workspaces: std::sync::Arc<crate::workspaces::Workspaces>,
     /// Folders whose missing files are not this project's build output:
     /// what a fixture, a template or an example would generate for itself
     /// (`test/fixtures/app/.next/`).
@@ -969,11 +982,11 @@ impl Unbuilt {
     /// What a relative import can name without its extension.
     const EXTENSIONS: [&'static str; 9] = ["", ".ts", ".tsx", ".d.ts", ".js", ".jsx", ".mjs", ".cjs", ".json"];
 
-    fn new(root: &Path) -> Self {
+    fn new(root: &Path, workspaces: std::sync::Arc<crate::workspaces::Workspaces>) -> Self {
         let root = dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
         let top = root.ancestors().find(|d| d.join(".git").exists()).unwrap_or(&root).to_path_buf();
         let elsewhere = regex::Regex::new(r"(^|/)(__)?(tests?|testing|e2e|fixtures?|mocks?|examples?|stories|templates?)(__)?/").ok();
-        Unbuilt { root, top, ignores: HashMap::default(), packages: HashMap::default(), own: HashMap::default(), exported: HashMap::default(), gone: HashMap::default(), workspaces: Default::default(), elsewhere }
+        Unbuilt { root, top, ignores: HashMap::default(), packages: HashMap::default(), own: HashMap::default(), exported: HashMap::default(), gone: HashMap::default(), workspaces, elsewhere }
     }
 
     /// `rel` from `base`, without touching the disk; `None` outside the root.

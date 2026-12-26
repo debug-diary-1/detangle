@@ -21,7 +21,7 @@
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 /// The workspace roots found so far. Everything is read on first use, so a
 /// project whose imports all resolve never pays for it.
@@ -29,8 +29,11 @@ use std::sync::{Arc, RwLock};
 pub struct Workspaces {
     /// The workspace roots at or above a directory, nearest first.
     above: RwLock<HashMap<PathBuf, Arc<Vec<Arc<Root>>>>>,
-    /// Whether a directory is a workspace root, and its links if so.
-    roots: RwLock<HashMap<PathBuf, Option<Arc<Root>>>>,
+    /// Whether a directory is a workspace root, and its links if so. Each
+    /// is read by one thread, while any other that asks waits for it.
+    roots: RwLock<HashMap<PathBuf, Arc<Once>>>,
+    /// Whether the directory a link points at is there.
+    there: RwLock<HashMap<PathBuf, bool>>,
     /// The package a directory's files can import by its own name: the name
     /// and directory of the nearest package.json, if it has `exports`.
     own: RwLock<HashMap<PathBuf, Option<(String, PathBuf)>>>,
@@ -41,6 +44,9 @@ pub struct Workspaces {
 /// The packages a package.json declares, each with whether its version is
 /// one that comes from the registry.
 type Declared = HashMap<String, bool>;
+
+/// A directory's workspace root, once read: `None` when it isn't one.
+type Once = OnceLock<Option<Arc<Root>>>;
 
 /// By the directory whose `node_modules` holds the link: package name → the
 /// package's directory.
@@ -75,10 +81,19 @@ impl Workspaces {
         // A link to a directory that isn't there is no package to Node,
         // which goes on up; when no link further up has one, the nearest
         // stands: the import fails until its directory is made.
-        if nearest.is_dir() {
+        if self.is_dir(nearest) {
             return Some((nearest.clone(), false));
         }
-        Some(links.find(|target| target.is_dir()).map_or((nearest.clone(), false), |further| (further.clone(), true)))
+        Some(links.find(|target| self.is_dir(target)).map_or((nearest.clone(), false), |further| (further.clone(), true)))
+    }
+
+    /// Whether `target`, where a link points, is a directory: asked of the
+    /// disk once, as every import of the package asks it.
+    fn is_dir(&self, target: &Path) -> bool {
+        if let Some(there) = self.there.read().unwrap().get(target) {
+            return *there;
+        }
+        *self.there.write().unwrap().entry(target.to_path_buf()).or_insert_with(|| target.is_dir())
     }
 
     /// The directory of the package `from` is a file of, when `pkg` is that
@@ -140,11 +155,9 @@ impl Workspaces {
     }
 
     fn root(&self, dir: &Path) -> Option<Arc<Root>> {
-        if let Some(r) = self.roots.read().unwrap().get(dir) {
-            return r.clone();
-        }
-        let r = Root::load(dir).map(Arc::new);
-        self.roots.write().unwrap().entry(dir.to_path_buf()).or_insert(r).clone()
+        let known = self.roots.read().unwrap().get(dir).cloned();
+        let root = known.unwrap_or_else(|| self.roots.write().unwrap().entry(dir.to_path_buf()).or_default().clone());
+        root.get_or_init(|| Root::load(dir).map(Arc::new)).clone()
     }
 }
 
@@ -464,6 +477,28 @@ pub(crate) fn normalize(p: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a `Workspaces` read stays as read: the scan makes a new one with
+    /// each resolver, which is when a directory that came later is seen.
+    #[test]
+    fn a_link_is_followed_as_the_disk_was_when_first_asked() {
+        let dir = std::env::temp_dir().join(format!("detangle-workspace-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let write = |rel: &str, body: &str| {
+            std::fs::create_dir_all(dir.join(rel).parent().unwrap()).unwrap();
+            std::fs::write(dir.join(rel), body).unwrap();
+        };
+        // The app's own link points at a directory a build makes; the root's at one that is there.
+        write("pnpm-lock.yaml", "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      lib:\n        specifier: workspace:*\n        version: link:packages/lib\n\n  packages/app:\n    dependencies:\n      lib:\n        specifier: workspace:*\n        version: link:../built\n");
+        write("packages/lib/package.json", r#"{ "name": "lib" }"#);
+        let from = dir.join("packages/app/src/a.ts");
+        let old = Workspaces::default();
+        assert_eq!(old.link(&from, "lib"), Some((dir.join("packages/lib"), true)));
+        write("packages/built/package.json", r#"{ "name": "lib" }"#);
+        assert_eq!(old.link(&from, "lib"), Some((dir.join("packages/lib"), true)));
+        assert_eq!(Workspaces::default().link(&from, "lib"), Some((dir.join("packages/built"), false)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn pnpm_lockfile_links() {
