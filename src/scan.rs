@@ -1074,6 +1074,18 @@ struct Disk {
     manifests: RwLock<HashMap<PathBuf, Option<Arc<Manifest>>>>,
     /// The nearest tsconfig.json at or above a directory.
     tsconfigs: RwLock<HashMap<PathBuf, Option<Arc<Nearest>>>>,
+    /// What a directory lists besides its source files.
+    listed: RwLock<HashMap<PathBuf, Arc<Listed>>>,
+}
+
+/// The files of a directory that say what TypeScript has there, whatever
+/// git ignores: read once, as the programs and their declarations each ask.
+#[derive(Default)]
+struct Listed {
+    /// `tsconfig*.json`, sorted.
+    tsconfigs: Vec<PathBuf>,
+    /// The declaration files a wildcard matches: none that is hidden.
+    declarations: Vec<PathBuf>,
 }
 
 /// The nearest tsconfig.json above the directories that share it.
@@ -1092,6 +1104,26 @@ struct Manifest {
 }
 
 impl Disk {
+    fn listed(&self, dir: &Path) -> Arc<Listed> {
+        if let Some(listed) = self.listed.read().unwrap().get(dir) {
+            return listed.clone();
+        }
+        let mut listed = Listed::default();
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if name.starts_with("tsconfig") && name.ends_with(".json") {
+                listed.tsconfigs.push(entry.path());
+            }
+            // As for TypeScript, a wildcard doesn't match a hidden file.
+            if !name.starts_with('.') && name.contains(".d.") && is_declaration(Path::new(name)) {
+                listed.declarations.push(entry.path());
+            }
+        }
+        listed.tsconfigs.sort();
+        self.listed.write().unwrap().entry(dir.to_path_buf()).or_insert(Arc::new(listed)).clone()
+    }
+
     /// The nearest package.json at or above `dir` that is a file, as far up
     /// as `root`.
     fn manifest_above(&self, dir: &Path, root: &Path) -> Option<Arc<Manifest>> {
@@ -1357,14 +1389,7 @@ impl Resolvers {
         if let Some(programs) = self.programs.lock().unwrap().get(dir) {
             return programs.clone();
         }
-        let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("tsconfig") && n.ends_with(".json")))
-            .collect();
-        found.sort();
+        let mut found: Vec<PathBuf> = self.disk.listed(dir).tsconfigs.clone();
         let mut programs = vec![];
         while programs.len() < found.len().min(64) {
             let tsconfig = found[programs.len()].clone();
@@ -1626,11 +1651,19 @@ impl Resolvers {
     /// which aren't scanned themselves, found once.
     fn unscanned_declarations(&self, scanned: &Reached) -> &[PathBuf] {
         self.unscanned.get_or_init(|| {
-            let dirs = scanned.dirs().iter().filter(|d| d.starts_with(&self.root));
-            let entries = dirs.flat_map(|d| std::fs::read_dir(d).into_iter().flatten().flatten());
-            // As for TypeScript, a wildcard doesn't match a hidden file.
-            let visible = entries.filter(|e| e.file_name().to_str().is_some_and(|n| !n.starts_with('.') && n.contains(".d.")));
-            visible.map(|e| e.path()).filter(|p| is_declaration(p) && scanned.position(p).is_none()).collect()
+            let dirs: Vec<&Path> = scanned.dirs().iter().copied().filter(|d| d.starts_with(&self.root)).collect();
+            // Every directory is read, side by side: on threads of this
+            // list's own, as the pool's wait here for it.
+            let threads = rayon::current_num_threads().min(dirs.len() / 256).max(1);
+            let mut parts = dirs.chunks(dirs.len().div_ceil(threads).max(1));
+            let read = |part: &[&Path]| part.iter().for_each(|d| drop(self.disk.listed(d)));
+            let first = parts.next().unwrap_or_default();
+            std::thread::scope(|s| {
+                parts.for_each(|part| drop(s.spawn(move || read(part))));
+                read(first);
+            });
+            let listed = dirs.iter().map(|d| self.disk.listed(d));
+            listed.flat_map(|l| l.declarations.iter().filter(|p| scanned.position(p).is_none()).cloned().collect::<Vec<_>>()).collect()
         })
     }
 
@@ -4443,6 +4476,16 @@ export const f = (x) => [module.require("./g"), process.getBuiltinModule("fs"), 
         assert_eq!(manifest(&old, a.parent().unwrap()), Some((t.path("packages/a"), None)));
         assert_eq!(manifest(&old, b.parent().unwrap()), Some((t.0.clone(), Some("root".into()))));
         assert_eq!(manifest(&old, t.0.parent().unwrap()), None);
+        // What a directory lists for TypeScript: its tsconfigs, in order, and the declarations in view.
+        for (path, text) in [("tsconfig.json", "{}"), ("tsconfig.build.json", "{}"), ("env.d.ts", ""), (".hidden.d.ts", ""), ("x.d.css", ""), ("y.ts", "")] {
+            t.write(&format!("packages/a/{path}"), text);
+        }
+        let listed = |r: &Resolvers| (r.disk.listed(&t.path("packages/a")).tsconfigs.clone(), r.disk.listed(&t.path("packages/a")).declarations.clone());
+        let before = (vec![t.path("packages/a/tsconfig.build.json"), t.path("packages/a/tsconfig.json")], vec![t.path("packages/a/env.d.ts")]);
+        assert_eq!(listed(&old), before);
+        assert!(old.disk.listed(&t.path("packages/none")).tsconfigs.is_empty());
+        t.write("packages/a/tsconfig.app.json", "{}");
+        t.write("packages/a/more.d.mts", "");
         // An install, and a package.json for b.
         t.write("node_modules/pkg/index.js", "");
         t.write("packages/a/node_modules/pkg/index.js", "");
@@ -4456,6 +4499,11 @@ export const f = (x) => [module.require("./g"), process.getBuiltinModule("fs"), 
         assert_eq!(new.installed_dir(&b, "pkg"), Some(t.path("node_modules/pkg")));
         assert!(new.has_entry(&a, "other") && !new.has_entry(&b, "other") && new.installed_dir(&b, "other").is_none());
         assert_eq!(manifest(&new, b.parent().unwrap()), Some((t.path("packages/b"), Some("b".into()))));
+        assert_eq!(listed(&old), before);
+        let (tsconfigs, mut declarations) = listed(&new);
+        declarations.sort();
+        assert_eq!(tsconfigs, ["tsconfig.app.json", "tsconfig.build.json", "tsconfig.json"].map(|n| t.path("packages/a").join(n)));
+        assert_eq!(declarations, [t.path("packages/a/env.d.ts"), t.path("packages/a/more.d.mts")]);
     }
 
     /// A `declare module` that comes or goes changes how other files'
