@@ -3027,3 +3027,23 @@ fn custom_conditions_come_from_every_tsconfig_that_names_the_file() {
     // No tsconfig names the file: the entry without the condition, which isn't built.
     assert_eq!(targets_of(&dir, "scripts/build.js"), resolved(&[("lib", "unresolvable")]));
 }
+
+/// A `package.json` that isn't strict JSON (comments, a trailing comma)
+/// doesn't stop the relative imports of the files beside it: TypeScript
+/// reads it leniently. A file that isn't there is still reported.
+#[test]
+fn relative_imports_beside_a_package_json_with_comments_resolve() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/manifest-comments");
+    assert_eq!(
+        targets_of(&dir, "src/public_api.ts"),
+        resolved(&[
+            ("./lib/service", "src/lib/service.ts"),
+            ("./lib/component.js", "src/lib/component.ts"),
+            ("./dir", "src/dir/index.ts"),
+            ("./lib/gone", "unresolvable"),
+        ])
+    );
+    // A directory with such a `package.json` of its own: TypeScript takes its
+    // `main`, which isn't read here, and the index beside it isn't guessed.
+    assert_eq!(targets_of(&dir, "src/inner.ts"), resolved(&[("./pkg", "unresolvable"), ("./pkg/entry", "src/pkg/entry.ts")]));
+}

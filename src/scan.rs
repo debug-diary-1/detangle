@@ -1712,8 +1712,31 @@ fn resolve(resolver: &Resolvers, from: &Path, spec: &str, fallback: Option<&Fall
                 Err(_) => Some(Target::Unresolved),
             }
         }
+        Err(ResolveError::Json(_)) if spec.starts_with('.') => Some(resolve_past_manifest(resolver, from, spec).unwrap_or(Target::Unresolved)),
         Err(_) => Some(resolve_own_output(resolver, from, spec).unwrap_or(Target::Unresolved)),
     }
+}
+
+/// A relative import whose lookup stops at a `package.json` that isn't
+/// strict JSON (comments, a trailing comma). TypeScript reads that file
+/// leniently and takes the import's file all the same, so the file is
+/// looked for here as the resolver would: the source a `.js` stands for,
+/// the path as written, with each extension, then as a directory's index.
+/// A directory with a `package.json` of its own is left alone: its entry
+/// is for that file to say.
+fn resolve_past_manifest(resolver: &Resolvers, from: &Path, spec: &str) -> Option<Target> {
+    let options = resolver.plain.options();
+    let base = crate::workspaces::normalize(&from.parent()?.join(spec));
+    let name = base.to_str()?;
+    let with = |stem: &str, ext: &str| Some(PathBuf::from(format!("{stem}{ext}"))).filter(|p| p.is_file());
+    let file = |name: &str| match options.extension_alias.iter().find(|(ext, _)| name.ends_with(ext.as_str())) {
+        Some((ext, sources)) => sources.iter().find_map(|source| with(&name[..name.len() - ext.len()], source)),
+        None => with(name, "").or_else(|| options.extensions.iter().find_map(|ext| with(name, ext))),
+    };
+    let index = || if base.join("package.json").exists() { None } else { options.main_files.iter().find_map(|main| options.extensions.iter().find_map(|ext| with(&format!("{name}/{main}"), ext))) };
+    let found = if spec.ends_with('/') { index() } else { file(name).or_else(index) };
+    let found = found?;
+    Some(classify(&if options.symlinks { dunce::canonicalize(&found).unwrap_or(found) } else { found }, spec))
 }
 
 /// A package's import of itself by name, or through its `imports`, whose
