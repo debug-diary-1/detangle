@@ -1520,6 +1520,10 @@ impl DirMemo {
         if let Some(t) = self.unlisted_targets.get(spec) {
             return t.clone();
         }
+        // Nothing says a listed file reaches this one, so a link that an
+        // install is yet to make isn't followed (`through_link`): the name
+        // may as well be a package the file gets from node_modules after
+        // it. The programs that do hold the file follow the link.
         let found = unlisted.options.candidates(spec, false).iter().find_map(|c| resolver.plain.resolve_file(from, &c.to_string_lossy()).ok().filter(|res| !added_json(c, res.path())));
         let t = found.map(|res| classify(res.path(), spec));
         self.unlisted_targets.insert(spec.to_string(), t.clone());
@@ -1550,7 +1554,7 @@ impl DirMemo {
                 Some(t) => t.clone(),
                 None => {
                     let requests = projects[index].requests(spec, false);
-                    let found = requests.iter().find_map(|c| resolver.plain.resolve_file(from, c).ok().filter(|res| !added_json(Path::new(c), res.path())));
+                    let found = requests.iter().find_map(|c| resolve_named(resolver, from, c));
                     let t = found.map(|res| classify(res.path(), spec));
                     let conditions = if package && t.is_none() { resolver.conditions_of(&projects[index].tsconfig) } else { None };
                     let t = t.or_else(|| resolve_with_conditions(resolver, from, spec, conditions.as_deref()?));
@@ -1564,6 +1568,40 @@ impl DirMemo {
         }
         None
     }
+}
+
+/// The file that `name`, a path a tsconfig's `paths` or `baseUrl` gives for
+/// an import in `from`, is: as written, else through a workspace link that
+/// an install is yet to make (`through_link`).
+fn resolve_named(resolver: &Resolvers, from: &Path, name: &str) -> Option<Resolution> {
+    let found = |name: &str| resolver.plain.resolve_file(from, name).ok().filter(|res| !added_json(Path::new(name), res.path()));
+    found(name).or_else(|| found(&through_link(resolver, name)?))
+}
+
+/// `name` with the `node_modules/<package>` on its way replaced by the
+/// directory of the project's own workspace package that an install links
+/// there (`"vue": ["./node_modules/@acme/vendors/vue"]` in a fresh clone).
+/// `None` when something is there already, a link that points at nothing
+/// included, or when an install puts no such link in that `node_modules`.
+fn through_link(resolver: &Resolvers, name: &str) -> Option<String> {
+    let parts: Vec<Component> = Path::new(name).components().collect();
+    let at = parts.iter().rposition(|c| c.as_os_str() == "node_modules")?;
+    let scoped = parts.get(at + 1)?.as_os_str().to_str()?.starts_with('@');
+    let rest = at + if scoped { 3 } else { 2 };
+    let pkg = parts.get(at + 1..rest)?.iter().map(|c| c.as_os_str().to_str()).collect::<Option<Vec<_>>>()?.join("/");
+    // The folder as an install knows it, without the `..` of a target.
+    let mut holder = PathBuf::new();
+    for part in &parts[..at] {
+        match part {
+            Component::ParentDir => drop(holder.pop()),
+            part => holder.push(part),
+        }
+    }
+    if holder.join("node_modules").join(&pkg).symlink_metadata().is_ok() {
+        return None;
+    }
+    let dir = resolver.workspaces.linked_in(&holder, &pkg)?;
+    Some(source_request(&dir, &parts[rest..].iter().collect::<PathBuf>().to_string_lossy()))
 }
 
 /// TypeScript never adds `.json` to a name: `oxlint` isn't `oxlint.json`.
@@ -1733,7 +1771,9 @@ fn resolve(resolver: &Resolvers, from: &Path, spec: &str, fallback: Option<&Fall
     // A failed tsconfig's own `paths` and `baseUrl`, tried before packages
     // as TypeScript does.
     for c in fallback.map(|f| f.candidates(spec, false)).unwrap_or_default() {
-        if let Ok(res) = resolver.plain.resolve_file(from, &c.to_string_lossy()) {
+        let c = c.to_string_lossy();
+        let found = resolver.plain.resolve_file(from, &c).ok().or_else(|| resolver.plain.resolve_file(from, &through_link(resolver, &c)?).ok());
+        if let Some(res) = found {
             return Some(classify(res.path(), spec));
         }
     }
@@ -2396,6 +2436,8 @@ impl<'a> Programs<'a> {
             let mut below = below.components().peekable();
             while let Some(c) = below.next() {
                 match c {
+                    // Maybe a link that an install is yet to make.
+                    Component::Normal(name) if name == "node_modules" => return true,
                     Component::ParentDir => drop(dir.pop()),
                     Component::Normal(name) => {
                         let name = name.to_string_lossy().to_lowercase();
@@ -2414,10 +2456,7 @@ impl<'a> Programs<'a> {
         let target = |spec: &&'a str| {
             // As TypeScript itself: nothing here stands in for the resolver.
             let requests = project.requests(spec, true);
-            let found = requests
-                .iter()
-                .filter(|c| possible(c))
-                .find_map(|c| resolver.plain.resolve_file(&project.tsconfig, c).ok().filter(|res| !added_json(Path::new(c), res.path())))?;
+            let found = requests.iter().filter(|c| possible(c)).find_map(|c| resolve_named(resolver, &project.tsconfig, c))?;
             Some((*spec, classify(found.path(), spec)))
         };
         specs.iter().filter_map(target).collect()

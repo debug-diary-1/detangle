@@ -1,0 +1,4 @@
+{
+  "compilerOptions": { "paths": { "vue": ["../app/node_modules/@acme/vendors/vue"] } },
+  "include": ["src"]
+}

@@ -59,11 +59,7 @@ impl Workspaces {
     /// was passed over for it.
     pub fn link(&self, from: &Path, pkg: &str) -> Option<(PathBuf, bool)> {
         let dir = from.parent()?;
-        let cached = self.above.read().unwrap().get(dir).cloned();
-        let roots = cached.unwrap_or_else(|| {
-            let found: Vec<Arc<Root>> = dir.ancestors().filter_map(|d| self.root(d)).collect();
-            self.above.write().unwrap().entry(dir.to_path_buf()).or_insert(Arc::new(found)).clone()
-        });
+        let roots = self.above(dir);
         // Node looks in each ancestor's node_modules, nearest first.
         let mut links = roots
             .iter()
@@ -94,6 +90,21 @@ impl Workspaces {
             self.own.write().unwrap().entry(dir.to_path_buf()).or_insert(found).clone()
         });
         nearest.filter(|(name, _)| name == pkg).map(|(_, dir)| dir)
+    }
+
+    /// The directory that `dir/node_modules/pkg` is a link to once the
+    /// project is installed: only where an install puts the link in that
+    /// very `node_modules`.
+    pub fn linked_in(&self, dir: &Path, pkg: &str) -> Option<PathBuf> {
+        self.above(dir).iter().find_map(|r| r.links.get(dir)?.get(pkg)).cloned()
+    }
+
+    fn above(&self, dir: &Path) -> Arc<Vec<Arc<Root>>> {
+        let cached = self.above.read().unwrap().get(dir).cloned();
+        cached.unwrap_or_else(|| {
+            let found: Vec<Arc<Root>> = dir.ancestors().filter_map(|d| self.root(d)).collect();
+            self.above.write().unwrap().entry(dir.to_path_buf()).or_insert(Arc::new(found)).clone()
+        })
     }
 
     fn root(&self, dir: &Path) -> Option<Arc<Root>> {

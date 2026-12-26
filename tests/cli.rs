@@ -3091,3 +3091,35 @@ fn failed_imports_try_the_programs_that_hold_the_file() {
     ];
     assert_eq!(unresolvable(fixture), expected);
 }
+
+/// A `paths` target that goes through `node_modules/<package>` (an alias to
+/// a vendored copy in another workspace package) resolves before an install
+/// through the link the install makes there, and only there.
+#[test]
+fn paths_targets_follow_a_workspace_link_before_an_install() {
+    let fixture = "tests/fixtures/tsconfig-paths-workspace-link";
+    let (out, _) = detangle(&["graph", fixture, "-f", "json"]);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let modules = v["modules"].as_array().unwrap();
+    let target = |id: &str, spec: &str| {
+        let module = modules.iter().find(|m| m["id"] == id).unwrap();
+        let dep = module["dependencies"].as_array().unwrap().iter().find(|d| d["specifier"] == spec).unwrap();
+        dep["module"].as_str().unwrap().to_string()
+    };
+    assert_eq!(target("packages/app/src/main.ts", "vue"), "packages/vendors/vue.d.ts");
+    // The same link, named from another package's tsconfig.
+    assert_eq!(target("packages/tool/src/tool.ts", "vue"), "packages/vendors/vue.d.ts");
+    // Still reported: a file the tsconfig doesn't name (it excludes the
+    // test, and reads no component), where the name may as well be a
+    // package from node_modules; a file the package doesn't have; and a
+    // package that an install doesn't link into that node_modules (not a
+    // dependency there).
+    let s = |from: &str, to: &str| (from.to_string(), to.to_string());
+    let expected = [
+        s("packages/app/src/App.spec.ts", "vue"),
+        s("packages/app/src/App.vue", "vue"),
+        s("packages/app/src/main.ts", "gone"),
+        s("packages/app/src/main.ts", "other"),
+    ];
+    assert_eq!(unresolvable(fixture), expected);
+}
