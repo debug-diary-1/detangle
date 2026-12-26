@@ -58,7 +58,9 @@ name = "not-to-dev-dep"
 severity = "error"
 comment = "Production code must not depend on devDependencies (type-only imports are fine)."
 from = { path = '^(src|lib|app|packages/[^/]+/src)/', path_not = '\.(spec|test|stories)\.[cm]?[jt]sx?$|(^|/)__(tests|mocks)__/' }
-to = { dependency_types = ["npm-dev"], type_only = false }
+# A package that is also a dependency, peer dependency or optional dependency is
+# installed for whoever uses this code, so it is not development-only.
+to = { dependency_types = ["npm-dev"], dependency_types_not = ["npm", "npm-peer", "npm-optional"], type_only = false }
 
 [[forbidden]]
 name = "not-to-test"

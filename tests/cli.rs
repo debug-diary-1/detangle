@@ -1927,6 +1927,35 @@ fn test_support_code_may_import_test_files() {
     assert_eq!(reported, production);
     assert!(v.as_array().unwrap().iter().all(|x| x["rule"] != "not-to-unresolvable"), "{v:#}");
 }
+#[test]
+fn a_peer_dependency_also_installed_for_development_is_not_a_dev_dep() {
+    // A library lists what its users must bring under peerDependencies and
+    // repeats it under devDependencies so its own checkout can build: the
+    // import is a peer dependency, and `not-to-dev-dep` is about packages
+    // that are development-only.
+    let dir = std::env::temp_dir().join(format!("detangle-peer-and-dev-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let write = |path: &str, text: &str| {
+        let f = dir.join(path);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, text).unwrap();
+    };
+    write(
+        "package.json",
+        r#"{"name":"lib","peerDependencies":{"react":"*","sass":"*"},"peerDependenciesMeta":{"sass":{"optional":true}},"devDependencies":{"react":"*","sass":"*","vitest":"*"}}"#,
+    );
+    for pkg in ["react", "sass", "vitest"] {
+        write(&format!("node_modules/{pkg}/package.json"), &format!(r#"{{"name":"{pkg}","version":"1.0.0","main":"index.js"}}"#));
+        write(&format!("node_modules/{pkg}/index.js"), "module.exports = {};\n");
+    }
+    write("src/index.ts", "import react from 'react';\nimport sass from 'sass';\nimport vitest from 'vitest';\nexport const used = [react, sass, vitest];\n");
+    let out = Command::new(env!("CARGO_BIN_EXE_detangle")).args(["check", "-f", "json"]).current_dir(&dir).env("NO_COLOR", "1").output().unwrap();
+    let v: serde_json::Value = serde_json::from_str(&String::from_utf8(out.stdout).unwrap()).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    let reported: Vec<&str> = v.as_array().unwrap().iter().filter(|x| x["rule"] == "not-to-dev-dep").map(|x| x["to"].as_str().unwrap()).collect();
+    assert_eq!(reported, ["vitest"], "{v:#}");
+}
+
 /// A project in a temporary directory for `init --infer`.
 fn infer_project(name: &str, files: &[(String, String)]) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("detangle-infer-{name}-{}", std::process::id()));
