@@ -1849,3 +1849,54 @@ fn an_npm_alias_is_a_declared_dependency() {
         .collect();
     assert_eq!(deps, [("slash", vec!["npm"]), ("@scope/ui", vec!["npm-dev"])]);
 }
+
+#[test]
+fn test_support_code_may_import_test_files() {
+    // `not-to-test` is about production code. Stories, test utilities,
+    // integration tests, runner setup files and `__test__` / `testing`
+    // folders are test code too, each as found in a real project.
+    let dir = std::env::temp_dir().join(format!("detangle-test-support-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let write = |path: &str, text: &str| {
+        let f = dir.join(path);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, text).unwrap();
+    };
+    write("package.json", r#"{"name":"r","private":true}"#);
+    write("src/__tests__/mocks.ts", "export const mock = 1;\n");
+    let support = [
+        "src/Table.stories.ts",
+        "src/Mapper.test.utils.ts",
+        "src/Mapper.spec-utils.tsx",
+        "src/byId.integration-test.ts",
+        "src/lib/testUtils.ts",
+        "src/lib/test-utils.ts",
+        "src/logs/__test__/data.ts",
+        "packages/testing/src/setup.ts",
+        "src/skills/testing/index.ts",
+        "vitest.integration.setup.ts",
+        "scripts/vitest-global-setup.ts",
+    ];
+    // Production code, some of it named almost like the above.
+    let production = [
+        "scripts/extract.ts",
+        "src/app.ts",
+        "src/attestUtils.ts",
+        "src/contesting/index.ts",
+        "src/lib/protest.utils.ts",
+        "src/stories.ts",
+        "src/testing.ts",
+        "src/vitestlike.ts",
+    ];
+    for file in support.iter().chain(&production) {
+        let up = "../".repeat(file.matches('/').count());
+        write(file, &format!("import {{ mock }} from './{up}src/__tests__/mocks';\nexport const used = mock;\n"));
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_detangle")).args(["check", "-f", "json"]).current_dir(&dir).env("NO_COLOR", "1").output().unwrap();
+    let v: serde_json::Value = serde_json::from_str(&String::from_utf8(out.stdout).unwrap()).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    let mut reported: Vec<&str> = v.as_array().unwrap().iter().filter(|x| x["rule"] == "not-to-test").map(|x| x["from"].as_str().unwrap()).collect();
+    reported.sort();
+    assert_eq!(reported, production);
+    assert!(v.as_array().unwrap().iter().all(|x| x["rule"] != "not-to-unresolvable"), "{v:#}");
+}

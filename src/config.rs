@@ -64,7 +64,9 @@ to = { dependency_types = ["npm-dev"], type_only = false }
 name = "not-to-test"
 severity = "error"
 comment = "Production code should not import test files."
-from = { path_not = '\.(spec|test)\.[cm]?[jt]sx?$|(^|/)__(tests|mocks)__/|(^|/)(test|tests|e2e)/' }
+# Test code may: tests, stories, test utilities (`x.test.utils.ts`,
+# `testUtils.ts`), Vitest setup files, and test folders.
+from = { path_not = '(\.(spec|test|stories)|\.(spec|test)[.-]utils|\.integration-test|(^|/)test[-_.]?[uU]tils)\.[cm]?[jt]sx?$|(^|/)vitest[.-][^/]+$|(^|/)__(tests?|mocks)__/|(^|/)(test|tests|testing|e2e)/' }
 to = { path = '\.(spec|test)\.[cm]?[jt]sx?$|(^|/)__(tests|mocks)__/' }
 
 # Example — features must not reach into each other:
