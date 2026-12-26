@@ -460,6 +460,11 @@ impl Roots {
 
     /// Whether `file` is one of the program's root files.
     pub fn contains(&self, file: &Path) -> bool {
+        // Every file and pattern lies under one of these: most programs
+        // asked about a file are of another package, and are done here.
+        if !self.under.iter().any(|dir| file.starts_with(dir)) {
+            return false;
+        }
         let f = file.to_string_lossy().replace('\\', "/");
         if !self.allow_js && [".js", ".jsx", ".mjs", ".cjs"].iter().any(|e| f.ends_with(e)) {
             return false;

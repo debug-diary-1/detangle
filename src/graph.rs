@@ -937,6 +937,10 @@ impl PackageDeps {
     }
 }
 
+/// An entry point of a package that isn't there: its path, the first part
+/// of the path that is missing, and whether that part is a directory.
+type GoneEntry = (PathBuf, PathBuf, bool);
+
 /// Finds what an unresolvable import is missing, when that is build output
 /// (see `Graph::not_built`).
 struct Unbuilt {
@@ -949,6 +953,11 @@ struct Unbuilt {
     /// (directory, package) → the package's directory, when it is one of the
     /// project's own.
     own: HashMap<(PathBuf, String), Option<PathBuf>>,
+    /// (package directory, subpath) → what an import of it through the
+    /// package's `exports` is missing.
+    exported: HashMap<(PathBuf, String), Option<String>>,
+    /// Package directory → its entry points that aren't there.
+    gone: HashMap<PathBuf, std::rc::Rc<Vec<GoneEntry>>>,
     workspaces: crate::workspaces::Workspaces,
     /// Folders whose missing files are not this project's build output:
     /// what a fixture, a template or an example would generate for itself
@@ -964,7 +973,7 @@ impl Unbuilt {
         let root = dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
         let top = root.ancestors().find(|d| d.join(".git").exists()).unwrap_or(&root).to_path_buf();
         let elsewhere = regex::Regex::new(r"(^|/)(__)?(tests?|testing|e2e|fixtures?|mocks?|examples?|stories|templates?)(__)?/").ok();
-        Unbuilt { root, top, ignores: HashMap::default(), packages: HashMap::default(), own: HashMap::default(), workspaces: Default::default(), elsewhere }
+        Unbuilt { root, top, ignores: HashMap::default(), packages: HashMap::default(), own: HashMap::default(), exported: HashMap::default(), gone: HashMap::default(), workspaces: Default::default(), elsewhere }
     }
 
     /// `rel` from `base`, without touching the disk; `None` outside the root.
@@ -1141,11 +1150,24 @@ impl Unbuilt {
             let target = self.join(&home, subpath)?;
             return self.missing_file(&target);
         }
-        let entries = Self::entries(package, Some(subpath));
+        // The answer is the same for every import of that subpath.
+        let key = (home, subpath.to_string());
+        if let Some(known) = self.exported.get(&key) {
+            return known.clone();
+        }
+        let missing = self.missing_export(&key.0, subpath);
+        self.exported.insert(key, missing.clone());
+        missing
+    }
+
+    /// What an import of `subpath` of the package at `home` is missing, when
+    /// that is build output: the package has `exports`.
+    fn missing_export(&mut self, home: &Path, subpath: &str) -> Option<String> {
+        let entries = Self::entries(self.package(home)?, Some(subpath));
         // An entry written `.js` whose TypeScript source is there (under a
         // condition the import doesn't match) is not what is missing.
         let source_there = |e: &Path| e.to_str().is_some_and(|name| crate::tsconfig_fallback::substituted(name).iter().any(|source| Path::new(source).is_file()));
-        let gone: Vec<PathBuf> = entries.iter().filter_map(|e| self.join(&home, e)).filter(|e| !source_there(e) && self.absent(e).is_some()).collect();
+        let gone: Vec<PathBuf> = entries.iter().filter_map(|e| self.join(home, e)).filter(|e| !source_there(e) && self.absent(e).is_some()).collect();
         // Every entry that isn't there has to be build output: where an
         // entry point of the package is, or something a `.gitignore`
         // ignores. One that is neither (`./exports/*.ts` or `./icons/*.svg`
@@ -1185,11 +1207,20 @@ impl Unbuilt {
         }
         // An entry point of the package it is in.
         let home = absent.ancestors().skip(1).take_while(|d| d.starts_with(&self.root)).find(|d| d.join("package.json").is_file())?.to_path_buf();
-        let entries = Self::entries(self.package(&home)?, None);
-        for entry in entries.iter().filter_map(|e| self.join(&home, e)) {
-            match self.absent(&entry) {
-                Some((gone, true)) if dir && gone == absent => return Some(self.show(&absent, true)),
-                Some((_, false)) if named.contains(&entry) => return Some(self.show(&entry, false)),
+        let entries = match self.gone.get(&home) {
+            Some(known) => known.clone(),
+            None => {
+                let all = Self::entries(self.package(&home)?, None);
+                let gone = all.iter().filter_map(|e| self.join(&home, e)).filter_map(|entry| self.absent(&entry).map(|(gone, dir)| (entry, gone, dir)));
+                let gone = std::rc::Rc::new(gone.collect::<Vec<_>>());
+                self.gone.insert(home, gone.clone());
+                gone
+            }
+        };
+        for (entry, gone, gone_dir) in entries.iter() {
+            match gone_dir {
+                true if dir && *gone == absent => return Some(self.show(&absent, true)),
+                false if named.contains(entry) => return Some(self.show(entry, false)),
                 _ => {}
             }
         }

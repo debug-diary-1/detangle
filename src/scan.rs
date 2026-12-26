@@ -953,6 +953,12 @@ struct Resolvers {
     unscanned: OnceLock<Vec<PathBuf>>,
     /// The TypeScript programs to look for a file in at a directory.
     programs: Mutex<HashMap<PathBuf, Arc<Vec<Arc<TsProgram>>>>>,
+    /// The `exports` of the project's own packages, by directory.
+    exports: Mutex<HashMap<PathBuf, Option<Arc<serde_json::Value>>>>,
+    /// The file those `exports` name for an import (`exported_file`).
+    exported: Mutex<HashMap<Exported, Option<PathBuf>>>,
+    /// The `node_modules` directories at and above a directory, nearest first.
+    node_modules: Mutex<HashMap<PathBuf, Arc<Vec<PathBuf>>>>,
     /// The tsconfigs above a directory besides the nearest tsconfig.json,
     /// loaded when an import in it fails.
     projects: Projects,
@@ -973,6 +979,10 @@ struct TsProgram {
     /// turn, once looked up.
     referenced: OnceLock<Vec<Arc<TsProgram>>>,
 }
+
+/// An import of one of the project's own packages through its `exports`:
+/// the package's directory, the subpath, and the conditions.
+type Exported = (PathBuf, String, Vec<String>);
 
 /// What a program's `compilerOptions.types` and `typeRoots` bring into it.
 #[derive(Default)]
@@ -1140,6 +1150,29 @@ impl Resolvers {
             programs.push(Arc::new(TsProgram { tsconfig, roots, extras, types: OnceLock::new(), emit: OnceLock::new(), referenced: OnceLock::new() }));
         }
         self.programs.lock().unwrap().entry(dir.to_path_buf()).or_insert(Arc::new(programs)).clone()
+    }
+
+    /// The `exports` of the package.json in `dir`, one of the project's own
+    /// packages, read once: `None` when it has none.
+    fn exports_of(&self, dir: &Path) -> Option<Arc<serde_json::Value>> {
+        if let Some(known) = self.exports.lock().unwrap().get(dir) {
+            return known.clone();
+        }
+        let json = std::fs::read(dir.join("package.json")).ok().and_then(|text| serde_json::from_slice::<serde_json::Value>(&text).ok());
+        let exports = json.and_then(|mut package| package.get_mut("exports").map(serde_json::Value::take)).filter(|exports| !exports.is_null()).map(Arc::new);
+        self.exports.lock().unwrap().entry(dir.to_path_buf()).or_insert(exports).clone()
+    }
+
+    /// The `node_modules` directories at and above `dir`, nearest first:
+    /// each directory is looked at once.
+    fn node_modules_from(&self, dir: &Path) -> Arc<Vec<PathBuf>> {
+        if let Some(known) = self.node_modules.lock().unwrap().get(dir) {
+            return known.clone();
+        }
+        let here = Some(dir.join("node_modules")).filter(|modules| modules.is_dir());
+        let above = dir.parent().map(|parent| self.node_modules_from(parent));
+        let found = Arc::new(here.into_iter().chain(above.iter().flat_map(|dirs| dirs.iter().cloned())).collect::<Vec<_>>());
+        self.node_modules.lock().unwrap().entry(dir.to_path_buf()).or_insert(found).clone()
     }
 
     /// Where `program` writes its output, read once.
@@ -1375,6 +1408,9 @@ fn make_resolver(root: &Path, opts: &Options) -> Result<Resolvers> {
         conditions: Mutex::default(),
         unscanned: OnceLock::new(),
         programs: Mutex::default(),
+        exports: Mutex::default(),
+        exported: Mutex::default(),
+        node_modules: Mutex::default(),
         projects: Projects::default(),
     })
 }
@@ -1485,9 +1521,21 @@ struct DirMemo {
     /// project, and the programs that name it and have `references`.
     referencing_file: PathBuf,
     referencing: Vec<Arc<TsProgram>>,
-    /// The project's own packages that the directory's files import, by the
-    /// name imported: each one's directory (`None` for any other name).
+    /// The programs of each directory above that has any, nearest first,
+    /// once asked.
+    programs_above: Option<Vec<Arc<Vec<Arc<TsProgram>>>>>,
+    /// Whether that file is an ES module, once asked.
+    referencing_es_module: Option<bool>,
+    /// What the imports tried so resolved to, for those programs: by the
+    /// import, whether it is a `require`, an `import()`, in an ES module.
+    referenced_targets: rustc_hash::FxHashMap<(String, bool, bool, bool), Option<Target>>,
+    /// The project's own packages with `exports` that the directory's files
+    /// import, by the name imported: each one's directory (`None` for any
+    /// other name).
     own_packages: rustc_hash::FxHashMap<String, Option<PathBuf>>,
+    /// The `node_modules` directories above the directory, nearest first,
+    /// once asked.
+    node_modules: Option<Arc<Vec<PathBuf>>>,
     targets: rustc_hash::FxHashMap<String, Option<Target>>,
 }
 
@@ -1531,7 +1579,11 @@ impl DirMemo {
             self.governed_file.clear();
             self.project_targets.clear();
             self.referencing_file.clear();
+            self.referencing.clear();
+            self.referenced_targets.clear();
             self.own_packages.clear();
+            self.node_modules = None;
+            self.programs_above = None;
             self.targets.clear();
         }
     }
@@ -1563,24 +1615,54 @@ impl DirMemo {
         if !is_bare(spec) || spec.starts_with('#') || !followed(flags, is_javascript(from)) || resolver.is_builtin(spec) || resolver.aliases.rewrite(spec).is_some() {
             return None;
         }
-        if self.referencing_file != from {
-            self.referencing_file = from.to_path_buf();
-            let redirects = |p: &Arc<TsProgram>| !p.extras.references.is_empty() && resolver.emit_of(p).no_source_redirect != Some(true);
-            self.referencing = resolver.programs_of(from).into_iter().filter(redirects).collect();
-        }
-        if self.referencing.is_empty() {
-            return None;
-        }
+        // Most imports that fail are of npm packages that aren't installed:
+        // the package is looked up first, once for the directory.
         let pkg = package_name(spec);
         let package = match self.own_packages.get(pkg) {
             Some(known) => known.clone(),
             None => {
-                let found = own_package(resolver, from, pkg);
+                let node_modules = self.node_modules.get_or_insert_with(|| from.parent().map(|dir| resolver.node_modules_from(dir)).unwrap_or_default());
+                let found = own_package(resolver, from, pkg, node_modules).filter(|package| resolver.exports_of(package).is_some());
                 self.own_packages.insert(pkg.to_string(), found.clone());
                 found
             }
         }?;
-        referenced_source(resolver, from, spec, flags, &package, &self.referencing)
+        if self.referencing_file != from {
+            self.referencing_file = from.to_path_buf();
+            self.referencing_es_module = None;
+            // As `programs_of`: the programs of the nearest directory where
+            // one names the file, of which the ones that redirect are asked
+            // first, and the tsconfigs above are those of the directory.
+            let redirects = |p: &Arc<TsProgram>| !p.extras.references.is_empty() && resolver.emit_of(p).no_source_redirect != Some(true);
+            let above = self.programs_above.get_or_insert_with(|| {
+                let dirs = from.ancestors().skip(1).take_while(|d| d.starts_with(&resolver.root));
+                dirs.map(|dir| resolver.programs_in(dir)).filter(|programs| !programs.is_empty()).collect()
+            });
+            let mut programs: Vec<Arc<TsProgram>> = vec![];
+            for group in above.iter() {
+                programs = group.iter().filter(|p| redirects(p) && p.roots.contains(from)).cloned().collect();
+                if !programs.is_empty() || group.iter().any(|p| !redirects(p) && p.roots.contains(from)) {
+                    break;
+                }
+            }
+            // The files of a directory are mostly of the same programs.
+            if programs.len() != self.referencing.len() || programs.iter().zip(&self.referencing).any(|(a, b)| !Arc::ptr_eq(a, b)) {
+                self.referencing = programs;
+                self.referenced_targets.clear();
+            }
+        }
+        if self.referencing.is_empty() {
+            return None;
+        }
+        // Only Node's resolution tells a CommonJS file from an ES module.
+        let es_module = self.referencing.iter().any(|p| resolver.emit_of(p).node_exports() == Some(true)) && *self.referencing_es_module.get_or_insert_with(|| is_es_module(from));
+        let key = (spec.to_string(), flags.require, flags.dynamic, es_module);
+        if let Some(known) = self.referenced_targets.get(&key) {
+            return known.clone();
+        }
+        let target = referenced_source(resolver, spec, flags, es_module, &package, &self.referencing);
+        self.referenced_targets.insert(key, target.clone());
+        target
     }
 
     /// An import that fails in a file no tsconfig.json lists is tried with
@@ -2008,10 +2090,14 @@ fn declaration_of(output: &Path) -> Option<PathBuf> {
 /// and TypeScript takes it for a name that nothing stands behind. Here it
 /// counts for a name that some target with the `*` has a file for, under
 /// any condition (the icon's `.svg`): a misspelt name stays unresolved.
-fn exported_file(package: &Path, spec: &str, conditions: &[String]) -> Option<PathBuf> {
-    let json: serde_json::Value = serde_json::from_slice(&std::fs::read(package.join("package.json")).ok()?).ok()?;
-    let map = json.get("exports").filter(|exports| !exports.is_null())?;
+fn exported_file(resolver: &Resolvers, package: &Path, spec: &str, conditions: &[String]) -> Option<PathBuf> {
+    let map = &*resolver.exports_of(package)?;
     let subpath = format!(".{}", &spec[package_name(spec).len()..]);
+    let key = (package.to_path_buf(), subpath, conditions.to_vec());
+    if let Some(known) = resolver.exported.lock().unwrap().get(&key) {
+        return known.clone();
+    }
+    let subpath = &key.1;
     let file = |entry: &str| {
         let path = crate::workspaces::normalize(&package.join(entry));
         let names = crate::tsconfig_fallback::substituted(path.to_str()?);
@@ -2019,24 +2105,30 @@ fn exported_file(package: &Path, spec: &str, conditions: &[String]) -> Option<Pa
         files.find(|file| file.starts_with(package) && file.is_file())
     };
     let named = OnceLock::new();
-    let named = || *named.get_or_init(|| targets_of(map, &subpath, None).iter().any(|(entry, fixed)| !fixed && file(entry).is_some()));
-    targets_of(map, &subpath, Some(conditions)).iter().find_map(|(entry, fixed)| file(entry).filter(|_| !fixed || named()))
+    let named = || *named.get_or_init(|| targets_of(map, subpath, None).iter().any(|(entry, fixed)| !fixed && file(entry).is_some()));
+    let found = targets_of(map, subpath, Some(conditions)).iter().find_map(|(entry, fixed)| file(entry).filter(|_| !fixed || named()));
+    resolver.exported.lock().unwrap().insert(key, found.clone());
+    found
 }
 
 /// The directory of the project's own package that an import of `pkg` in
-/// `from` is of: where its link in `node_modules` leads, a directory under
-/// the root and outside `node_modules`; with nothing there for the name,
-/// where an install would link it. A link that points at nothing is neither.
-fn own_package(resolver: &Resolvers, from: &Path, pkg: &str) -> Option<PathBuf> {
-    let links = || from.ancestors().skip(1).map(|d| d.join("node_modules").join(pkg));
-    match links().find(|p| p.is_dir()) {
-        Some(linked) => {
-            let real = dunce::canonicalize(&linked).ok()?;
-            (real.starts_with(&resolver.root) && !real.components().any(|c| c.as_os_str() == "node_modules")).then_some(real)
+/// `from` is of: where its link in `node_modules` (the directories above
+/// `from`, nearest first) leads, a directory under the root and outside
+/// `node_modules`; with nothing there for the name, where an install would
+/// link it. A link that points at nothing is neither.
+fn own_package(resolver: &Resolvers, from: &Path, pkg: &str, node_modules: &[PathBuf]) -> Option<PathBuf> {
+    let mut dangling = false;
+    for link in node_modules.iter().map(|dir| dir.join(pkg)) {
+        if link.symlink_metadata().is_err() {
+            continue;
         }
-        None if links().any(|p| p.symlink_metadata().is_ok()) => None,
-        None => resolver.workspaces.linked(from, pkg),
+        if link.is_dir() {
+            let real = dunce::canonicalize(&link).ok()?;
+            return (real.starts_with(&resolver.root) && !real.components().any(|c| c.as_os_str() == "node_modules")).then_some(real);
+        }
+        dangling = true;
     }
+    if dangling { None } else { resolver.workspaces.linked(from, pkg) }
 }
 
 /// An import of the project's own package at `package` whose `exports` entry
@@ -2057,12 +2149,10 @@ fn own_package(resolver: &Resolvers, from: &Path, pkg: &str) -> Option<PathBuf> 
 /// CommonJS file's `import` is a `require`, and its `import()` isn't); a
 /// program whose module resolution doesn't read `exports` gets the entries
 /// the resolver's own conditions match.
-fn referenced_source(resolver: &Resolvers, from: &Path, spec: &str, flags: ImportFlags, package: &Path, programs: &[Arc<TsProgram>]) -> Option<Target> {
-    let json: serde_json::Value = serde_json::from_slice(&std::fs::read(package.join("package.json")).ok()?).ok()?;
-    let map = json.get("exports").filter(|exports| !exports.is_null())?;
+fn referenced_source(resolver: &Resolvers, spec: &str, flags: ImportFlags, es_module: bool, package: &Path, programs: &[Arc<TsProgram>]) -> Option<Target> {
+    let map = &*resolver.exports_of(package)?;
     let name = package_name(spec);
     let subpath = format!(".{}", &spec[name.len()..]);
-    let es_module = is_es_module(from);
     for program in programs {
         let variant = resolver.conditions_of(&program.tsconfig);
         let conditions = &variant.as_ref().map_or(&resolver.main, |v| &v.main).options().condition_names;
@@ -2169,9 +2259,9 @@ fn resolve_unbuilt_workspace(resolver: &Resolvers, from: &Path, spec: &str, fall
     if !real.starts_with(&resolver.root) || real.components().any(|c| c.as_os_str() == "node_modules") {
         return None;
     }
-    if has_exports(&real) {
+    if resolver.exports_of(&real).is_some() {
         let variant = resolver.variant(from);
-        let file = exported_file(&real, spec, &variant.as_ref().map_or(&resolver.main, |v| &v.main).options().condition_names)?;
+        let file = exported_file(resolver, &real, spec, &variant.as_ref().map_or(&resolver.main, |v| &v.main).options().condition_names)?;
         return Some(if resolver.preserve_symlinks { Target::Npm(pkg.to_string()) } else { Target::Local(file) });
     }
     // With preserve_symlinks the link is kept, as it is for a built package.
@@ -2225,7 +2315,7 @@ fn resolve_unlinked(resolver: &Resolvers, from: &Path, spec: &str, variant: Opti
     let through_exports = std::iter::once(main).chain(without).find_map(|r| r.resolve(&dir, spec).ok());
     let found = match through_exports {
         Some(res) => Some(res.into_path_buf()),
-        None => exported_file(&dir, spec, &main.options().condition_names),
+        None => exported_file(resolver, &dir, spec, &main.options().condition_names),
     };
     let res = match found {
         Some(path) => path,
@@ -2234,7 +2324,7 @@ fn resolve_unlinked(resolver: &Resolvers, from: &Path, spec: &str, variant: Opti
         // past a nearer link to a directory that isn't there: an ES module
         // under Node's resolution imports a file of it by its full name
         // only, no directory, no added extension.
-        None if has_exports(&dir) || (further_up && spec.len() > pkg.len() && is_es_module(from) && node_resolution(resolver, from)) => return None,
+        None if resolver.exports_of(&dir).is_some() || (further_up && spec.len() > pkg.len() && is_es_module(from) && node_resolution(resolver, from)) => return None,
         None => resolver.plain.resolve_file(from, &source_request(&dir, spec[pkg.len()..].trim_start_matches('/'))).ok()?.into_path_buf(),
     };
     // With preserve_symlinks the import would stay at the link: an npm package.
@@ -2277,7 +2367,7 @@ fn resolve_conditioned(resolver: &Resolvers, from: &Path, spec: &str, variant: &
     // nothing too. A linked package of the project's own is its `exports`
     // entry that is there, as before an install.
     if from.ancestors().skip(1).any(|d| d.join("node_modules").join(pkg).symlink_metadata().is_ok()) {
-        let file = exported_file(&own_package(resolver, from, pkg)?, spec, &variant.main.options().condition_names)?;
+        let file = exported_file(resolver, &own_package(resolver, from, pkg, &resolver.node_modules_from(from.parent()?))?, spec, &variant.main.options().condition_names)?;
         return Some(if resolver.preserve_symlinks { Target::Npm(pkg.to_string()) } else { Target::Local(file) });
     }
     resolve_unlinked(resolver, from, spec, Some(variant))
@@ -2309,12 +2399,6 @@ fn node_resolution(resolver: &Resolvers, file: &Path) -> bool {
     resolver.programs_of(file).iter().any(|program| {
         resolver.emit_of(program).node_exports() == Some(true)
     })
-}
-
-/// Whether the package.json in `dir` has `exports`.
-fn has_exports(dir: &Path) -> bool {
-    let json = std::fs::read(dir.join("package.json")).ok().and_then(|text| serde_json::from_slice::<serde_json::Value>(&text).ok());
-    json.is_some_and(|package| package.get("exports").is_some_and(|exports| !exports.is_null()))
 }
 
 /// What a declaration file of an installed package brings into view.
