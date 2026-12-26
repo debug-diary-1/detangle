@@ -2797,3 +2797,43 @@ fn a_package_imports_itself_by_name_through_its_exports() {
         assert_eq!(linked, want);
     }
 }
+
+/// A file is in a TypeScript program when the tsconfig names it or a file
+/// the tsconfig names imports it (a JavaScript file only with `allowJs`),
+/// and then resolves with that tsconfig's `customConditions`.
+#[test]
+fn custom_conditions_apply_to_the_files_a_program_reaches() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/conditions-reached");
+    let source = "packages/lib/src/index.ts";
+    let targets = |dir: &std::path::Path| {
+        let of = |file: &str| targets_of(dir, file).into_iter().find(|(spec, _)| spec == "@c/lib").map(|(_, to)| to).unwrap();
+        [
+            // `include` is `src/**/*.ts`: index.ts imports author.js, which imports deep.js.
+            of("apps/studio/src/schema/author.js"),
+            of("apps/studio/src/schema/deep.js"),
+            // A TypeScript file outside `include` that main.ts imports.
+            of("apps/studio/lib/extra.ts"),
+            // `include` is `src`, which with `allowJs` names the JavaScript file.
+            of("apps/named/src/x.js"),
+            // Still reported, as the package's other entry is build output:
+            // a script nothing in the program imports, and a JavaScript file
+            // imported in a program without `allowJs`.
+            of("apps/studio/scripts/build.js"),
+            of("apps/plain/src/page.js"),
+        ]
+    };
+    let want = [source, source, source, source, "unresolvable", "unresolvable"].map(String::from);
+    assert_eq!(targets(&fixture), want);
+    // The same with the links an install makes.
+    #[cfg(unix)]
+    {
+        let dir = std::env::temp_dir().join(format!("detangle-conditions-reached-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        copy_dir(&fixture, &dir);
+        std::fs::create_dir_all(dir.join("node_modules/@c")).unwrap();
+        std::os::unix::fs::symlink("../../packages/lib", dir.join("node_modules/@c/lib")).unwrap();
+        let linked = targets(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(linked, want);
+    }
+}

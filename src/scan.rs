@@ -411,6 +411,9 @@ pub struct Session {
     /// Position of each file, by path; built on the first `update` (one-shot
     /// commands never need it).
     index: HashMap<PathBuf, usize>,
+    /// The imports that `apply_conditions` resolved last, by file and by
+    /// position in the file.
+    conditioned: Vec<(usize, Vec<(usize, Target)>)>,
     pub work: Work,
 }
 
@@ -451,9 +454,10 @@ impl Session {
             resolver,
             files,
             index: HashMap::new(),
+            conditioned: vec![],
             work: Work::default(),
         };
-        s.apply_ambient(None);
+        s.apply_programs(None);
         let n = s.files.len();
         s.work = Work { walked: true, reparsed: n, reresolved: n, graph_changed: true, scan_ms: ms(t) };
         Ok(s)
@@ -495,7 +499,53 @@ impl Session {
     fn resolve_all(&mut self) {
         let r = &self.resolver;
         self.files.par_iter_mut().for_each(|f| f.resolve(r));
-        self.apply_ambient(None);
+        self.apply_programs(None);
+    }
+
+    /// What follows from the TypeScript programs the files are in, once
+    /// every file's imports are resolved: the conditions of a program that
+    /// reaches a file, then the modules its files declare. `fresh` are the
+    /// files just resolved again (`None`: all of them); the result says
+    /// whether an import of any other file changed.
+    fn apply_programs(&mut self, fresh: Option<&[usize]>) -> bool {
+        let conditioned = self.apply_conditions(fresh);
+        self.apply_ambient(fresh) || conditioned
+    }
+
+    /// Resolves the failed imports of files that a TypeScript program has
+    /// without its tsconfig naming them (a named file imports them) with
+    /// that tsconfig's `customConditions`, and puts back the ones resolved
+    /// so before for a file that no such program reaches any more.
+    fn apply_conditions(&mut self, fresh: Option<&[usize]>) -> bool {
+        let is_fresh = |i: usize| fresh.is_none_or(|fresh| fresh.contains(&i));
+        let before = std::mem::take(&mut self.conditioned);
+        // A file resolved again has them unresolved already.
+        for (i, answers) in before.iter().filter(|(i, _)| !is_fresh(*i)) {
+            for (j, _) in answers {
+                self.files[*i].imports[*j].target = Target::Unresolved;
+            }
+        }
+        let r = &self.resolver;
+        if r.use_custom_conditions && r.manual_tsconfig.is_none() {
+            let reached = Reached::new(&self.files);
+            // Read first: what a program holds follows from every file's imports.
+            self.conditioned = self
+                .files
+                .par_iter()
+                .enumerate()
+                .filter_map(|(i, f)| {
+                    let a = conditioned(r, &reached, f);
+                    (!a.is_empty()).then_some((i, a))
+                })
+                .collect();
+            for (i, answers) in &self.conditioned {
+                for (j, target) in answers {
+                    self.files[*i].imports[*j].target = target.clone();
+                }
+            }
+        }
+        let elsewhere = |list: &[(usize, Vec<(usize, Target)>)]| list.iter().filter(|(i, _)| !is_fresh(*i)).cloned().collect::<Vec<_>>();
+        elsewhere(&before) != elsewhere(&self.conditioned)
     }
 
     /// Resolves imports that nothing else resolved through the project's
@@ -611,9 +661,9 @@ impl Session {
             self.resolve_all();
             work.reresolved = self.files.len();
             work.graph_changed = true;
-        } else if self.apply_ambient(Some(&dirty)) {
-            // A `declare module` came or went: imports of it, in any file,
-            // resolve differently.
+        } else if self.apply_programs(Some(&dirty)) {
+            // A `declare module` came or went, or an import that puts a
+            // file in a program did: imports in any file resolve differently.
             work.reresolved = self.files.len();
             work.graph_changed = true;
         }
@@ -681,7 +731,7 @@ impl Session {
         } else {
             self.files[i].resolve(&self.resolver);
             // A buffer that declares a module changes other files' imports.
-            if self.apply_ambient(Some(&[i])) { self.files.len() } else { 1 }
+            if self.apply_programs(Some(&[i])) { self.files.len() } else { 1 }
         };
         self.work = Work { reparsed: 1, reresolved, graph_changed: true, scan_ms: ms(t), ..Default::default() };
         true
@@ -837,6 +887,8 @@ struct Resolvers {
     /// Declaration files of installed packages that the project references,
     /// by path: the modules each declares and the files it references.
     declarations: Mutex<HashMap<PathBuf, Arc<Declarations>>>,
+    /// The programs with `customConditions` at and above a directory.
+    conditions: Mutex<HashMap<PathBuf, Conditions>>,
     /// The TypeScript programs to look for a file in at a directory.
     programs: Mutex<HashMap<PathBuf, Arc<Vec<Arc<TsProgram>>>>>,
     /// The tsconfigs above a directory besides the nearest tsconfig.json,
@@ -872,6 +924,9 @@ struct Unlisted {
     /// `allowJs`: without it no JavaScript file is in its program.
     allow_js: bool,
 }
+
+/// Programs whose tsconfig sets `customConditions`, each with its resolvers.
+type Conditions = Arc<Vec<(Arc<TsProgram>, Arc<Variant>)>>;
 
 /// `main` and `without_condition` with extra leading condition names.
 struct Variant {
@@ -1028,6 +1083,39 @@ impl Resolvers {
         vec![]
     }
 
+    /// The `customConditions` of the programs that have `file`, a file no
+    /// tsconfig names, because a file they name imports it: the tsconfigs
+    /// in each directory above it, nearest first. A JavaScript file is only
+    /// in a program with `allowJs`.
+    fn conditions_reaching(&self, reached: &Reached, file: &Path) -> Vec<Arc<Variant>> {
+        let mut found: Vec<Arc<Variant>> = vec![];
+        let Some(dir) = file.parent() else { return found };
+        let above = self.conditions_above(dir);
+        if above.is_empty() || !self.programs_of(file).is_empty() {
+            return found;
+        }
+        let js = is_javascript(file);
+        for (program, v) in above.iter().filter(|(p, _)| p.roots.allow_js || !js) {
+            if !found.iter().any(|f| Arc::ptr_eq(f, v)) && reached.by(self, program, file) {
+                found.push(v.clone());
+            }
+        }
+        found
+    }
+
+    /// The programs of the tsconfigs in `dir` and in each directory above it
+    /// that set `customConditions`, nearest first, with those conditions.
+    fn conditions_above(&self, dir: &Path) -> Conditions {
+        if let Some(found) = self.conditions.lock().unwrap().get(dir) {
+            return found.clone();
+        }
+        let mut found: Vec<(Arc<TsProgram>, Arc<Variant>)> = self.programs_in(dir).iter().filter_map(|p| Some((p.clone(), self.variant_of(&p.tsconfig)?))).collect();
+        if let Some(parent) = dir.parent().filter(|p| p.starts_with(&self.root)) {
+            found.extend(self.conditions_above(parent).iter().cloned());
+        }
+        self.conditions.lock().unwrap().entry(dir.to_path_buf()).or_insert(Arc::new(found)).clone()
+    }
+
     /// What the program's `compilerOptions.types` bring into it, each name
     /// looked up as TypeScript does (a `typeRoots` directory, `@types`, then
     /// the package itself, which can be a workspace package that isn't
@@ -1144,6 +1232,7 @@ fn make_resolver(root: &Path, opts: &Options) -> Result<Resolvers> {
         unlisted: Mutex::default(),
         workspaces: Default::default(),
         declarations: Mutex::default(),
+        conditions: Mutex::default(),
         programs: Mutex::default(),
         projects: Projects::default(),
     })
@@ -1616,16 +1705,22 @@ fn source_request(base: &Path, sub: &str) -> String {
 /// when it has `exports` (Node's self-reference): through those only, never
 /// into its sources.
 fn resolve_unlinked_workspace(resolver: &Resolvers, from: &Path, spec: &str, fallback: Option<&Fallback>) -> Option<Target> {
+    let variant = match fallback {
+        Some(f) if resolver.use_custom_conditions && f.governs(from) => resolver.variant_of(&f.tsconfig),
+        _ => resolver.variant(from),
+    };
+    resolve_unlinked(resolver, from, spec, variant.as_deref())
+}
+
+/// `resolve_unlinked_workspace` with the conditions of `variant`, when the
+/// importer has a tsconfig's `customConditions`.
+fn resolve_unlinked(resolver: &Resolvers, from: &Path, spec: &str, variant: Option<&Variant>) -> Option<Target> {
     let pkg = package_name(spec);
     let (dir, own) = match resolver.workspaces.linked(from, pkg) {
         Some(dir) => (dir, false),
         None => (resolver.workspaces.own(from, pkg)?, true),
     };
-    let variant = match fallback {
-        Some(f) if resolver.use_custom_conditions && f.governs(from) => resolver.variant_of(&f.tsconfig),
-        _ => resolver.variant(from),
-    };
-    let (main, without) = variant.as_ref().map_or((&resolver.main, &resolver.without_condition), |v| (&v.main, &v.without_condition));
+    let (main, without) = variant.map_or((&resolver.main, &resolver.without_condition), |v| (&v.main, &v.without_condition));
     let through_exports = std::iter::once(main).chain(without).find_map(|r| r.resolve(&dir, spec).ok());
     let res = match through_exports {
         Some(res) => res,
@@ -1634,6 +1729,43 @@ fn resolve_unlinked_workspace(resolver: &Resolvers, from: &Path, spec: &str, fal
     };
     // With preserve_symlinks the import would stay at the link: an npm package.
     Some(if resolver.preserve_symlinks && !own { Target::Npm(pkg.to_string()) } else { classify(res.path(), spec) })
+}
+
+/// The failed imports of `f`, by position, that resolve with the
+/// `customConditions` of a TypeScript program that has `f` without its
+/// tsconfig naming it: TypeScript compiles what the named files import with
+/// the same options. A file that no program reaches keeps Node's conditions,
+/// and its import of an unbuilt entry stays unresolved.
+fn conditioned(resolver: &Resolvers, reached: &Reached, f: &ScannedFile) -> Vec<(usize, Target)> {
+    let mut answers = vec![];
+    let mut variants = None;
+    for (j, imp) in f.imports.iter().enumerate() {
+        if imp.target != Target::Unresolved || !is_bare(&imp.specifier) {
+            continue;
+        }
+        let variants = variants.get_or_insert_with(|| resolver.conditions_reaching(reached, &f.path));
+        if let Some(t) = variants.iter().find_map(|v| resolve_conditioned(resolver, &f.path, &imp.specifier, v)) {
+            answers.push((j, t));
+        }
+    }
+    answers
+}
+
+/// A bare import that failed, with the conditions of `variant`: through
+/// `exports` or `imports` as installed, else through the `exports` of a
+/// workspace package that nothing links yet.
+fn resolve_conditioned(resolver: &Resolvers, from: &Path, spec: &str, variant: &Variant) -> Option<Target> {
+    let resolvers = || std::iter::once(&variant.main).chain(&variant.without_condition);
+    if let Some(res) = resolvers().find_map(|r| r.resolve_file(from, spec).ok()) {
+        return Some(classify(res.path(), spec));
+    }
+    let pkg = package_name(spec);
+    // Installed or linked: what is there decides, a link that points at nothing too.
+    let installed = from.ancestors().skip(1).any(|d| d.join("node_modules").join(pkg).symlink_metadata().is_ok());
+    if spec.starts_with('#') || installed {
+        return None;
+    }
+    resolve_unlinked(resolver, from, spec, Some(variant))
 }
 
 /// What a declaration file of an installed package brings into view.
@@ -2625,6 +2757,60 @@ export const f = (x) => [module.require("./g"), process.getBuiltinModule("fs"), 
         s.update(std::slice::from_ref(&x)).unwrap();
         assert!(s.work.graph_changed);
         assert_eq!(targets(&s), [Target::Unresolved, Target::Npm("pkg".into())]);
+        assert_matches_disk_plus(&s, &t, &[]);
+    }
+
+    /// A file that a tsconfig doesn't name has that tsconfig's
+    /// `customConditions` for as long as a named file imports it.
+    #[test]
+    fn reached_conditions_follow_the_import_that_reaches_the_file() {
+        let lib = r#"{ "name": "lib", "exports": { ".": { "source": "./src/index.ts", "default": "./dist/index.js" } } }"#;
+        let tsconfig = r#"{ "compilerOptions": { "allowJs": true, "customConditions": ["source"] }, "include": ["src/**/*.ts"] }"#;
+        let (import, nothing) = ("import './page.js';", "export {};");
+        let t = Tmp::new(
+            "conditions-live",
+            &[
+                ("package.json", r#"{ "workspaces": ["packages/*"] }"#),
+                ("packages/lib/package.json", lib),
+                ("packages/lib/src/index.ts", ""),
+                ("packages/app/package.json", r#"{ "name": "app" }"#),
+                ("packages/app/tsconfig.json", tsconfig),
+                ("packages/app/src/main.ts", import),
+                ("packages/app/src/page.js", "import 'lib';"),
+            ],
+        );
+        let mut s = t.session();
+        let target = |s: &Session| s.files().iter().find(|f| f.path.ends_with("page.js")).unwrap().imports[0].target.clone();
+        let source = Target::Local(t.path("packages/lib/src/index.ts"));
+        let main = t.path("packages/app/src/main.ts");
+        assert_eq!(target(&s), source);
+        // The import goes, in an editor buffer: page.js, a file that didn't
+        // change, is a script for Node again.
+        assert!(s.overlay(&main, nothing));
+        assert_eq!(target(&s), Target::Unresolved);
+        assert_matches_disk_plus(&s, &t, &[("packages/app/src/main.ts", nothing)]);
+        assert!(s.overlay(&main, import));
+        assert_eq!(target(&s), source);
+        // Saved to disk, and back.
+        t.write("packages/app/src/main.ts", nothing);
+        s.update(std::slice::from_ref(&main)).unwrap();
+        assert!(s.work.graph_changed);
+        assert_eq!(target(&s), Target::Unresolved);
+        assert_matches_disk_plus(&s, &t, &[]);
+        t.write("packages/app/src/main.ts", import);
+        s.update(std::slice::from_ref(&main)).unwrap();
+        assert_eq!((target(&s), s.work.reresolved), (source.clone(), s.files().len()));
+        // An unrelated save changes nothing.
+        t.write("packages/app/src/main.ts", &format!("{import} "));
+        s.update(std::slice::from_ref(&main)).unwrap();
+        assert!(!s.work.graph_changed);
+        assert_eq!(target(&s), source);
+        // The reached file itself is saved.
+        let page = t.path("packages/app/src/page.js");
+        t.write("packages/app/src/page.js", "import 'lib'; ");
+        s.update(std::slice::from_ref(&page)).unwrap();
+        assert!(!s.work.graph_changed);
+        assert_eq!(target(&s), source);
         assert_matches_disk_plus(&s, &t, &[]);
     }
 
