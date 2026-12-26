@@ -252,7 +252,19 @@ mod tests {
         let s = Stamps::collect(&t.0, Some(&config), Some(&opts));
         t.write("package-lock.json", r#"{"lockfileVersion":3}"#);
         assert_eq!(s.check(), Some(Kind::Lockfile));
+        // A workspace file appearing at the root, or changing: what the
+        // workspace's packages are, and how they are linked.
+        for name in ["pnpm-workspace.yaml", ".yarnrc.yml"] {
+            let s = Stamps::collect(&t.0, Some(&config), Some(&opts));
+            t.write(name, "");
+            assert_eq!(s.check(), Some(Kind::Config), "{name}");
+            let s = Stamps::collect(&t.0, Some(&config), Some(&opts));
+            t.write(name, "packages: [a]");
+            assert_eq!(s.check(), Some(Kind::Config), "{name}");
+        }
+        let s = Stamps::collect(&t.0, Some(&config), Some(&opts));
         // A config change outweighs a lockfile change.
+        t.write("package-lock.json", "{}");
         t.write("elsewhere/rules.toml", "[options]");
         assert_eq!(s.check(), Some(Kind::Config));
         // Files that don't exist yet are polled too.
