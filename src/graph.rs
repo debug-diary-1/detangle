@@ -191,7 +191,7 @@ impl Graph {
                         None => (g.intern(ModuleKind::Local, g.rel(p)), vec!["local"]),
                     },
                     Target::Npm(pkg) => {
-                        let base = pkgs.classify(&f.path, pkg);
+                        let base = pkgs.classify(&f.path, pkg, &imp.specifier);
                         (g.intern_ref(ModuleKind::Npm, pkg), base)
                     }
                     Target::Builtin(n) => (g.intern_ref(ModuleKind::Builtin, n), vec!["core"]),
@@ -207,6 +207,11 @@ impl Graph {
                         }
                         edge.each.push((imp.specifier.clone(), imp.flags));
                         edge.flags = edge.flags.merge(imp.flags);
+                        // One package under two names (an npm alias and
+                        // its own): an undeclared one stays reported.
+                        if base == ["npm-undeclared"] {
+                            bases[e] = base;
+                        }
                     }
                     None => {
                         seen.insert(to, g.edges.len());
@@ -360,7 +365,7 @@ impl Graph {
             let here = *installed
                 .entry((dir, pkg.to_string()))
                 .or_insert_with_key(|(dir, pkg)| dir.ancestors().any(|d| d.join("node_modules").join(pkg).is_dir()));
-            if !here && pkgs.classify(&file, pkg) != ["npm-undeclared"] {
+            if !here && pkgs.classify(&file, pkg, spec) != ["npm-undeclared"] {
                 *out.entry(pkg.to_string()).or_insert(0) += 1;
             }
         }
@@ -838,6 +843,8 @@ struct PackageDeps {
     optional: HashSet<String>,
     /// `bundledDependencies` / `bundleDependencies`.
     bundled: HashSet<String>,
+    /// npm aliases: for `"slash3": "npm:slash@^3.0.0"`, `slash3` → `slash`.
+    aliases: HashMap<String, String>,
 }
 
 impl PackageDeps {
@@ -849,6 +856,17 @@ impl PackageDeps {
                 .map(|o| o.keys().cloned().collect())
                 .unwrap_or_default()
         };
+        let aliases = ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"]
+            .iter()
+            .filter_map(|field| v.get(*field)?.as_object())
+            .flatten()
+            .filter_map(|(name, range)| {
+                let target = range.as_str()?.strip_prefix("npm:")?;
+                // The version follows the last `@`; a leading one is a scope.
+                let end = target.rfind('@').filter(|i| *i > 0).unwrap_or(target.len());
+                Some((name.clone(), target[..end].to_string()))
+            })
+            .collect();
         Some(Self {
             deps: keys("dependencies"),
             dev: keys("devDependencies"),
@@ -859,6 +877,7 @@ impl PackageDeps {
                 .find_map(|k| v.get(*k).and_then(|b| b.as_array()))
                 .map(|a| a.iter().filter_map(|n| n.as_str().map(String::from)).collect())
                 .unwrap_or_default(),
+            aliases,
         })
     }
 
@@ -883,8 +902,14 @@ impl PackageJsons {
     /// Classifies `pkg` as imported from `file` by walking up through every
     /// enclosing package.json (so monorepo root deps count).
     /// Returns every dependency type the package is declared as, in the
-    /// nearest package.json that declares it.
-    fn classify(&mut self, file: &Path, pkg: &str) -> Vec<&'static str> {
+    /// nearest package.json that declares it. `spec` is the import as
+    /// written: a package installed under an npm alias is declared by that
+    /// name (`"slash3": "npm:slash@^3.0.0"` declares `slash`, imported as
+    /// `slash3`), which matters where the alias is a link to the real
+    /// package, as pnpm installs it.
+    fn classify(&mut self, file: &Path, pkg: &str, spec: &str) -> Vec<&'static str> {
+        let written = crate::scan::package_name(spec);
+        let alias = (crate::scan::is_bare(spec) && written != pkg).then_some(written);
         let types_pkg = match pkg.strip_prefix('@') {
             Some(s) => format!("@types/{}", s.replacen('/', "__", 1)),
             None => format!("@types/{pkg}"),
@@ -900,6 +925,9 @@ impl PackageJsons {
                 let kinds = if kinds.is_empty() { d.kinds_of(&types_pkg) } else { kinds };
                 if !kinds.is_empty() {
                     return kinds;
+                }
+                if let Some(name) = alias.filter(|name| d.aliases.get(*name).is_some_and(|target| target == pkg)) {
+                    return d.kinds_of(name);
                 }
             }
         }

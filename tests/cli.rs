@@ -1779,3 +1779,73 @@ fn commonjs_may_return_at_the_top_level() {
     let deps: Vec<&str> = update["dependencies"].as_array().unwrap().iter().map(|d| d["module"].as_str().unwrap()).collect();
     assert_eq!(deps, ["scripts/dep.js", "scripts/late.cjs"]);
 }
+
+#[cfg(unix)]
+#[test]
+fn an_npm_alias_is_a_declared_dependency() {
+    // `"slash3": "npm:slash@^3.0.0"` installs `slash` under the name
+    // `slash3`. pnpm links node_modules/slash3 to the real package, so the
+    // import resolves into a folder named `slash`; it is declared all the same.
+    let dir = std::env::temp_dir().join(format!("detangle-npm-alias-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let write = |path: &str, text: &str| {
+        let f = dir.join(path);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, text).unwrap();
+    };
+    let link = |name: &str, store: &str| {
+        let f = dir.join("node_modules").join(name);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(dir.join("node_modules/.pnpm").join(store), f).unwrap();
+    };
+    write(
+        "package.json",
+        r#"{"name":"r","private":true,
+            "dependencies":{"slash3":"npm:slash@^3.0.0","elsewhere":"npm:something-else@1.0.0"},
+            "devDependencies":{"@my/ui":"npm:@scope/ui@2.0.0"}}"#,
+    );
+    write("node_modules/.pnpm/slash@3.0.0/node_modules/slash/package.json", r#"{"name":"slash","version":"3.0.0","main":"index.js"}"#);
+    write("node_modules/.pnpm/slash@3.0.0/node_modules/slash/index.js", "module.exports = (p) => p;\n");
+    write("node_modules/.pnpm/@scope+ui@2.0.0/node_modules/@scope/ui/package.json", r#"{"name":"@scope/ui","version":"2.0.0","main":"index.js"}"#);
+    write("node_modules/.pnpm/@scope+ui@2.0.0/node_modules/@scope/ui/index.js", "module.exports = {};\n");
+    link("slash3", "slash@3.0.0/node_modules/slash");
+    link("@my/ui", "@scope+ui@2.0.0/node_modules/@scope/ui");
+    // Hoisted, linked under a name nothing declares, or under a name declared for another package.
+    link("slash", "slash@3.0.0/node_modules/slash");
+    link("stray", "slash@3.0.0/node_modules/slash");
+    link("elsewhere", "slash@3.0.0/node_modules/slash");
+    write("src/aliased.js", "import slash3 from 'slash3';\nimport ui from '@my/ui/index.js';\nexport default [slash3, ui];\n");
+    write("src/hoisted.js", "import slash from 'slash';\nexport default slash;\n");
+    write("src/stray.js", "import slash from 'stray';\nexport default slash;\n");
+    write("src/elsewhere.js", "import slash from 'elsewhere';\nexport default slash;\n");
+    // The alias doesn't declare the package's own name, in either order.
+    write("src/both.js", "import slash3 from 'slash3';\nimport slash from 'slash';\nexport default [slash3, slash];\n");
+    write("src/both-reversed.js", "import slash from 'slash';\nimport slash3 from 'slash3';\nexport default [slash3, slash];\n");
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_detangle")).args(args).current_dir(&dir).env("NO_COLOR", "1").output().unwrap();
+        serde_json::from_str::<serde_json::Value>(&String::from_utf8(out.stdout).unwrap()).unwrap()
+    };
+    let check = run(&["check", "-f", "json"]);
+    let graph = run(&["graph", "-f", "json"]);
+    std::fs::remove_dir_all(&dir).unwrap();
+    let undeclared: Vec<(&str, &str)> = check
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|x| x["rule"] == "no-undeclared-deps")
+        .map(|x| (x["from"].as_str().unwrap(), x["to"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        undeclared,
+        [("src/both-reversed.js", "slash"), ("src/both.js", "slash"), ("src/elsewhere.js", "slash"), ("src/hoisted.js", "slash"), ("src/stray.js", "slash")]
+    );
+    // The package keeps its real name, with the alias's section as its type.
+    let aliased = graph["modules"].as_array().unwrap().iter().find(|m| m["id"] == "src/aliased.js").unwrap();
+    let deps: Vec<(&str, Vec<&str>)> = aliased["dependencies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| (d["module"].as_str().unwrap(), d["types"].as_array().unwrap().iter().map(|t| t.as_str().unwrap()).collect()))
+        .collect();
+    assert_eq!(deps, [("slash", vec!["npm"]), ("@scope/ui", vec!["npm-dev"])]);
+}
