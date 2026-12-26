@@ -1659,6 +1659,10 @@ struct DirMemo {
     /// What an ES module's imports are instead of a file that the governing
     /// tsconfig's `paths` or `baseUrl` don't name in full (`resolve_in_full`).
     in_full: rustc_hash::FxHashMap<String, Option<Target>>,
+    /// The names of the tsconfig that `resolve_in_full` is about, and
+    /// whether the directory's package.json makes its files ES modules.
+    node_names: Option<Option<Arc<Fallback>>>,
+    es_package: Option<bool>,
     targets: rustc_hash::FxHashMap<String, Option<Target>>,
 }
 
@@ -1708,6 +1712,8 @@ impl DirMemo {
             self.node_modules = None;
             self.programs_above = None;
             self.in_full.clear();
+            self.node_names = None;
+            self.es_package = None;
             self.targets.clear();
         }
     }
@@ -1731,6 +1737,20 @@ impl DirMemo {
         self.resolve_unlisted(resolver, from, spec).or_else(|| self.resolve_governing(resolver, from, spec)).or_else(|| self.resolve_referenced(resolver, from, spec, flags)).or(t)
     }
 
+    /// Whether `from`, a file of the directory, is an ES module.
+    fn es_module(&mut self, from: &Path) -> bool {
+        match from.extension().and_then(|e| e.to_str()) {
+            Some("mts" | "mjs") => true,
+            Some("cts" | "cjs") => false,
+            _ => *self.es_package.get_or_insert_with(|| in_es_module_package(from)),
+        }
+    }
+
+    /// `full_names_only`, with what the directory already knows.
+    fn full_names_only(&mut self, resolver: &Resolvers, from: &Path, spec: &str) -> bool {
+        is_bare(spec) && !spec.starts_with('#') && self.es_module(from) && resolver.workspaces.declares(from, package_name(spec))
+    }
+
     /// In an ES module under `node16` or `nodenext` resolution, TypeScript
     /// takes a name that `paths` or `baseUrl` give as a file by its full name
     /// only (`vite/index.js`, which is `vite/index.ts`): it adds no extension
@@ -1743,20 +1763,20 @@ impl DirMemo {
         if !is_bare(spec) || spec.starts_with('#') {
             return None;
         }
-        let tsconfig = self.tsconfig.as_ref()?;
-        let options = &tsconfig.compiler_options;
-        if options.base_url.is_none() && options.paths.is_none() {
-            return None;
-        }
-        let names = resolver.node_names(tsconfig.path())?;
-        let pkg = package_name(spec);
-        if !is_es_module(from) || !resolver.workspaces.declares(from, pkg) {
+        let tsconfig = &self.tsconfig;
+        let names = self.node_names.get_or_insert_with(|| {
+            let tsconfig = tsconfig.as_ref().filter(|t| t.compiler_options.base_url.is_some() || t.compiler_options.paths.is_some())?;
+            resolver.node_names(tsconfig.path())
+        });
+        let names = names.clone()?;
+        if !self.es_module(from) {
             return None;
         }
         if let Some(t) = self.in_full.get(spec) {
             return t.clone();
         }
-        let candidates = names.candidates(spec, false);
+        let pkg = package_name(spec);
+        let candidates = if resolver.workspaces.declares(from, pkg) { names.candidates(spec, false) } else { vec![] };
         let in_full = |c: &PathBuf| named_in_full(&c.to_string_lossy(), found);
         // A `found` that no name of the tsconfig's gives came another way,
         // and stands; so does one that an install links there.
@@ -1841,13 +1861,15 @@ impl DirMemo {
     /// program when a listed file imports it. A JavaScript file is only with
     /// `allowJs`. An ES module takes its names in full (`full_names_only`).
     fn resolve_unlisted(&mut self, resolver: &Resolvers, from: &Path, spec: &str) -> Option<Target> {
-        let unlisted = self.unlisted.get_or_insert_with(|| resolver.unlisted_for(from)).as_ref()?;
+        let unlisted = self.unlisted.get_or_insert_with(|| resolver.unlisted_for(from)).clone()?;
         let javascript = from.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e, "js" | "jsx" | "mjs" | "cjs"));
         if javascript && !unlisted.allow_js {
             return None;
         }
-        let full = unlisted.node && full_names_only(resolver, from, spec);
-        if let Some(t) = self.unlisted_targets.get(spec).filter(|_| !full) {
+        // What an ES module gets is kept apart, under a name no import has.
+        let full = unlisted.node && self.full_names_only(resolver, from, spec);
+        let in_full = full.then(|| format!("\0{spec}"));
+        if let Some(t) = self.unlisted_targets.get(in_full.as_deref().unwrap_or(spec)) {
             return t.clone();
         }
         // Nothing says a listed file reaches this one, so a link that an
@@ -1857,9 +1879,7 @@ impl DirMemo {
         let named = |c: &PathBuf, res: &Resolution| !added_json(c, res.path()) && (!full || named_in_full(&c.to_string_lossy(), res.path()));
         let found = unlisted.options.candidates(spec, false).iter().find_map(|c| resolver.plain.resolve_file(from, &c.to_string_lossy()).ok().filter(|res| named(c, res)));
         let t = found.map(|res| classify(res.path(), spec));
-        if !full {
-            self.unlisted_targets.insert(spec.to_string(), t.clone());
-        }
+        self.unlisted_targets.insert(in_full.unwrap_or_else(|| spec.to_string()), t.clone());
         t
     }
 
@@ -1881,11 +1901,13 @@ impl DirMemo {
             self.governing = (0..projects.len()).filter(|i| resolves(i) && projects[*i].governs(from)).collect();
         }
         let package = is_bare(spec) && !resolver.is_builtin(spec);
+        let full_only = !self.governing.is_empty() && self.full_names_only(resolver, from, spec);
         for i in 0..self.governing.len() {
             let index = self.governing[i];
-            let key = (index, spec.to_string());
-            let full = full_names_only(resolver, from, spec) && resolver.node_names(&projects[index].tsconfig).is_some();
-            let t = match self.project_targets.get(&key).filter(|_| !full) {
+            // What an ES module gets is kept apart, under a name no import has.
+            let full = full_only && resolver.node_names(&projects[index].tsconfig).is_some();
+            let key = (index, if full { format!("\0{spec}") } else { spec.to_string() });
+            let t = match self.project_targets.get(&key) {
                 Some(t) => t.clone(),
                 None => {
                     let requests = projects[index].requests(spec, false);
@@ -1893,9 +1915,7 @@ impl DirMemo {
                     let t = found.map(|res| classify(res.path(), spec));
                     let conditions = if package && t.is_none() { resolver.conditions_of(&projects[index].tsconfig) } else { None };
                     let t = t.or_else(|| resolve_with_conditions(resolver, from, spec, conditions.as_deref()?));
-                    if !full {
-                        self.project_targets.insert(key, t.clone());
-                    }
+                    self.project_targets.insert(key, t.clone());
                     t
                 }
             };
