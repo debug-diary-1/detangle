@@ -3058,6 +3058,11 @@ fn ignored_declaration_files_a_tsconfig_names_are_in_its_program() {
     // Another program, which names none of those files.
     write("other/tsconfig.json", r#"{ "include": ["src"] }"#);
     write("other/src/b.ts", "import 'framework:content';\n");
+    // A third, whose `types` name a declaration file of the project by its
+    // path (a file a tool writes beside the tsconfig), outside `include`.
+    write("worker/tsconfig.json", r#"{ "compilerOptions": { "types": ["./runtime.d.ts"] }, "include": ["src"] }"#);
+    write("worker/runtime.d.ts", "declare module 'platform:workers' {}\n");
+    write("worker/src/w.ts", "import 'platform:workers';\nimport 'platform:missing';\n");
     let run = || {
         let out = Command::new(env!("CARGO_BIN_EXE_detangle")).args(["check", "-f", "json"]).current_dir(&dir).env("NO_COLOR", "1").output().unwrap();
         let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -3074,10 +3079,10 @@ fn ignored_declaration_files_a_tsconfig_names_are_in_its_program() {
     let s = |from: &str, to: &str| (from.to_string(), to.to_string());
     // Still reported: a name nothing declares, a declaration in a folder the
     // tsconfig doesn't name, and an import in a program without the files.
-    let want = [s("other/src/b.ts", "framework:content"), s("src/a.ts", "framework:missing"), s("src/a.ts", "virtual:stale")];
+    let want = [s("other/src/b.ts", "framework:content"), s("src/a.ts", "framework:missing"), s("src/a.ts", "virtual:stale"), s("worker/src/w.ts", "platform:missing")];
     assert_eq!(run(), want);
     // The same when git ignores the files the framework writes.
-    write(".gitignore", "env.d.ts\nmore.d.ts\n.gen/\nbuild/\n");
+    write(".gitignore", "env.d.ts\nmore.d.ts\nruntime.d.ts\n.gen/\nbuild/\n");
     let ignored = run();
     std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!(ignored, want);

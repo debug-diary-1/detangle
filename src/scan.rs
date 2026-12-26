@@ -1426,6 +1426,12 @@ impl Resolvers {
             let (mut types, mut seen) = (Types::default(), vec![]);
             let from = &program.tsconfig;
             let mut entry = |spec: &str| match resolve(self, from, spec, None) {
+                // A declaration file of the project that isn't scanned
+                // (`"types": ["./worker-configuration.d.ts"]`, ignored).
+                Some(Target::Local(p)) if is_declaration(&p) && scanned.position(&p).is_none() => {
+                    types.declared.add_project_file(self, &p, scanned, &mut types.local, &mut seen);
+                    true
+                }
                 Some(Target::Local(p)) => {
                     types.local.push(p);
                     true
