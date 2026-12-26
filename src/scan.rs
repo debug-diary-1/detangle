@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::collections::{HashMap, HashSet};
 use std::time::SystemTime;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -1029,6 +1029,8 @@ struct Resolvers {
     unlisted: Mutex<HashMap<PathBuf, Option<Arc<Unlisted>>>>,
     /// The project's workspace packages, for when nothing is installed.
     workspaces: crate::workspaces::Workspaces,
+    /// What the retries of a failed import ask the disk, each asked once.
+    disk: Disk,
     /// Declaration files that aren't scanned, by path: those of installed
     /// packages that the project references and the project's own that a
     /// tsconfig names. The modules each declares and the files it references.
@@ -1055,6 +1057,44 @@ struct Resolvers {
     /// The `paths` and `baseUrl` of the tsconfigs with Node's module
     /// resolution (`node16`, `nodenext`), by path: `None` for any other.
     node_names: Mutex<HashMap<PathBuf, Option<Arc<Fallback>>>>,
+}
+
+/// What is on the disk around the importing files, kept for as long as the
+/// resolver: a failed import asks the same of every directory above its
+/// file, and most files of a project have the same ones above them.
+#[derive(Default)]
+struct Disk {
+    /// The nearest package.json at or above a directory.
+    manifests: RwLock<HashMap<PathBuf, Option<Arc<Manifest>>>>,
+}
+
+/// A package.json, read once.
+struct Manifest {
+    /// The directory it is in.
+    dir: PathBuf,
+    /// What it says, when it is JSON.
+    json: Option<serde_json::Value>,
+}
+
+impl Disk {
+    /// The nearest package.json at or above `dir` that is a file, as far up
+    /// as `root`.
+    fn manifest_above(&self, dir: &Path, root: &Path) -> Option<Arc<Manifest>> {
+        if !dir.starts_with(root) {
+            return None;
+        }
+        if let Some(found) = self.manifests.read().unwrap().get(dir) {
+            return found.clone();
+        }
+        let file = dir.join("package.json");
+        let found = if file.is_file() {
+            let json = std::fs::read(&file).ok().and_then(|text| serde_json::from_slice(&text).ok());
+            Some(Arc::new(Manifest { dir: dir.to_path_buf(), json }))
+        } else {
+            dir.parent().and_then(|parent| self.manifest_above(parent, root))
+        };
+        self.manifests.write().unwrap().entry(dir.to_path_buf()).or_insert(found).clone()
+    }
 }
 
 /// A tsconfig as the TypeScript program it describes.
@@ -1530,6 +1570,18 @@ impl Resolvers {
         })
     }
 
+    /// The first `node_modules/<pkg>` above the file `from` that is a
+    /// directory, as Node looks for it.
+    fn installed_dir(&self, from: &Path, pkg: &str) -> Option<PathBuf> {
+        self.node_modules_from(from.parent()?).iter().map(|m| m.join(pkg)).find(|p| p.is_dir())
+    }
+
+    /// Whether a `node_modules` above the file `from` has anything for
+    /// `pkg`: a link that points at nothing too.
+    fn has_entry(&self, from: &Path, pkg: &str) -> bool {
+        from.parent().is_some_and(|dir| self.node_modules_from(dir).iter().any(|m| m.join(pkg).symlink_metadata().is_ok()))
+    }
+
     fn resolve_file(&self, from: &Path, spec: &str) -> Result<Resolution, ResolveError> {
         let variant = self.variant(from);
         let main = variant.as_ref().map_or(&self.main, |v| &v.main);
@@ -1597,6 +1649,7 @@ fn make_resolver(root: &Path, opts: &Options) -> Result<Resolvers> {
         fallbacks: Mutex::default(),
         unlisted: Mutex::default(),
         workspaces: Default::default(),
+        disk: Disk::default(),
         declarations: Mutex::default(),
         conditions: Mutex::default(),
         unscanned: OnceLock::new(),
@@ -2339,8 +2392,8 @@ fn resolve_own_output(resolver: &Resolvers, from: &Path, spec: &str) -> Option<T
     if !internal && !is_bare(spec) {
         return None;
     }
-    let package = from.ancestors().skip(1).take_while(|d| d.starts_with(&resolver.root)).find(|d| d.join("package.json").is_file())?;
-    let json: serde_json::Value = serde_json::from_slice(&std::fs::read(package.join("package.json")).ok()?).ok()?;
+    let manifest = resolver.disk.manifest_above(from.parent()?, &resolver.root)?;
+    let (package, json) = (manifest.dir.as_path(), manifest.json.as_ref()?);
     let (map, subpath) = if internal {
         (json.get("imports")?, spec.to_string())
     } else {
@@ -2822,10 +2875,10 @@ fn resolve_listed(resolver: &Resolvers, from: &Path, spec: &str, conditions: &[S
 fn resolve_unbuilt_workspace(resolver: &Resolvers, from: &Path, spec: &str, fallback: Option<&Fallback>) -> Option<Target> {
     let pkg = package_name(spec);
     let sub = spec[pkg.len()..].trim_start_matches('/');
-    let Some(linked) = from.ancestors().skip(1).map(|d| d.join("node_modules").join(pkg)).find(|p| p.is_dir()) else {
+    let Some(linked) = resolver.installed_dir(from, pkg) else {
         // A link that points at nothing is an install's, to a directory a
         // build makes: the import fails until then, and stays reported.
-        let dangling = from.ancestors().skip(1).map(|d| d.join("node_modules").join(pkg)).any(|p| p.symlink_metadata().is_ok());
+        let dangling = resolver.has_entry(from, pkg);
         return if dangling { None } else { resolve_unlinked_workspace(resolver, from, spec, fallback) };
     };
     let real = dunce::canonicalize(&linked).ok()?;
@@ -2945,7 +2998,7 @@ fn resolve_conditioned(resolver: &Resolvers, from: &Path, spec: &str, variant: &
     // the lookup that failed isn't made again (Plug'n'Play and extra module
     // directories keep their packages elsewhere: those are looked up).
     let elsewhere = resolver.main.options().yarn_pnp || !resolver.aliases.modules.is_empty();
-    let installed = from.parent().is_some_and(|dir| resolver.node_modules_from(dir).iter().any(|modules| modules.join(pkg).symlink_metadata().is_ok()));
+    let installed = resolver.has_entry(from, pkg);
     if !internal && !elsewhere && !installed && resolver.workspaces.link(from, pkg).is_none() && resolver.workspaces.own(from, pkg).is_none() {
         return None;
     }
@@ -2980,7 +3033,7 @@ fn resolve_with_conditions(resolver: &Resolvers, from: &Path, spec: &str, condit
     let pkg = package_name(spec);
     // Once something is in node_modules for the package, that decides: also
     // a link that points at nothing, which fails until its directory is made.
-    if from.ancestors().skip(1).any(|d| d.join("node_modules").join(pkg).symlink_metadata().is_ok()) {
+    if resolver.has_entry(from, pkg) {
         return None;
     }
     let (dir, _) = resolver.workspaces.link(from, pkg)?;
@@ -4249,6 +4302,36 @@ export const f = (x) => [module.require("./g"), process.getBuiltinModule("fs"), 
         assert_matches_disk_plus(&s, &t, &[("src/a.ts", "import 'pkg'; import 'other';")]);
         s.refresh_resolution().unwrap();
         assert!(!s.work.graph_changed);
+    }
+
+    /// What a resolver has asked the disk it keeps for as long as it lives:
+    /// a package installed or a package.json written later is seen by the
+    /// next resolver, which `refresh_resolution` and a change to the set of
+    /// files make.
+    #[test]
+    fn what_the_disk_has_is_asked_once_for_each_resolver() {
+        let t = Tmp::new("disk", &[("package.json", r#"{ "name": "root" }"#), ("packages/a/package.json", "not json"), ("packages/a/src/a.ts", ""), ("packages/b/src/b.ts", "")]);
+        let (a, b) = (t.path("packages/a/src/a.ts"), t.path("packages/b/src/b.ts"));
+        let old = make_resolver(&t.0, &Options::default()).unwrap();
+        assert!(old.installed_dir(&a, "pkg").is_none() && !old.has_entry(&a, "pkg"));
+        // The nearest package.json, as far up as the root; one that isn't JSON says nothing.
+        let manifest = |r: &Resolvers, dir: &Path| r.disk.manifest_above(dir, &r.root).map(|m| (m.dir.clone(), m.json.as_ref().map(|j| j["name"].clone())));
+        assert_eq!(manifest(&old, a.parent().unwrap()), Some((t.path("packages/a"), None)));
+        assert_eq!(manifest(&old, b.parent().unwrap()), Some((t.0.clone(), Some("root".into()))));
+        assert_eq!(manifest(&old, t.0.parent().unwrap()), None);
+        // An install, and a package.json for b.
+        t.write("node_modules/pkg/index.js", "");
+        t.write("packages/a/node_modules/pkg/index.js", "");
+        t.write("packages/a/node_modules/other/index.js", "");
+        t.write("packages/b/package.json", r#"{ "name": "b" }"#);
+        assert!(old.installed_dir(&a, "pkg").is_none() && !old.has_entry(&a, "pkg"));
+        assert_eq!(manifest(&old, b.parent().unwrap()), Some((t.0.clone(), Some("root".into()))));
+        let new = make_resolver(&t.0, &Options::default()).unwrap();
+        // Nearest first, as Node looks.
+        assert_eq!(new.installed_dir(&a, "pkg"), Some(t.path("packages/a/node_modules/pkg")));
+        assert_eq!(new.installed_dir(&b, "pkg"), Some(t.path("node_modules/pkg")));
+        assert!(new.has_entry(&a, "other") && !new.has_entry(&b, "other") && new.installed_dir(&b, "other").is_none());
+        assert_eq!(manifest(&new, b.parent().unwrap()), Some((t.path("packages/b"), Some("b".into()))));
     }
 
     /// A `declare module` that comes or goes changes how other files'
