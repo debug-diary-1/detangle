@@ -1191,7 +1191,9 @@ impl DirMemo {
         if let Some(t) = self.unlisted_targets.get(spec) {
             return t.clone();
         }
-        let found = unlisted.options.candidates(spec).iter().find_map(|c| resolver.plain.resolve_file(from, &c.to_string_lossy()).ok());
+        // TypeScript never adds `.json` to a name: `oxlint` isn't `oxlint.json`.
+        let added_json = |c: &Path, found: &Path| found.extension().is_some_and(|e| e == "json") && c.extension().is_none_or(|e| e != "json");
+        let found = unlisted.options.candidates(spec).iter().find_map(|c| resolver.plain.resolve_file(from, &c.to_string_lossy()).ok().filter(|res| !added_json(c, res.path())));
         let t = found.map(|res| classify(res.path(), spec));
         self.unlisted_targets.insert(spec.to_string(), t.clone());
         t

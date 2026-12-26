@@ -1254,9 +1254,11 @@ fn tsconfig_paths_apply_to_files_its_entry_points_import() {
     // Still reported: the alias of a tsconfig that doesn't list the file,
     // when one further up includes it; the alias in a file that another
     // tsconfig, without it, includes; in a JavaScript file, which a tsconfig
-    // without `allowJs` never compiles; and an alias to a file that isn't there.
+    // without `allowJs` never compiles; an alias to a file that isn't there;
+    // and a name that only matches a file by adding `.json`, which TypeScript
+    // never adds.
     let s = |from: &str, to: &str| (from.to_string(), to.to_string());
-    let expected = [s("other/pkg/test.ts", "~/entry"), s("other/x.ts", "@/routes"), s("scripts/tool.mjs", "@/routes"), s("src/app.ts", "@/gone")];
+    let expected = [s("other/pkg/test.ts", "~/entry"), s("other/x.ts", "@/routes"), s("scripts/tool.mjs", "@/routes"), s("src/app.ts", "@/gone"), s("src/app.ts", "@/settings")];
     assert_eq!(unresolvable(fixture), expected);
 }
 
