@@ -1029,7 +1029,7 @@ struct Resolvers {
     manual_tsconfig: Option<PathBuf>,
     /// Tsconfigs that failed to load, by path: their own `paths` and
     /// `baseUrl` (`None` when nothing in them is missing).
-    fallbacks: Mutex<HashMap<PathBuf, Option<Arc<Fallback>>>>,
+    fallbacks: Mutex<HashMap<PathBuf, Arc<Loaded>>>,
     /// Tsconfigs that load but don't list a file under them, by path: their
     /// `paths` and `baseUrl` (`None` when they set neither).
     unlisted: Mutex<HashMap<PathBuf, Option<Arc<Unlisted>>>>,
@@ -1072,6 +1072,15 @@ struct Resolvers {
 struct Disk {
     /// The nearest package.json at or above a directory.
     manifests: RwLock<HashMap<PathBuf, Option<Arc<Manifest>>>>,
+    /// The nearest tsconfig.json at or above a directory.
+    tsconfigs: RwLock<HashMap<PathBuf, Option<Arc<Nearest>>>>,
+}
+
+/// The nearest tsconfig.json above the directories that share it.
+struct Nearest {
+    path: PathBuf,
+    /// Whether it fails to load, once asked.
+    unloadable: OnceLock<bool>,
 }
 
 /// A package.json, read once.
@@ -1101,7 +1110,30 @@ impl Disk {
         };
         self.manifests.write().unwrap().entry(dir.to_path_buf()).or_insert(found).clone()
     }
+
+    /// The nearest tsconfig.json at or above `dir` that is a file.
+    fn tsconfig_above(&self, dir: &Path) -> Option<Arc<Nearest>> {
+        if let Some(found) = self.tsconfigs.read().unwrap().get(dir) {
+            return found.clone();
+        }
+        let file = dir.join("tsconfig.json");
+        let found = if file.is_file() {
+            Some(Arc::new(Nearest { path: file, unloadable: OnceLock::new() }))
+        } else {
+            dir.parent().and_then(|parent| self.tsconfig_above(parent))
+        };
+        self.tsconfigs.write().unwrap().entry(dir.to_path_buf()).or_insert(found).clone()
+    }
 }
+
+thread_local! {
+    /// The file a thread last asked `Resolvers::variant` about, with the
+    /// resolver's id and the answer: every import of a file asks.
+    static VARIANT: RefCell<(u64, PathBuf, Option<std::sync::Weak<Variant>>)> = const { RefCell::new((u64::MAX, PathBuf::new(), None)) };
+}
+
+/// The fallback of a tsconfig that failed to load, once worked out.
+type Loaded = OnceLock<Option<Arc<Fallback>>>;
 
 /// A tsconfig as the TypeScript program it describes.
 struct TsProgram {
@@ -1174,8 +1206,43 @@ impl Resolvers {
         if !self.use_custom_conditions {
             return None;
         }
-        let tsconfig = self.main.find_tsconfig(from).ok()??;
-        self.variant_of(tsconfig.path())
+        // The resolver looks the path up again each time, and loads a
+        // tsconfig that fails to load once more: asked once for a file.
+        VARIANT.with(|last| {
+            let mut last = last.borrow_mut();
+            if last.0 != self.id || last.1 != from {
+                let tsconfig = if self.unloadable_above(from) { None } else { self.main.find_tsconfig(from).ok().flatten() };
+                let found = tsconfig.and_then(|tsconfig| self.variant_of(tsconfig.path()));
+                *last = (self.id, from.to_path_buf(), found.as_ref().map(Arc::downgrade));
+                return found;
+            }
+            // Kept by the resolver for as long as it lives.
+            last.2.as_ref().and_then(std::sync::Weak::upgrade)
+        })
+    }
+
+    /// Takes the tsconfig the resolver found for `file`, whose imports are
+    /// resolved next: `variant` then has its answer.
+    fn found_tsconfig(&self, file: &Path, tsconfig: Option<&Arc<oxc_resolver::TsConfig>>) {
+        if self.use_custom_conditions {
+            let found = tsconfig.and_then(|tsconfig| self.variant_of(tsconfig.path()));
+            VARIANT.with(|last| *last.borrow_mut() = (self.id, file.to_path_buf(), found.as_ref().map(Arc::downgrade)));
+        }
+    }
+
+    /// Whether the nearest tsconfig.json above `file` fails to load. The
+    /// resolver then finds no tsconfig for any file below it, which it
+    /// works out for each file, and for each import, by loading the
+    /// tsconfig once more. `false` where the resolver doesn't read the path
+    /// as written, or doesn't start from the nearest tsconfig.json.
+    fn unloadable_above(&self, file: &Path) -> bool {
+        let as_written = file.is_absolute() && file.to_str().is_some_and(|f| !f.contains(['?', '#'])) && !file.components().any(|c| c.as_os_str() == "node_modules");
+        if !as_written || self.manual_tsconfig.is_some() || self.preserve_symlinks {
+            return false;
+        }
+        let Some(nearest) = file.parent().and_then(|dir| self.disk.tsconfig_above(dir)) else { return false };
+        // A tsconfig that can't be read is passed over for the next one up.
+        *nearest.unloadable.get_or_init(|| matches!(self.main.resolve_tsconfig(&nearest.path), Err(e) if !matches!(e, ResolveError::IOError(_))))
     }
 
     /// The resolvers for the `customConditions` of the tsconfig at `path`.
@@ -1221,12 +1288,13 @@ impl Resolvers {
     fn fallback_for(&self, file: &Path) -> Option<Arc<Fallback>> {
         let tsconfig = match &self.manual_tsconfig {
             Some(p) => p.clone(),
-            None => file.ancestors().skip(1).map(|d| d.join("tsconfig.json")).find(|p| p.is_file())?,
+            None => self.disk.tsconfig_above(file.parent()?)?.path.clone(),
         };
-        let mut map = self.fallbacks.lock().unwrap();
+        // Loaded by one thread; the others go on with other tsconfigs.
+        let loaded = self.fallbacks.lock().unwrap().entry(tsconfig.clone()).or_default().clone();
         // A base config in a workspace package is found where an install
         // would link that package for the tsconfig's own folder.
-        map.entry(tsconfig).or_insert_with_key(|p| Fallback::load(p, &|name: &str| self.workspaces.linked(p, name)).map(Arc::new)).clone()
+        loaded.get_or_init(|| Fallback::load(&tsconfig, &|name: &str| self.workspaces.linked(&tsconfig, name)).map(Arc::new)).clone()
     }
 
     /// The `paths` and `baseUrl` of the nearest tsconfig.json above `file`,
@@ -1237,7 +1305,7 @@ impl Resolvers {
         if self.manual_tsconfig.is_some() {
             return None;
         }
-        let nearest = file.ancestors().skip(1).map(|d| d.join("tsconfig.json")).find(|p| p.is_file())?;
+        let nearest = self.disk.tsconfig_above(file.parent()?)?.path.clone();
         let loaded = self.main.resolve_tsconfig(&nearest).ok()?;
         let mut map = self.unlisted.lock().unwrap();
         map.entry(nearest)
@@ -1279,7 +1347,7 @@ impl Resolvers {
     /// Notes about tsconfigs that failed to load.
     fn notes(&self) -> Vec<String> {
         let map = self.fallbacks.lock().unwrap();
-        crate::tsconfig_fallback::notes(&self.root, map.values().flatten().map(|f| &**f))
+        crate::tsconfig_fallback::notes(&self.root, map.values().filter_map(|loaded| loaded.get()?.as_deref()))
     }
 
     /// The TypeScript programs to look for a file in at `dir`: the tsconfigs
@@ -1814,7 +1882,8 @@ impl DirMemo {
         // A tsconfig that fails to load governs nothing; resolution then
         // falls back to the plain resolver, which ignores tsconfigs, plus the
         // failed tsconfig's own `paths` and `baseUrl`.
-        let found = resolver.main.find_tsconfig(file);
+        let found = if resolver.unloadable_above(file) { Err(()) } else { resolver.main.find_tsconfig(file).map_err(drop) };
+        resolver.found_tsconfig(file, found.as_ref().ok().and_then(Option::as_ref));
         // Every tsconfig.json above the file loads, and none lists it.
         let ungoverned = matches!(found, Ok(None));
         let (tsconfig, fallback) = match found {
@@ -4310,6 +4379,48 @@ export const f = (x) => [module.require("./g"), process.getBuiltinModule("fs"), 
         assert_matches_disk_plus(&s, &t, &[("src/a.ts", "import 'pkg'; import 'other';")]);
         s.refresh_resolution().unwrap();
         assert!(!s.work.graph_changed);
+    }
+
+    /// Which tsconfig governs a file is asked of the resolver once for the
+    /// file, and whether a tsconfig fails to load once for the tsconfig:
+    /// both for as long as the resolver lives, and the next one asks again.
+    #[test]
+    fn the_tsconfig_above_a_file_is_asked_once_for_each_resolver() {
+        let t = Tmp::new(
+            "tsconfig-once",
+            &[
+                ("tsconfig.json", r#"{ "extends": "missing-base/tsconfig.json", "compilerOptions": { "baseUrl": "." } }"#),
+                ("src/a.ts", "import 'src/b';"),
+                ("src/b.ts", ""),
+                ("app/tsconfig.json", r#"{ "compilerOptions": { "customConditions": ["source"] } }"#),
+                ("app/c.ts", ""),
+                ("lib/tsconfig.json", "{}"),
+                ("lib/d.ts", ""),
+            ],
+        );
+        let (a, c, d) = (t.path("src/a.ts"), t.path("app/c.ts"), t.path("lib/d.ts"));
+        let old = make_resolver(&t.0, &Options::default()).unwrap();
+        assert!(old.unloadable_above(&a) && old.main.find_tsconfig(&a).is_err());
+        assert!(!old.unloadable_above(&c) && !old.unloadable_above(&d) && old.main.find_tsconfig(&d).is_ok());
+        // Where the resolver doesn't start from the nearest tsconfig.json, it is asked itself.
+        assert!(!old.unloadable_above(&t.path("src/node_modules/p/a.ts")) && !old.unloadable_above(&t.path("src/a.ts?raw")));
+        let manual = Options { tsconfig: Some("lib/tsconfig.json".into()), ..Default::default() };
+        assert!(!make_resolver(&t.0, &manual).unwrap().unloadable_above(&a));
+        // The conditions of a file's tsconfig, file after file and again.
+        let conditions = |r: &Resolvers, file: &Path| r.variant(file).map(|v| v.main.options().condition_names[0].clone());
+        for _ in 0..2 {
+            assert_eq!((conditions(&old, &c), conditions(&old, &d), conditions(&old, &a)), (Some("source".into()), None, None));
+        }
+        // The imports resolve as they did: with the failed tsconfig's own baseUrl.
+        let s = t.session();
+        assert_eq!(s.files().iter().find(|f| f.path == a).unwrap().imports[0].target, Target::Local(t.path("src/b.ts")));
+        // The tsconfigs change: the next resolver finds them as they are.
+        t.write("tsconfig.json", r#"{ "compilerOptions": { "baseUrl": "." } }"#);
+        t.write("app/tsconfig.json", "{}");
+        t.write("lib/tsconfig.json", r#"{ "compilerOptions": { "customConditions": ["built"] } }"#);
+        let new = make_resolver(&t.0, &Options::default()).unwrap();
+        assert!(!new.unloadable_above(&a));
+        assert_eq!((conditions(&new, &c), conditions(&new, &d), conditions(&new, &a)), (None, Some("built".into()), None));
     }
 
     /// What a resolver has asked the disk it keeps for as long as it lives:
