@@ -1,0 +1,1 @@
+{ "compilerOptions": { "module": "commonjs", "moduleResolution": "bundler", "allowJs": true, "noEmit": true }, "include": ["."] }

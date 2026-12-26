@@ -1033,6 +1033,8 @@ struct Resolvers {
     exported: Mutex<HashMap<Exported, Option<PathBuf>>>,
     /// The `node_modules` directories at and above a directory, nearest first.
     node_modules: Mutex<HashMap<PathBuf, Arc<Vec<PathBuf>>>>,
+    /// Whether a tsconfig takes in the JavaScript files of a directory.
+    javascript: Mutex<HashMap<PathBuf, bool>>,
     /// The tsconfigs above a directory besides the nearest tsconfig.json,
     /// loaded when an import in it fails.
     projects: Projects,
@@ -1058,8 +1060,9 @@ struct TsProgram {
 }
 
 /// An import of one of the project's own packages through its `exports`:
-/// the package's directory, the subpath, and the conditions.
-type Exported = (PathBuf, String, Vec<String>);
+/// the package's directory, the subpath, the conditions, and whether a list
+/// of targets is read as Node reads it.
+type Exported = (PathBuf, String, Vec<String>, bool);
 
 /// What a program's `compilerOptions.types` and `typeRoots` bring into it.
 #[derive(Default)]
@@ -1256,6 +1259,20 @@ impl Resolvers {
         let json = std::fs::read(dir.join("package.json")).ok().and_then(|text| serde_json::from_slice::<serde_json::Value>(&text).ok());
         let exports = json.and_then(|mut package| package.get_mut("exports").map(serde_json::Value::take)).filter(|exports| !exports.is_null()).map(Arc::new);
         self.exports.lock().unwrap().entry(dir.to_path_buf()).or_insert(exports).clone()
+    }
+
+    /// Whether a tsconfig.json takes in the JavaScript file `file`: the
+    /// nearest one above it sets `allowJs` or `checkJs` (the one given for
+    /// every file, when one is). TypeScript resolves its imports then.
+    fn takes_javascript(&self, file: &Path) -> bool {
+        let Some(dir) = file.parent() else { return false };
+        if let Some(known) = self.javascript.lock().unwrap().get(dir) {
+            return *known;
+        }
+        let nearest = || dir.ancestors().map(|d| d.join("tsconfig.json")).find(|p| p.is_file());
+        let tsconfig = self.manual_tsconfig.clone().or_else(nearest).and_then(|p| self.main.resolve_tsconfig(&p).ok());
+        let taken = tsconfig.is_some_and(|t| t.compiler_options.allow_js.or(t.compiler_options.check_js) == Some(true));
+        *self.javascript.lock().unwrap().entry(dir.to_path_buf()).or_insert(taken)
     }
 
     /// The `node_modules` directories at and above `dir`, nearest first:
@@ -1530,6 +1547,7 @@ fn make_resolver(root: &Path, opts: &Options) -> Result<Resolvers> {
         exports: Mutex::default(),
         exported: Mutex::default(),
         node_modules: Mutex::default(),
+        javascript: Mutex::default(),
         projects: Projects::default(),
         node_names: Mutex::default(),
     })
@@ -2298,15 +2316,21 @@ fn declaration_of(output: &Path) -> Option<PathBuf> {
 /// a TypeScript or JavaScript extension is also the files TypeScript takes
 /// for it (`./src/index.js` is `src/index.ts`).
 ///
+/// A list of targets is read as TypeScript reads it, each in turn, except
+/// for an import in a JavaScript file that no tsconfig takes in (`allowJs`,
+/// `checkJs`): only Node reads that file, and Node takes the first target
+/// of a list, there or not.
+///
 /// A pattern's target that doesn't use the `*` (`"./icons/*"` with
 /// `"types": ["./icons/*.d.ts", "./icon.d.ts"]`) is one file for every name,
 /// and TypeScript takes it for a name that nothing stands behind. Here it
 /// counts for a name that some target with the `*` has a file for, under
 /// any condition (the icon's `.svg`): a misspelt name stays unresolved.
-fn exported_file(resolver: &Resolvers, package: &Path, spec: &str, conditions: &[String]) -> Option<PathBuf> {
+fn exported_file(resolver: &Resolvers, from: &Path, package: &Path, spec: &str, conditions: &[String]) -> Option<PathBuf> {
     let map = &*resolver.exports_of(package)?;
     let subpath = format!(".{}", &spec[package_name(spec).len()..]);
-    let key = (package.to_path_buf(), subpath, conditions.to_vec());
+    let as_node = is_javascript(from) && !resolver.takes_javascript(from);
+    let key = (package.to_path_buf(), subpath, conditions.to_vec(), as_node);
     if let Some(known) = resolver.exported.lock().unwrap().get(&key) {
         return known.clone();
     }
@@ -2318,8 +2342,8 @@ fn exported_file(resolver: &Resolvers, package: &Path, spec: &str, conditions: &
         files.find(|file| file.starts_with(package) && file.is_file())
     };
     let named = OnceLock::new();
-    let named = || *named.get_or_init(|| targets_of(map, subpath, None).iter().any(|(entry, fixed)| !fixed && file(entry).is_some()));
-    let found = targets_of(map, subpath, Some(conditions)).iter().find_map(|(entry, fixed)| file(entry).filter(|_| !fixed || named()));
+    let named = || *named.get_or_init(|| targets_of(map, subpath, None, false).iter().any(|(entry, fixed)| !fixed && file(entry).is_some()));
+    let found = targets_of(map, subpath, Some(conditions), as_node).iter().find_map(|(entry, fixed)| file(entry).filter(|_| !fixed || named()));
     resolver.exported.lock().unwrap().insert(key, found.clone());
     found
 }
@@ -2518,25 +2542,35 @@ fn redirected(resolver: &Resolvers, redirects: &Redirects, f: &ScannedFile, pend
 /// `subpath` (`.`, `./feature`, `#internal`) under `conditions`, in the
 /// map's order: each a path in the package (`./lib/index.js`).
 fn entries_of(map: &serde_json::Value, subpath: &str, conditions: &[String]) -> Vec<String> {
-    targets_of(map, subpath, Some(conditions)).into_iter().map(|(path, _)| path).collect()
+    targets_of(map, subpath, Some(conditions), false).into_iter().map(|(path, _)| path).collect()
 }
 
 /// `entries_of`, under every condition when `conditions` is `None`, each
 /// with whether it is a pattern's target that doesn't use the `*`: one file
-/// for every name the pattern matches.
-fn targets_of(map: &serde_json::Value, subpath: &str, conditions: Option<&[String]>) -> Vec<(String, bool)> {
+/// for every name the pattern matches. `as_node` reads a list of targets as
+/// Node does: only the first that names anything, and none past a `null`.
+fn targets_of(map: &serde_json::Value, subpath: &str, conditions: Option<&[String]>, as_node: bool) -> Vec<(String, bool)> {
     use serde_json::Value;
-    fn collect(target: &Value, star: Option<&str>, conditions: Option<&[String]>, out: &mut Vec<(String, bool)>) {
+    fn collect(target: &Value, star: Option<&str>, conditions: Option<&[String]>, as_node: bool, out: &mut Vec<(String, bool)>) {
         match target {
             Value::String(path) if path.starts_with("./") => out.push(match star {
                 Some(star) => (path.replace('*', star), !path.contains('*')),
                 None => (path.clone(), false),
             }),
-            Value::Array(targets) => targets.iter().for_each(|t| collect(t, star, conditions, out)),
+            Value::Array(targets) if as_node => {
+                let before = out.len();
+                for t in targets.iter().take_while(|t| !t.is_null()) {
+                    collect(t, star, conditions, as_node, out);
+                    if out.len() > before {
+                        break;
+                    }
+                }
+            }
+            Value::Array(targets) => targets.iter().for_each(|t| collect(t, star, conditions, as_node, out)),
             Value::Object(by_condition) => {
                 for (condition, target) in by_condition {
                     if condition == "default" || conditions.is_none_or(|c| c.contains(condition)) {
-                        collect(target, star, conditions, out);
+                        collect(target, star, conditions, as_node, out);
                     }
                 }
             }
@@ -2545,7 +2579,7 @@ fn targets_of(map: &serde_json::Value, subpath: &str, conditions: Option<&[Strin
     }
     let mut out = vec![];
     if let Some((target, star)) = entry_of(map, subpath) {
-        collect(target, star, conditions, &mut out);
+        collect(target, star, conditions, as_node, &mut out);
     }
     out
 }
@@ -2586,7 +2620,7 @@ fn resolve_listed(resolver: &Resolvers, from: &Path, spec: &str, conditions: &[S
     let package = dunce::canonicalize(&installed).ok()?;
     let map = resolver.exports_of(&package)?;
     entry_of(&map, &format!(".{}", &spec[pkg.len()..])).filter(|(target, _)| has_list(target))?;
-    Some(classify(&exported_file(resolver, &package, spec, conditions)?, spec))
+    Some(classify(&exported_file(resolver, from, &package, spec, conditions)?, spec))
 }
 
 /// A workspace package of this project (linked into node_modules, its real
@@ -2616,7 +2650,7 @@ fn resolve_unbuilt_workspace(resolver: &Resolvers, from: &Path, spec: &str, fall
     }
     if resolver.exports_of(&real).is_some() {
         let variant = resolver.variant(from);
-        let file = exported_file(resolver, &real, spec, &variant.as_ref().map_or(&resolver.main, |v| &v.main).options().condition_names)?;
+        let file = exported_file(resolver, from, &real, spec, &variant.as_ref().map_or(&resolver.main, |v| &v.main).options().condition_names)?;
         return Some(if resolver.preserve_symlinks { Target::Npm(pkg.to_string()) } else { Target::Local(file) });
     }
     // With preserve_symlinks the link is kept, as it is for a built package.
@@ -2670,7 +2704,7 @@ fn resolve_unlinked(resolver: &Resolvers, from: &Path, spec: &str, variant: Opti
     let through_exports = std::iter::once(main).chain(without).find_map(|r| r.resolve(&dir, spec).ok());
     let found = match through_exports {
         Some(res) => Some(res.into_path_buf()),
-        None => exported_file(resolver, &dir, spec, &main.options().condition_names),
+        None => exported_file(resolver, from, &dir, spec, &main.options().condition_names),
     };
     let res = match found {
         Some(path) => path,
@@ -2722,7 +2756,7 @@ fn resolve_conditioned(resolver: &Resolvers, from: &Path, spec: &str, variant: &
     // nothing too. A linked package of the project's own is its `exports`
     // entry that is there, as before an install.
     if from.ancestors().skip(1).any(|d| d.join("node_modules").join(pkg).symlink_metadata().is_ok()) {
-        let file = exported_file(resolver, &own_package(resolver, from, pkg, &resolver.node_modules_from(from.parent()?))?, spec, &variant.main.options().condition_names)?;
+        let file = exported_file(resolver, from, &own_package(resolver, from, pkg, &resolver.node_modules_from(from.parent()?))?, spec, &variant.main.options().condition_names)?;
         return Some(if resolver.preserve_symlinks { Target::Npm(pkg.to_string()) } else { Target::Local(file) });
     }
     resolve_unlinked(resolver, from, spec, Some(variant))

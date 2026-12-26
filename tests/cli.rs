@@ -142,6 +142,18 @@ fn a_list_of_exports_targets_gives_the_first_file_that_is_there_in_an_installed_
 }
 
 #[test]
+fn a_list_of_exports_targets_stays_nodes_in_javascript_that_no_tsconfig_takes_in() {
+    // A JavaScript file that a tsconfig takes in (`allowJs`) has its imports
+    // resolved by TypeScript: the first target of a list whose file is
+    // there. One that no tsconfig takes in is Node's alone, and Node takes
+    // the first target of a list, there or not: the import fails, in a
+    // package of the project's own as in an installed one.
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/exports-array");
+    assert_eq!(targets_of(&dir, "scripts/checked/run.js"), resolved(&[("@w/icons/icons/Add", "packages/icons/icon.d.ts"), ("arr/x", "arr")]));
+    assert_eq!(targets_of(&dir, "scripts/run.js"), resolved(&[("@w/icons/icons/Add", "unresolvable"), ("arr/x", "unresolvable")]));
+}
+
+#[test]
 fn why_prints_shortest_chain() {
     let (out, code) = detangle(&["why", "src/index.ts", "helper.test.ts", "-C", FIXTURE]);
     assert_eq!(code, 0);
