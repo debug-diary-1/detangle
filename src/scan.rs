@@ -1576,7 +1576,10 @@ fn resolve_unbuilt_workspace(resolver: &Resolvers, from: &Path, spec: &str, fall
     let pkg = package_name(spec);
     let sub = spec[pkg.len()..].trim_start_matches('/');
     let Some(linked) = from.ancestors().skip(1).map(|d| d.join("node_modules").join(pkg)).find(|p| p.is_dir()) else {
-        return resolve_unlinked_workspace(resolver, from, spec, fallback);
+        // A link that points at nothing is an install's, to a directory a
+        // build makes: the import fails until then, and stays reported.
+        let dangling = from.ancestors().skip(1).map(|d| d.join("node_modules").join(pkg)).any(|p| p.symlink_metadata().is_ok());
+        return if dangling { None } else { resolve_unlinked_workspace(resolver, from, spec, fallback) };
     };
     let real = dunce::canonicalize(&linked).ok()?;
     if !real.starts_with(&resolver.root) || real.components().any(|c| c.as_os_str() == "node_modules") {

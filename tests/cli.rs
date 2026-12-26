@@ -2723,3 +2723,26 @@ fn failed_imports_try_the_other_tsconfigs_that_govern_the_file() {
     ];
     assert_eq!(unresolvable(fixture), expected);
 }
+
+#[cfg(unix)]
+#[test]
+fn a_dangling_workspace_link_stays_unresolvable() {
+    // An installed project whose link for a workspace package points at build
+    // output that isn't built (pnpm with `publishConfig.directory`): Node
+    // fails there until the build, so the import stays reported. Only a
+    // package with no link at all resolves as an install would link it.
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/workspaces-fresh/npm");
+    let dir = std::env::temp_dir().join(format!("detangle-dangling-link-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    copy_dir(&fixture, &dir);
+    std::fs::create_dir_all(dir.join("node_modules/@w")).unwrap();
+    std::os::unix::fs::symlink("../../packages/lib/build", dir.join("node_modules/@w/lib")).unwrap();
+    let got = targets_of(&dir, "packages/app/src/a.ts");
+    std::fs::remove_dir_all(&dir).unwrap();
+    let of = |spec: &str| got.iter().find(|(s, _)| s == spec).map(|(_, t)| t.clone());
+    assert_eq!(
+        (of("@w/lib"), of("@w/lib/feature"), of("plain")),
+        (Some("unresolvable".to_string()), Some("unresolvable".to_string()), Some("packages/plain/lib/main.js".to_string())),
+        "{got:?}"
+    );
+}
