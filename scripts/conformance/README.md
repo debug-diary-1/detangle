@@ -1,0 +1,47 @@
+# Conformance: detangle's import resolution against the TypeScript compiler
+
+These scripts run detangle on real public projects and compare, import by import, what it resolves with what
+the TypeScript compiler resolves. They are how the first-run numbers for the resolver changes after 0.4.0 were measured, and how
+to check that a resolver change does not make them worse.
+
+## What is compared
+
+- **The reference.** One full `ts.Program` per tsconfig in the project: an import counts as resolved when the
+  compiler resolves it to a file, or when an ambient `declare module` the program includes answers it. A file in
+  no program is judged by Node's own resolution.
+- **Two tiers.** *Fresh clone*: nothing installed. Only imports that need no install are judged (relative
+  imports, tsconfig `paths`, the project's own workspace packages, ambient declarations). Imports of declared
+  packages that are not installed are counted in their own column and are not errors of detangle.
+  *Installed*: the project's own package manager has run with lifecycle scripts off, so nothing is built.
+- **False error.** An import detangle reports as `not-to-unresolvable` that the reference resolves.
+- **Different file.** Both resolve, to different files. Read these before accepting a change: the compiler
+  often picks a package's type declarations where detangle picks the file that runs, which is right for a
+  dependency graph; anything else is a bug.
+- **Detangle only.** detangle resolves, the reference does not. Expected for a workspace package whose build
+  output is absent (detangle resolves to its sources); otherwise a sign of over-resolution.
+- **Not judged.** Programs over the size cap (`--budget-sec`, 4,000 root files) and files that are not
+  JavaScript or TypeScript. Never counted as correct.
+
+A change must not hide a broken import. `seed.mjs` rewrites imports that both sides resolve into names that
+cannot exist and checks that every one is reported.
+
+## Running it
+
+```sh
+cd scripts/conformance && npm install          # TypeScript, for the reference
+export CONFORMANCE_DIR=/somewhere/with/space   # default: target/conformance
+./clone-corpus.sh                              # corpus.tsv: 258 projects at fixed commits, about 25 GB
+./run-corpus.sh ../../target/release/detangle 3      # runs the compiler once per project and saves its answers
+./remeasure.sh /path/to/another/detangle             # re-joins another binary against the saved answers
+node totals.mjs detangle other-detangle              # totals per tier over the projects both labels have
+node seed.mjs "$CONFORMANCE_DIR/corpus/<project>" workspace-package 25 --bin ../../target/release/detangle
+```
+
+A result is labelled by the binary's file name, so give each build its own name. `installed-diff.sh <old> <new>`
+lists every finding added or removed on installed copies under `$CONFORMANCE_DIR/installed/`.
+
+## Held-out projects
+
+`heldout.txt` lists projects that must not be cloned, run or looked at while resolver work is under way;
+`lib.mjs` refuses them. They are measured once, at the end, by someone who did not do the work
+(`HELDOUT_CHECK=final-check-agent-only`), and then move to `heldout-used.txt` and a new list is frozen.
