@@ -200,7 +200,14 @@ impl Root {
                 links
             }
             None => {
-                let pkg = read_json(&dir.join("package.json"));
+                // Every directory above a file is asked: most have no
+                // package.json, and most of those say nothing of workspaces
+                // (a key can only be written otherwise with an escape).
+                let text = std::fs::read_to_string(dir.join("package.json")).ok();
+                if !pnpm && text.as_deref().is_none_or(|t| !t.contains("workspaces") && !t.contains('\\')) {
+                    return None;
+                }
+                let pkg: Option<Value> = text.and_then(|t| serde_json::from_str(&t).ok());
                 if !pnpm && pkg.as_ref().is_none_or(|p| p.get("workspaces").is_none()) {
                     return None;
                 }
@@ -497,6 +504,26 @@ mod tests {
         write("packages/built/package.json", r#"{ "name": "lib" }"#);
         assert_eq!(old.link(&from, "lib"), Some((dir.join("packages/lib"), true)));
         assert_eq!(Workspaces::default().link(&from, "lib"), Some((dir.join("packages/built"), false)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A package.json is only parsed when it can have `workspaces`.
+    #[test]
+    fn a_root_is_a_package_json_with_workspaces_however_written() {
+        let dir = std::env::temp_dir().join(format!("detangle-workspace-roots-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (name, package, root) in [
+            ("plain", r#"{ "name": "a", "keywords": ["monorepo"] }"#, false),
+            ("named", r#"{ "name": "workspaces" }"#, false),
+            ("root", r#"{ "workspaces": ["packages/*"] }"#, true),
+            ("escaped", r#"{ "work\u0073paces": ["packages/*"] }"#, true),
+        ] {
+            std::fs::create_dir_all(dir.join(name).join("packages/lib")).unwrap();
+            std::fs::write(dir.join(name).join("package.json"), package).unwrap();
+            std::fs::write(dir.join(name).join("packages/lib/package.json"), r#"{ "name": "lib" }"#).unwrap();
+            let linked = Workspaces::default().linked(&dir.join(name).join("src/a.ts"), "lib");
+            assert_eq!(linked, root.then(|| dir.join(name).join("packages/lib")), "{name}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

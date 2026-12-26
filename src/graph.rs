@@ -364,6 +364,7 @@ impl Graph {
         let mut pkgs = PackageJsons::default();
         let workspaces = &self.workspaces;
         let mut installed: HashMap<(PathBuf, String), bool> = HashMap::default();
+        let mut modules = ModulesDirs::default();
         for e in &self.edges {
             let spec = &*e.specifier;
             if self.modules[e.to].kind != ModuleKind::Unresolved
@@ -378,7 +379,7 @@ impl Graph {
             let dir = file.parent().unwrap_or(&self.root).to_path_buf();
             let here = *installed
                 .entry((dir, pkg.to_string()))
-                .or_insert_with_key(|(dir, pkg)| dir.ancestors().any(|d| d.join("node_modules").join(pkg).is_dir()));
+                .or_insert_with_key(|(dir, pkg)| dir.ancestors().any(|d| modules.has(d) && d.join("node_modules").join(pkg).is_dir()));
             if !here && pkgs.classify(&file, pkg, spec) != ["npm-undeclared"] && workspaces.linked(&file, pkg).is_none() {
                 *out.entry(pkg.to_string()).or_insert(0) += 1;
             }
@@ -954,6 +955,22 @@ impl PackageDeps {
 /// of the path that is missing, and whether that part is a directory.
 type GoneEntry = (PathBuf, PathBuf, bool);
 
+/// Which directories have a `node_modules` directory, each asked once: only
+/// in one that does is there anything for a package.
+#[derive(Default)]
+struct ModulesDirs(HashMap<PathBuf, bool>);
+
+impl ModulesDirs {
+    fn has(&mut self, dir: &Path) -> bool {
+        if let Some(has) = self.0.get(dir) {
+            return *has;
+        }
+        let has = dir.join("node_modules").is_dir();
+        self.0.insert(dir.to_path_buf(), has);
+        has
+    }
+}
+
 /// Finds what an unresolvable import is missing, when that is build output
 /// (see `Graph::not_built`).
 struct Unbuilt {
@@ -971,6 +988,9 @@ struct Unbuilt {
     exported: HashMap<(PathBuf, String), Option<String>>,
     /// Package directory → its entry points that aren't there.
     gone: HashMap<PathBuf, std::rc::Rc<Vec<GoneEntry>>>,
+    modules: ModulesDirs,
+    /// Whether a path is there, each asked once.
+    there: std::cell::RefCell<HashMap<PathBuf, bool>>,
     workspaces: std::sync::Arc<crate::workspaces::Workspaces>,
     /// Folders whose missing files are not this project's build output:
     /// what a fixture, a template or an example would generate for itself
@@ -986,7 +1006,7 @@ impl Unbuilt {
         let root = dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
         let top = root.ancestors().find(|d| d.join(".git").exists()).unwrap_or(&root).to_path_buf();
         let elsewhere = regex::Regex::new(r"(^|/)(__)?(tests?|testing|e2e|fixtures?|mocks?|examples?|stories|templates?)(__)?/").ok();
-        Unbuilt { root, top, ignores: HashMap::default(), packages: HashMap::default(), own: HashMap::default(), exported: HashMap::default(), gone: HashMap::default(), workspaces, elsewhere }
+        Unbuilt { root, top, ignores: HashMap::default(), packages: HashMap::default(), own: HashMap::default(), exported: HashMap::default(), gone: HashMap::default(), modules: ModulesDirs::default(), there: Default::default(), workspaces, elsewhere }
     }
 
     /// `rel` from `base`, without touching the disk; `None` outside the root.
@@ -1010,9 +1030,11 @@ impl Unbuilt {
         let rel = path.strip_prefix(&self.root).ok()?;
         let parts = rel.components().count();
         let mut at = self.root.clone();
+        let mut there = self.there.borrow_mut();
         for (i, part) in rel.components().enumerate() {
             at.push(part);
-            if at.symlink_metadata().is_err() {
+            let known = there.get(&at).copied();
+            if !known.unwrap_or_else(|| *there.entry(at.clone()).or_insert(at.symlink_metadata().is_ok())) {
                 return Some((at, i + 1 < parts));
             }
         }
@@ -1070,7 +1092,7 @@ impl Unbuilt {
                 break;
             }
             let link = d.join("node_modules").join(pkg);
-            if link.symlink_metadata().is_ok() {
+            if self.modules.has(d) && link.symlink_metadata().is_ok() {
                 // A link to a folder of the project; anything else is an installed package.
                 installed = true;
                 found = dunce::canonicalize(&link)
