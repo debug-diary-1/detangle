@@ -5,7 +5,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { parseArgs, guardHeldOut, JOB_DIR, HARNESS_DIR, pkgNameOf, specKind, declaredWhere, listFiles, workspacePackages } from './lib.mjs';
+import ts from 'typescript';
+import { parseArgs, guardHeldOut, JOB_DIR, HARNESS_DIR, pkgNameOf, specKind, declaredWhere, listFiles, workspacePackages, readJson } from './lib.mjs';
 import { installLinks } from './links.mjs';
 
 const { pos, flags } = parseArgs(process.argv.slice(2), ['--name', '--oracle-args', '--results']);
@@ -118,6 +119,7 @@ function agree(e, o) {
     // Node's createRequire cannot be the oracle for an extensionless import written in a TypeScript file: it only
     // tries .js/.json/.node, a TypeScript-aware resolver tries .ts first. Same basename = same answer.
     if (o.oracle === 'node' && /\.[cm]?tsx?$/.test(e.file) && stripAll(o.target) === stripAll(e.target)) return 'agree-ts-importer';
+    if (earlierEntryTarget(e, o)) return 'agree-entry';
     return 'disagree';
   }
   if (o.status === 'package') return e.det === 'npm' && pkgNameOf(e.target.replace(/^node_modules\//, '')) === o.target ? 'agree' : 'disagree';
@@ -135,6 +137,63 @@ function ownerPkg(relFile) {
     if (d === root || !d.startsWith(root)) return null;
     d = path.dirname(d);
   }
+}
+function ownerDir(relFile) {
+  for (let d = path.dirname(path.join(root, relFile)); d.startsWith(root); d = path.dirname(d)) {
+    ownerPkg(path.relative(root, path.join(d, 'x')));
+    if (ownerCache.get(d)) return d;
+    if (d === root) break;
+  }
+  return null;
+}
+// `customConditions` of a tsconfig, following relative `extends` (the nearest one that sets them wins).
+const conditionsCache = new Map();
+function customConditions(cfgAbs, depth = 0) {
+  if (conditionsCache.has(cfgAbs)) return conditionsCache.get(cfgAbs);
+  let found = [];
+  const json = ts.readConfigFile(cfgAbs, p => { try { return fs.readFileSync(p, 'utf8'); } catch { return undefined; } }).config;
+  const own = json && json.compilerOptions && json.compilerOptions.customConditions;
+  if (Array.isArray(own)) found = own;
+  else if (json && depth < 8) {
+    for (const base of [].concat(json.extends || []).filter(b => typeof b === 'string' && b.startsWith('.'))) {
+      const p = path.resolve(path.dirname(cfgAbs), base);
+      const inherited = customConditions(fs.existsSync(p) ? p : p + '.json', depth + 1);
+      if (inherited.length) found = inherited;
+    }
+  }
+  conditionsCache.set(cfgAbs, found);
+  return found;
+}
+// An `exports` entry that names a file the compiler cannot load (the `.svg` behind an icon, under a condition the
+// importer's tsconfig sets) and, further down, a declaration: the compiler takes the declaration, detangle the file
+// the entry names first, which is there and is what a bundler with that condition loads. Same entry, read in the same
+// order under the same conditions: an agreement, counted apart.
+function earlierEntryTarget(e, o) {
+  if (!o.tsconfig || !/\.d\.[cm]?ts$/.test(o.target) || /\.(?:[cm]?[jt]sx?|json)$/.test(e.target)) return false;
+  const pkg = pkgNameOf(e.specifier), dir = ownerDir(o.target);
+  if (!dir || ownerCache.get(dir) !== pkg || ownerDir(e.target) !== dir) return false;
+  const exportsMap = (readJson(path.join(dir, 'package.json')) || {}).exports;
+  if (!exportsMap || typeof exportsMap !== 'object') return false;
+  const sub = '.' + e.specifier.slice(pkg.length);
+  let target = exportsMap[sub], star = null;
+  if (target === undefined) {
+    let best = -1;
+    for (const [key, value] of Object.entries(exportsMap)) {
+      const i = key.indexOf('*');
+      if (i < 0 || !sub.startsWith(key.slice(0, i)) || !sub.endsWith(key.slice(i + 1)) || sub.length <= key.length - 1 || i <= best) continue;
+      best = i; target = value; star = sub.slice(i, sub.length - (key.length - i - 1));
+    }
+  }
+  const conditions = new Set([...customConditions(path.join(root, o.tsconfig)), 'types', 'import', 'default']);
+  const named = [];
+  const walk = t => {
+    if (typeof t === 'string') named.push(path.relative(root, path.join(dir, star === null ? t : t.split('*').join(star))).split(path.sep).join('/'));
+    else if (Array.isArray(t)) t.forEach(walk);
+    else if (t && typeof t === 'object') for (const [condition, value] of Object.entries(t)) if (conditions.has(condition)) walk(value);
+  };
+  walk(target);
+  const mine = named.indexOf(e.target), theirs = named.indexOf(o.target);
+  return mine >= 0 && theirs > mine && named.slice(0, mine).every(t => !existsRel(t));
 }
 const RESOLVED = new Set(['file', 'package', 'ambient', 'builtin']);
 // Install-free tier: the oracle links every workspace package into the root node_modules. Under pnpm that link exists
@@ -164,7 +223,7 @@ const res = {
   falseErrors: [], disagreements: [], detangleOnly: [], trueErrors: [], bothUnresolvedNoProgram: [], declaredNotInstalled: [], notLinkedByInstall: [], unjudged: [], agreeSample: [], agreeRedirectSource: [],
 };
 const c = { importsTotal: edges.size, rawEdges, detangleUnresolvedEdges: unresEdges, checkNotToUnresolvable: checkUnres,
-  agree: 0, agreeAmbient: 0, agreeRedirectSource: 0, agreeLinkedPackage: 0, agreeDetangleDtsOracleSource: 0, agreeTsImporterNodeOracle: 0, detangleOnlyNoProgram: 0, disagree: 0, falseErrors: 0, falseErrorsNode10IgnoresExports: 0, detangleOnly: 0, trueErrors: 0, trueErrorsSideEffectOnly: 0, bothUnresolvedNoProgram: 0,
+  agree: 0, agreeAmbient: 0, agreeRedirectSource: 0, agreeLinkedPackage: 0, agreeDetangleDtsOracleSource: 0, agreeTsImporterNodeOracle: 0, agreeEarlierEntryTarget: 0, detangleOnlyNoProgram: 0, disagree: 0, falseErrors: 0, falseErrorsNode10IgnoresExports: 0, detangleOnly: 0, trueErrors: 0, trueErrorsSideEffectOnly: 0, bothUnresolvedNoProgram: 0,
   declaredNotInstalled: 0, declaredNotInstalledDetUnresolved: 0, declaredNotInstalledButAmbient: 0, declaredNotLinked: 0, notLinkedByInstall: 0, unjudged: 0, unjudgedDetUnresolved: 0, oracleOnly: 0 };
 const bump = (o, k) => { o[k] = (o[k] || 0) + 1; };
 // A false error. Those where a node10 program took a file the package's `exports` do not lead to are counted a second
@@ -218,6 +277,7 @@ for (const [k, e] of edges) {
     else if (a === 'agree-linked') { c.agree++; c.agreeLinkedPackage++; }
     else if (a === 'agree-dts') { c.agree++; c.agreeDetangleDtsOracleSource++; }
     else if (a === 'agree-ts-importer') { c.agree++; c.agreeTsImporterNodeOracle++; }
+    else if (a === 'agree-entry') { c.agree++; c.agreeEarlierEntryTarget++; }
     else { c.disagree++; const dk = `${e.det} vs ${o.status}` + (o.status === 'file' && e.det === 'local' ? (stripAll(o.target) === stripAll(e.target) ? ` (same name, detangle ${path.extname(e.target)} / ${o.oracle} oracle ${path.extname(o.target)})` : /(^|\/)(dist|build|lib|out)\//.test(o.target) ? ' (oracle in build output)' : ' (different file)') : '') + (o.redirectedFrom ? ' [oracle: source of a project-reference redirect]' : ''); item.kind = dk; bump(res.disagreeKinds, dk); res.disagreements.push(item); }
   } else if (e.det === 'unresolved' && oRes && tier === 'install-free' && o.status === 'ambient' && o.kind === 'bare' && declaredWhere(root, path.join(root, e.file), pkgNameOf(e.specifier))) {
     // A declared npm package that is not installed, which the project also declares as an ambient module: detangle's
@@ -260,4 +320,4 @@ if (unresEdges !== checkUnres) res.warning = `graph has ${unresEdges} unresolvab
 const outFile = path.join(resDir, `${project}.${tier}.${label}.json`);
 fs.writeFileSync(outFile, JSON.stringify(res, null, 1));
 const fe = Object.entries(res.falseErrorClasses).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${k}=${v}`).join(',') || '-';
-console.log(`${project} [${tier}, ${label}] imports=${c.importsTotal} agree=${c.agree}(+${c.agreeAmbient} ambient, +${c.agreeRedirectSource} redirect source) disagree=${c.disagree} FALSE_ERRORS=${c.falseErrors} (node10 ignoring exports ${c.falseErrorsNode10IgnoresExports}) {${fe}} detangle-only=${c.detangleOnly} true-errors=${c.trueErrors} both-unresolved-no-program=${c.bothUnresolvedNoProgram} declared-not-installed=${c.declaredNotInstalled} not-linked-by-install=${c.notLinkedByInstall} unjudged=${c.unjudged} (of which detangle-unresolved ${c.unjudgedDetUnresolved}) oracle-only=${c.oracleOnly} | check exit=${chk.code} not-to-unresolvable=${checkUnres}${res.warning ? ' WARNING ' + res.warning : ''} -> ${outFile}`);
+console.log(`${project} [${tier}, ${label}] imports=${c.importsTotal} agree=${c.agree}(+${c.agreeAmbient} ambient, +${c.agreeRedirectSource} redirect source; ${c.agreeEarlierEntryTarget} earlier target of the entry) disagree=${c.disagree} FALSE_ERRORS=${c.falseErrors} (node10 ignoring exports ${c.falseErrorsNode10IgnoresExports}) {${fe}} detangle-only=${c.detangleOnly} true-errors=${c.trueErrors} both-unresolved-no-program=${c.bothUnresolvedNoProgram} declared-not-installed=${c.declaredNotInstalled} not-linked-by-install=${c.notLinkedByInstall} unjudged=${c.unjudged} (of which detangle-unresolved ${c.unjudgedDetUnresolved}) oracle-only=${c.oracleOnly} | check exit=${chk.code} not-to-unresolvable=${checkUnres}${res.warning ? ' WARNING ' + res.warning : ''} -> ${outFile}`);

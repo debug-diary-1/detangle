@@ -20,6 +20,9 @@ to check that a resolver change does not make them worse.
 - **Different file.** Both resolve, to different files. Read these before accepting a change: the compiler
   often picks a package's type declarations where detangle picks the file that runs, which is right for a
   dependency graph; anything else is a bug.
+  One case is an agreement, counted apart: an `exports` entry that names a file the compiler cannot load under a
+  condition the importer's tsconfig sets (`"source": "./icons/*.svg"`), then a declaration (`"types"`). The
+  compiler takes the declaration, detangle the file the entry names first, which is there.
 - **Redirect source.** For an import of a referenced project whose output is not built, the compiler reads the
   project's source instead, and the reference records which file. detangle is held to that file: the same file is
   an agreement, counted apart (`agreeRedirectSource`); unresolved is a false error (class `project-reference`);
