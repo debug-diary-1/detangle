@@ -55,6 +55,6 @@ one is frozen. False errors on fresh clones, each list measured once:
 | second (branch at `b08cf2f`) | 10 | 80,627 | 3,295 | 33 | 529 of 529 |
 
 Of the 33, 22 are real: JavaScript importers of a workspace package behind a tsconfig custom condition (19)
-and a package importing itself by name (3). Known limit of `compare.mjs`: on installed copies it counts an
-import as unresolved when any module with the same id is unresolved, which over-counts false errors where a
-package resolves from some files and not from others.
+and a package importing itself by name (3). The second check also found two broken imports on an installed
+copy that the branch had stopped reporting (a workspace link pointing at unbuilt output); that is fixed after
+the check and covered by a test, and not measured on untouched projects.

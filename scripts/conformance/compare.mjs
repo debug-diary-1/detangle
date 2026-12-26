@@ -43,7 +43,10 @@ const graph = JSON.parse(gr.out);
 const rules = {};
 for (const v of violations) { const k = `${v.rule} (${v.severity})`; rules[k] = (rules[k] || 0) + 1; }
 const checkUnres = violations.filter(v => v.rule === 'not-to-unresolvable' && v.severity === 'error').length;
-const kindOf = new Map(graph.modules.map(m => [m.id, m.kind]));
+// One id can be in the graph twice, resolved from some files and unresolved from others: an edge that isn't
+// typed unresolvable is the resolved one, so on a collision the resolved kind wins.
+const kindOf = new Map();
+for (const m of graph.modules) if (!kindOf.has(m.id) || kindOf.get(m.id) === 'unresolved') kindOf.set(m.id, m.kind);
 const edges = new Map(); // file\0spec -> {file, specifier, det: 'unresolved'|'local'|'npm'|'builtin', target, n}
 let unresEdges = 0, rawEdges = 0;
 for (const m of graph.modules) {
