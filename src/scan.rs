@@ -15,7 +15,7 @@ use ignore::{WalkBuilder, WalkState};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::*;
 use oxc_ast_visit::{Visit, walk};
-use oxc_parser::Parser;
+use oxc_parser::{ParseOptions, Parser, ParserReturn};
 use oxc_resolver::{
     Resolution, ResolveError, ResolveOptions, Resolver, TsconfigDiscovery, TsconfigOptions, TsconfigReferences,
 };
@@ -1052,6 +1052,34 @@ impl DirMemo {
     }
 }
 
+/// Parses a script or module file. Node wraps a CommonJS module in a
+/// function, so a top-level `return` is legal there (it ends the module
+/// early), and only there. A `.js` file that fails to parse is parsed again
+/// allowing it, unless the file is an ES module: it has an `import` or
+/// `export`, or its package.json says `"type": "module"`. `.cjs` allows it
+/// already, `.mjs` never does, and TypeScript rejects it in every file.
+fn parse<'a>(alloc: &'a Allocator, path: &Path, source: &'a str, st: SourceType) -> ParserReturn<'a> {
+    let ret = Parser::new(alloc, source, st).parse();
+    if ret.diagnostics.is_empty()
+        || !(st.is_javascript() && st.is_unambiguous())
+        || ret.module_record.has_module_syntax
+        || in_es_module_package(path)
+    {
+        return ret;
+    }
+    let options = ParseOptions { allow_return_outside_function: true, ..ParseOptions::default() };
+    Parser::new(alloc, source, st).with_options(options).parse()
+}
+
+/// Whether the nearest package.json makes its `.js` files ES modules.
+fn in_es_module_package(path: &Path) -> bool {
+    path.ancestors()
+        .skip(1)
+        .find_map(|dir| std::fs::read(dir.join("package.json")).ok())
+        .and_then(|text| serde_json::from_slice::<serde_json::Value>(&text).ok())
+        .is_some_and(|package| package["type"] == "module")
+}
+
 fn extract(alloc: &Allocator, path: &Path, source: &str, detect: &Detect) -> (Vec<(Arc<str>, ImportFlags)>, usize) {
     let mut c = Collector { out: vec![], decorator_depth: 0, detect };
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
@@ -1061,7 +1089,7 @@ fn extract(alloc: &Allocator, path: &Path, source: &str, detect: &Detect) -> (Ve
         // Babel all accept it); TS files keep their own rules, since
         // `<T>value` casts conflict with JSX there.
         let st = if st.is_javascript() { st.with_jsx(true) } else { st };
-        let ret = Parser::new(alloc, source, st).parse();
+        let ret = parse(alloc, path, source, st);
         c.visit_program(&ret.program);
         c.comments(&ret.program, source);
         return (c.out, ret.diagnostics.len());

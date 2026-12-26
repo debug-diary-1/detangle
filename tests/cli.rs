@@ -1735,3 +1735,47 @@ fn a_closed_pipe_ends_the_run_quietly() {
         assert_eq!(out.status.signal(), Some(13), "{args:?}: {:?}", out.status);
     }
 }
+
+#[test]
+fn commonjs_may_return_at_the_top_level() {
+    // Node wraps a CommonJS module in a function, so `return` may end it
+    // early. ES modules and TypeScript files have no such wrapper.
+    let dir = std::env::temp_dir().join(format!("detangle-top-level-return-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let write = |path: &str, text: &str| {
+        let f = dir.join(path);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, text).unwrap();
+    };
+    let early = "if (!process.argv[2]) {\n\tconsole.error('usage');\n\treturn;\n}\n";
+    // A CommonJS folder in an ES module package.
+    write("package.json", r#"{"name":"r","private":true,"type":"module"}"#);
+    write("scripts/package.json", r#"{"type":"commonjs"}"#);
+    write("scripts/update.js", &format!("const dep = require('./dep');\n{early}dep(require('./late'));\n"));
+    write("scripts/dep.js", "module.exports = () => {};\n");
+    write("scripts/late.cjs", &format!("{early}module.exports = 1;\n"));
+    // Not CommonJS: by extension, by `import`, by the package's type, or TypeScript.
+    write("scripts/esm.mjs", early);
+    write("scripts/mixed.js", &format!("import './dep.js';\n{early}"));
+    write("tools/plain.js", early);
+    write("scripts/typed.ts", &format!("{early}export {{}};\n"));
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_detangle")).args(args).current_dir(&dir).env("NO_COLOR", "1").output().unwrap();
+        serde_json::from_str::<serde_json::Value>(&String::from_utf8(out.stdout).unwrap()).unwrap()
+    };
+    let affected = run(&["affected", "scripts/dep.js", "-f", "json"]);
+    let graph = run(&["graph", "-f", "json"]);
+    std::fs::remove_dir_all(&dir).unwrap();
+    let failed: Vec<&str> = affected["limitations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|l| l["code"] == "parse-errors")
+        .flat_map(|l| l["paths"].as_array().unwrap())
+        .map(|p| p.as_str().unwrap())
+        .collect();
+    assert_eq!(failed, ["scripts/esm.mjs", "scripts/mixed.js", "scripts/typed.ts", "tools/plain.js"]);
+    let update = graph["modules"].as_array().unwrap().iter().find(|m| m["id"] == "scripts/update.js").unwrap();
+    let deps: Vec<&str> = update["dependencies"].as_array().unwrap().iter().map(|d| d["module"].as_str().unwrap()).collect();
+    assert_eq!(deps, ["scripts/dep.js", "scripts/late.cjs"]);
+}
