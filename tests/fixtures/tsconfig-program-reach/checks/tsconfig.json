@@ -1,0 +1,9 @@
+{
+  "compilerOptions": {
+    "paths": {
+      "@acme/core": ["../packages/core/src/index.ts"],
+      "@acme/split": ["../packages/core/src/other.ts"]
+    }
+  },
+  "include": ["../packages/kit/src/named.ts", "../packages/kit/src/split.ts"]
+}

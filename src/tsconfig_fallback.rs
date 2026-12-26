@@ -245,8 +245,12 @@ impl Fallback {
 
     /// Where a bare `spec` may live, in the order TypeScript tries: the
     /// targets of the best-matching `paths` pattern (an exact pattern, else
-    /// the longest prefix before `*`), then `baseUrl`.
-    pub fn candidates(&self, spec: &str) -> Vec<PathBuf> {
+    /// the longest prefix before `*`), then `baseUrl`. Where the `*` matches
+    /// nothing (`@kit` under `"@kit*": ["kit*"]`), the resolver, for a
+    /// tsconfig that loads, takes it out of the target: `kit`. So do these,
+    /// which stand in for it, unless `strict`: TypeScript itself then leaves
+    /// the target as written, `kit*`, which names no file.
+    pub fn candidates(&self, spec: &str, strict: bool) -> Vec<PathBuf> {
         if spec.starts_with('.') || Path::new(spec).is_absolute() {
             return vec![];
         }
@@ -269,7 +273,7 @@ impl Fallback {
             }
         }
         let mut out: Vec<PathBuf> = best
-            .map(|(_, targets, star)| targets.iter().map(|t| self.paths_base.join(t.replacen('*', star, 1))).collect())
+            .map(|(_, targets, star)| targets.iter().map(|t| self.paths_base.join(if strict && star.is_empty() { t.clone() } else { t.replacen('*', star, 1) })).collect())
             .unwrap_or_default();
         out.extend(self.base_url.as_ref().map(|b| b.join(spec)));
         out
@@ -433,7 +437,10 @@ impl Roots {
         // TypeScript: with neither `files` nor `include`, everything under the tsconfig.
         let include = l.include.or_else(|| l.files.is_none().then(|| vec![absolute(dir, "**/*")]));
         let literal = |p: &String| PathBuf::from(p.split('/').take_while(|c| !c.contains(['*', '?', '[', ']', '{', '}', '\\'])).collect::<Vec<_>>().join("/"));
-        let under = l.files.iter().chain(&include).flatten().map(literal).collect();
+        let mut under: Vec<PathBuf> = l.files.iter().chain(&include).flatten().map(literal).collect();
+        // One directory per file: none below another.
+        under.sort();
+        under.dedup_by(|below, dir| below.starts_with(dir));
         let set = |patterns: Option<Vec<String>>| {
             let mut b = globset::GlobSetBuilder::new();
             for p in patterns? {
@@ -664,15 +671,48 @@ impl Project {
         source && self.project && self.roots.contains(file)
     }
 
+    /// The files it names among `files`, which are in `Path` order, by position.
+    pub fn named<'a>(&'a self, files: &'a [&'a Path]) -> impl Iterator<Item = usize> + 'a {
+        self.roots.under.iter().flat_map(move |dir| {
+            let first = files.partition_point(|f| *f < dir.as_path());
+            let under = files[first..].iter().take_while(move |f| f.starts_with(dir));
+            under.enumerate().filter(|(_, f)| self.governs(f)).map(move |(i, _)| first + i)
+        })
+    }
+
+    /// Whether JavaScript files are in its program: `allowJs` or `checkJs`.
+    pub fn allow_js(&self) -> bool {
+        self.roots.allow_js
+    }
+
+    /// The directories its requests for a bare name start from: `baseUrl`,
+    /// and the one its `paths` targets are relative to.
+    pub fn bases(&self) -> Vec<&Path> {
+        self.options.iter().flat_map(|o| o.base_url.as_deref().into_iter().chain([o.paths_base.as_path()])).collect()
+    }
+
+    /// The projects it lists under `references`.
+    pub fn references(&self) -> &[PathBuf] {
+        &self.references
+    }
+
+    /// What it resolves imports with, as text: two tsconfigs with the same
+    /// answer every import alike.
+    pub fn options(&self) -> String {
+        let o = self.options.as_ref().map(|o| (&o.paths, &o.paths_base, &o.base_url));
+        format!("{o:?} {:?} {}", self.suffixes, self.roots.allow_js)
+    }
+
     /// The names to try for `spec`, which failed to resolve, in TypeScript's
     /// order: each target of `paths`, then `baseUrl`, each with the
     /// `moduleSuffixes` in turn. A relative import has only its suffixed
-    /// names, and no name at all when the tsconfig has no suffixes.
-    pub fn requests(&self, spec: &str) -> Vec<String> {
+    /// names, and no name at all when the tsconfig has no suffixes. `strict`
+    /// is as for `Fallback::candidates`.
+    pub fn requests(&self, spec: &str, strict: bool) -> Vec<String> {
         let relative = spec.starts_with('.');
         let names: Vec<String> = match &self.options {
             _ if relative => vec![spec.to_string()],
-            Some(options) => options.candidates(spec).iter().map(|c| c.to_string_lossy().into_owned()).collect(),
+            Some(options) => options.candidates(spec, strict).iter().map(|c| c.to_string_lossy().into_owned()).collect(),
             None => vec![],
         };
         let suffixes = self.suffixes.iter().filter(|s| !(relative && s.is_empty()));
@@ -721,6 +761,18 @@ impl Projects {
         out
     }
 
+    /// The tsconfigs at `paths` and the projects they `references`, each once.
+    pub fn all(&self, paths: &[PathBuf], linked: &dyn Fn(&Path, &str) -> Option<PathBuf>) -> Vec<std::sync::Arc<Project>> {
+        let mut out: Vec<std::sync::Arc<Project>> = vec![];
+        let mut seen = std::collections::HashSet::new();
+        for path in paths {
+            let mut found = vec![];
+            self.add(path, 0, &mut found, linked);
+            out.extend(found.into_iter().filter(|p| seen.insert(p.tsconfig.clone())));
+        }
+        out
+    }
+
     fn add(&self, path: &Path, depth: usize, out: &mut Vec<std::sync::Arc<Project>>, linked: &dyn Fn(&Path, &str) -> Option<PathBuf>) {
         if depth > 8 || out.iter().any(|p| p.tsconfig == path) {
             return;
@@ -758,11 +810,16 @@ mod tests {
             base_url: Some(PathBuf::from("/p/src")),
             roots: None,
         };
-        let c = |s: &str| f.candidates(s).iter().map(|p| p.to_string_lossy().replace('\\', "/")).collect::<Vec<_>>();
+        let names = |s: &str, strict| f.candidates(s, strict).iter().map(|p| p.to_string_lossy().replace('\\', "/")).collect::<Vec<_>>();
+        let c = |s: &str| names(s, false);
         assert_eq!(c("@app/x"), ["/p/src/app/x", "/p/gen/x", "/p/src/@app/x"]);
         assert_eq!(c("@app/core/y"), ["/p/core/y", "/p/src/@app/core/y"]); // longest prefix wins
         assert_eq!(c("exact"), ["/p/lib/exact.ts", "/p/src/exact"]);
         assert_eq!(c("theme.css"), ["/p/styles/theme.css", "/p/src/theme.css"]);
+        // A `*` that matches nothing: as the resolver has it, and as TypeScript.
+        assert_eq!(c("@app/"), ["/p/src/app/", "/p/gen/", "/p/src/@app/"]);
+        assert_eq!(names("@app/", true), ["/p/src/app/*", "/p/gen/*", "/p/src/@app/"]);
+        assert_eq!(names("@app/x", true), c("@app/x"));
         assert_eq!(c("lodash"), ["/p/src/lodash"]);
         assert!(c("./a").is_empty());
     }

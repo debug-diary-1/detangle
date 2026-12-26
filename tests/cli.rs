@@ -3047,3 +3047,47 @@ fn relative_imports_beside_a_package_json_with_comments_resolve() {
     // `main`, which isn't read here, and the index beside it isn't guessed.
     assert_eq!(targets_of(&dir, "src/inner.ts"), resolved(&[("./pkg", "unresolvable"), ("./pkg/entry", "src/pkg/entry.ts")]));
 }
+
+/// An import that fails with the tsconfigs above its file is tried with the
+/// TypeScript programs that hold the file, wherever their tsconfig is: the
+/// ones that name it, and the ones that reach it through imports.
+#[test]
+fn failed_imports_try_the_programs_that_hold_the_file() {
+    let fixture = "tests/fixtures/tsconfig-program-reach";
+    let (out, _) = detangle(&["graph", fixture, "-f", "json"]);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let modules = v["modules"].as_array().unwrap();
+    let target = |id: &str, spec: &str| {
+        let module = modules.iter().find(|m| m["id"] == id).unwrap();
+        let dep = module["dependencies"].as_array().unwrap().iter().find(|d| d["specifier"] == spec).unwrap();
+        dep["module"].as_str().unwrap().to_string()
+    };
+    // The test project names kit.test.ts, which imports the package: its
+    // program holds the package's files, and has the alias they lack.
+    assert_eq!(target("packages/kit/src/a.ts", "@acme/core"), "packages/core/src/index.ts");
+    // A file it reaches only through an import that its own alias resolves.
+    assert_eq!(target("packages/core/src/index.ts", "@acme/leaf"), "packages/leaf/src/index.ts");
+    // A tsconfig in another folder names the file.
+    assert_eq!(target("packages/kit/src/named.ts", "@acme/core"), "packages/core/src/index.ts");
+    // "@acme/more/index" under `"@acme/more*": ["./packages/leaf/src*"]`.
+    assert_eq!(target("packages/kit/src/a.ts", "@acme/more/index"), "packages/leaf/src/index.ts");
+    // Still reported: an alias to a file that isn't there; "@acme/more",
+    // where the `*` matches nothing and TypeScript leaves the target as
+    // written; a file no program with the alias holds (nothing imports it,
+    // only an alias of another tsconfig leads to it, only a component
+    // imports it, it is JavaScript without `allowJs`, or a referenced
+    // project names it); and an alias that two programs holding the file
+    // take to different files.
+    let s = |from: &str, to: &str| (from.to_string(), to.to_string());
+    let expected = [
+        s("packages/kit/side/index.ts", "@acme/core"),
+        s("packages/kit/src/a.ts", "@acme/gone"),
+        s("packages/kit/src/a.ts", "@acme/more"),
+        s("packages/kit/src/alone.ts", "@acme/core"),
+        s("packages/kit/src/script.js", "@acme/core"),
+        s("packages/kit/src/split.ts", "@acme/split"),
+        s("packages/kit/src/viaVue.ts", "@acme/core"),
+        s("packages/ref/src/index.ts", "@acme/core"),
+    ];
+    assert_eq!(unresolvable(fixture), expected);
+}

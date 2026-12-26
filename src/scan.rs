@@ -2,7 +2,8 @@
 //! (oxc_resolver). Everything per-file runs in parallel.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::rc::Rc;
+use std::collections::{HashMap, HashSet};
 use std::time::SystemTime;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -296,7 +297,7 @@ mod cache {
                 let path = root.join(rel);
                 let raw = e.imports.iter().map(|(s, b)| (s.clone(), ImportFlags::from_bits(*b))).collect();
                 let key = path.as_os_str().to_os_string();
-                let file = ScannedFile { path, imports: vec![], parse_errors: e.errors, raw, stamp: parse_meta(&e.meta), overlaid: false };
+                let file = ScannedFile { path, imports: vec![], parse_errors: e.errors, raw, stamp: parse_meta(&e.meta), overlaid: false, by_program: vec![] };
                 let hash = (content && !e.hash.is_empty()).then(|| e.hash.clone());
                 (key, Hit { file, hash })
             })
@@ -387,6 +388,9 @@ pub struct ScannedFile {
     stamp: Stamp,
     /// `raw` comes from an editor buffer (`Session::overlay`), not the disk.
     overlaid: bool,
+    /// The imports, by position, that a TypeScript program holding the file
+    /// resolved after they had failed (`Programs`).
+    by_program: Vec<usize>,
 }
 
 /// What a rebuild had to do.
@@ -408,6 +412,8 @@ pub struct Session {
     opts: Options,
     resolver: Resolvers,
     files: Vec<ScannedFile>,
+    /// Every `tsconfig*.json` the walk came across, in path order.
+    tsconfigs: Vec<PathBuf>,
     /// Position of each file, by path; built on the first `update` (one-shot
     /// commands never need it).
     index: HashMap<PathBuf, usize>,
@@ -428,7 +434,8 @@ impl Session {
         // Walk, parse and resolve in one pass: each file is handled by the
         // walker thread that finds it, so parsing starts with the first file.
         let (fresh, seen) = (AtomicBool::new(false), AtomicUsize::new(0));
-        let mut files = walk_sources(root, dir, opts, None, |p| {
+        let tsconfigs = Mutex::new(vec![]);
+        let mut files = walk_sources(root, dir, opts, None, Some(&tsconfigs), |p| {
             let hit = cached.files.get(p.as_os_str());
             seen.fetch_add(usize::from(hit.is_some()), Ordering::Relaxed);
             let (mut f, how) = parse_file(p, hit.map(|h| &h.file), hit.and_then(|h| h.hash.as_deref()), &detect);
@@ -453,6 +460,7 @@ impl Session {
             opts: opts.clone(),
             resolver,
             files,
+            tsconfigs: sorted(tsconfigs.into_inner().unwrap()),
             index: HashMap::new(),
             conditioned: vec![],
             work: Work::default(),
@@ -503,20 +511,23 @@ impl Session {
     }
 
     /// What follows from the TypeScript programs the files are in, once
-    /// every file's imports are resolved: the conditions of a program that
-    /// reaches a file, then the modules its files declare. `fresh` are the
-    /// files just resolved again (`None`: all of them); the result says
-    /// whether an import of any other file changed.
+    /// every file's imports are resolved: the `paths` of a program that
+    /// holds a file, the conditions of one that reaches it, then the
+    /// modules its files declare. `fresh` are the files just resolved again
+    /// (`None`: all of them); the result says whether an import of any other
+    /// file changed.
     fn apply_programs(&mut self, fresh: Option<&[usize]>) -> bool {
-        let conditioned = self.apply_conditions(fresh);
-        self.apply_ambient(fresh) || conditioned
+        // The conditions come after the `paths`, as in TypeScript: what
+        // they resolved last time is put back first, for the `paths` to try.
+        let before = self.take_conditioned(fresh);
+        let named = self.apply_paths(fresh);
+        let conditioned = self.apply_conditions(fresh, before);
+        self.apply_ambient(fresh) || named || conditioned
     }
 
-    /// Resolves the failed imports of files that a TypeScript program has
-    /// without its tsconfig naming them (a named file imports them) with
-    /// that tsconfig's `customConditions`, and puts back the ones resolved
-    /// so before for a file that no such program reaches any more.
-    fn apply_conditions(&mut self, fresh: Option<&[usize]>) -> bool {
+    /// Puts back the imports that `apply_conditions` resolved last, and
+    /// gives them.
+    fn take_conditioned(&mut self, fresh: Option<&[usize]>) -> Vec<(usize, Vec<(usize, Target)>)> {
         let is_fresh = |i: usize| fresh.is_none_or(|fresh| fresh.contains(&i));
         let before = std::mem::take(&mut self.conditioned);
         // A file resolved again has them unresolved already.
@@ -525,6 +536,16 @@ impl Session {
                 self.files[*i].imports[*j].target = Target::Unresolved;
             }
         }
+        before
+    }
+
+    /// Resolves the failed imports of files that a TypeScript program has
+    /// without its tsconfig naming them (a named file imports them) with
+    /// that tsconfig's `customConditions`. `before` are the ones resolved
+    /// so last time, put back already (`take_conditioned`): a file that no
+    /// such program reaches any more keeps none.
+    fn apply_conditions(&mut self, fresh: Option<&[usize]>, before: Vec<(usize, Vec<(usize, Target)>)>) -> bool {
+        let is_fresh = |i: usize| fresh.is_none_or(|fresh| fresh.contains(&i));
         let r = &self.resolver;
         if r.use_custom_conditions && r.manual_tsconfig.is_none() {
             let reached = Reached::new(&self.files);
@@ -579,6 +600,31 @@ impl Session {
         elsewhere
     }
 
+    /// Resolves imports that failed with the tsconfigs above their file
+    /// through the TypeScript programs, anywhere in the project, that hold
+    /// the file (`Programs`), and puts back the ones a program resolved that
+    /// no longer holds the file. It comes before the conditions and the
+    /// declarations, like the tsconfigs above the file. `fresh` are the
+    /// files just resolved again; the result says whether an import of any
+    /// other file changed.
+    fn apply_paths(&mut self, fresh: Option<&[usize]>) -> bool {
+        let mut before = vec![];
+        for (i, f) in self.files.iter_mut().enumerate() {
+            for j in std::mem::take(&mut f.by_program) {
+                before.push((i, j, std::mem::replace(&mut f.imports[j].target, Target::Unresolved)));
+            }
+        }
+        let answers = Programs::answers(&self.files, &self.tsconfigs, &self.resolver);
+        let elsewhere = answers.iter().filter(|(i, _, _)| fresh.is_none_or(|fresh| !fresh.contains(i))).ne(before.iter());
+        for (i, j, target) in answers {
+            let f = &mut self.files[i];
+            f.imports[j].flags.ambient = false;
+            f.imports[j].target = target;
+            f.by_program.push(j);
+        }
+        elsewhere
+    }
+
     /// Brings the scan up to date after the given paths changed. Config
     /// changes (tsconfig, package.json) need a fresh `Session` instead.
     pub fn update(&mut self, changed: &[PathBuf]) -> Result<()> {
@@ -597,7 +643,9 @@ impl Session {
         let t = Instant::now();
         let detect = Detect::new(&self.opts);
         let dirty: Vec<usize> = if structural {
-            let paths = discover(&self.root, &self.dir, &self.opts)?;
+            let tsconfigs = Mutex::new(vec![]);
+            let paths = sorted(walk_sources(&self.root, &self.dir, &self.opts, None, Some(&tsconfigs), |p| p)?);
+            self.tsconfigs = sorted(tsconfigs.into_inner().unwrap());
             work.walked = true;
             let same_set = paths.len() == self.files.len() && paths.iter().zip(&self.files).all(|(p, f)| *p == f.path);
             if !same_set {
@@ -776,9 +824,12 @@ fn globset(patterns: &[String]) -> Result<Option<GlobSet>> {
 /// Walks `dir` (respecting .gitignore) and returns source files, filtered by
 /// the include/exclude globs, which are matched against root-relative paths.
 pub fn discover(root: &Path, dir: &Path, opts: &Options) -> Result<Vec<PathBuf>> {
-    let mut files = walk_sources(root, dir, opts, None, |p| p)?;
-    files.sort_by_cached_key(|p| path_key(p));
-    Ok(files)
+    Ok(sorted(walk_sources(root, dir, opts, None, None, |p| p)?))
+}
+
+fn sorted(mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    paths.sort_by_cached_key(|p| path_key(p));
+    paths
 }
 
 /// A sort key giving `Path::cmp`'s order (component by component) for the
@@ -792,13 +843,14 @@ fn path_key(p: &Path) -> Vec<u8> {
 /// The source files a walk would find on the way to `path` (at most `path`
 /// itself), visiting only its ancestors.
 fn walk_sources_along(root: &Path, dir: &Path, opts: &Options, path: &Path) -> Result<Vec<PathBuf>> {
-    walk_sources(root, dir, opts, Some(path), |p| p)
+    walk_sources(root, dir, opts, Some(path), None, |p| p)
 }
 
 /// Like `discover`, but maps each source file with `f` on the walker thread
 /// that found it. The results are unordered. With `only`, the walk visits
-/// just that path and the directories leading to it.
-fn walk_sources<T: Send>(root: &Path, dir: &Path, opts: &Options, only: Option<&Path>, f: impl Fn(PathBuf) -> T + Sync) -> Result<Vec<T>> {
+/// just that path and the directories leading to it. `tsconfigs` takes every
+/// `tsconfig*.json` on the way, whatever the include/exclude globs say.
+fn walk_sources<T: Send>(root: &Path, dir: &Path, opts: &Options, only: Option<&Path>, tsconfigs: Option<&Mutex<Vec<PathBuf>>>, f: impl Fn(PathBuf) -> T + Sync) -> Result<Vec<T>> {
     let include = globset(&opts.include)?;
     let exclude = globset(&opts.exclude)?;
     let filter = crate::graph::PathFilter::new(opts);
@@ -813,7 +865,14 @@ fn walk_sources<T: Send>(root: &Path, dir: &Path, opts: &Options, only: Option<&
             Box::new(|entry| {
                 let Ok(entry) = entry else { return WalkState::Continue };
                 let path = entry.path();
-                let is_source = entry.file_type().is_some_and(|t| t.is_file())
+                let is_file = entry.file_type().is_some_and(|t| t.is_file());
+                if let Some(found) = tsconfigs
+                    && is_file
+                    && entry.file_name().to_str().is_some_and(|n| n.starts_with("tsconfig") && n.ends_with(".json"))
+                {
+                    found.lock().unwrap().push(path.to_path_buf());
+                }
+                let is_source = is_file
                     && path
                         .extension()
                         .and_then(|e| e.to_str())
@@ -1309,7 +1368,7 @@ enum Scanned {
 /// its stamp is the same, or its contents hash to `prev_hash`. The result
 /// still needs `resolve`.
 fn parse_file(path: PathBuf, prev: Option<&ScannedFile>, prev_hash: Option<&str>, detect: &Detect) -> (ScannedFile, Scanned) {
-    let reuse = |prev: &ScannedFile, stamp: Stamp| ScannedFile { imports: vec![], stamp, ..prev.clone() };
+    let reuse = |prev: &ScannedFile, stamp: Stamp| ScannedFile { imports: vec![], by_program: vec![], stamp, ..prev.clone() };
     if let Some(prev) = prev
         && prev.stamp.is_some()
         && prev.stamp == stamp(&path)
@@ -1320,7 +1379,7 @@ fn parse_file(path: PathBuf, prev: Option<&ScannedFile>, prev_hash: Option<&str>
     let (source, st) = match read_source(&path) {
         Ok(r) => r,
         Err(_) => {
-            return (ScannedFile { stamp: stamp(&path), path, imports: vec![], parse_errors: 1, raw: vec![], overlaid: false }, Scanned::Parsed);
+            return (ScannedFile { stamp: stamp(&path), path, imports: vec![], parse_errors: 1, raw: vec![], overlaid: false, by_program: vec![] }, Scanned::Parsed);
         }
     };
     if let (Some(prev), Some(h)) = (prev, prev_hash)
@@ -1333,19 +1392,20 @@ fn parse_file(path: PathBuf, prev: Option<&ScannedFile>, prev_hash: Option<&str>
         alloc.reset();
         extract(&alloc, &path, &source, detect)
     });
-    (ScannedFile { path, imports: vec![], parse_errors, raw, stamp: st, overlaid: false }, Scanned::Parsed)
+    (ScannedFile { path, imports: vec![], parse_errors, raw, stamp: st, overlaid: false, by_program: vec![] }, Scanned::Parsed)
 }
 
 impl ScannedFile {
     #[cfg(test)]
     pub fn for_test(path: PathBuf, imports: Vec<Import>) -> Self {
-        ScannedFile { path, imports, parse_errors: 0, raw: vec![], stamp: None, overlaid: false }
+        ScannedFile { path, imports, parse_errors: 0, raw: vec![], stamp: None, overlaid: false, by_program: vec![] }
     }
 
     fn resolve(&mut self, resolver: &Resolvers) {
         DIR_MEMO.with(|m| {
             let mut m = m.borrow_mut();
             m.enter(resolver, &self.path);
+            self.by_program.clear();
             self.imports = self
                 .raw
                 .iter()
@@ -1460,7 +1520,7 @@ impl DirMemo {
         if let Some(t) = self.unlisted_targets.get(spec) {
             return t.clone();
         }
-        let found = unlisted.options.candidates(spec).iter().find_map(|c| resolver.plain.resolve_file(from, &c.to_string_lossy()).ok().filter(|res| !added_json(c, res.path())));
+        let found = unlisted.options.candidates(spec, false).iter().find_map(|c| resolver.plain.resolve_file(from, &c.to_string_lossy()).ok().filter(|res| !added_json(c, res.path())));
         let t = found.map(|res| classify(res.path(), spec));
         self.unlisted_targets.insert(spec.to_string(), t.clone());
         t
@@ -1489,7 +1549,7 @@ impl DirMemo {
             let t = match self.project_targets.get(&key) {
                 Some(t) => t.clone(),
                 None => {
-                    let requests = projects[index].requests(spec);
+                    let requests = projects[index].requests(spec, false);
                     let found = requests.iter().find_map(|c| resolver.plain.resolve_file(from, c).ok().filter(|res| !added_json(Path::new(c), res.path())));
                     let t = found.map(|res| classify(res.path(), spec));
                     let conditions = if package && t.is_none() { resolver.conditions_of(&projects[index].tsconfig) } else { None };
@@ -1672,7 +1732,7 @@ fn resolve(resolver: &Resolvers, from: &Path, spec: &str, fallback: Option<&Fall
     }
     // A failed tsconfig's own `paths` and `baseUrl`, tried before packages
     // as TypeScript does.
-    for c in fallback.map(|f| f.candidates(spec)).unwrap_or_default() {
+    for c in fallback.map(|f| f.candidates(spec, false)).unwrap_or_default() {
         if let Ok(res) = resolver.plain.resolve_file(from, &c.to_string_lossy()) {
             return Some(classify(res.path(), spec));
         }
@@ -2181,6 +2241,219 @@ impl Ambient {
     }
 }
 
+/// Whether TypeScript reads the file an import of this kind names. It
+/// follows `require` in JavaScript only, and none of the kinds it doesn't
+/// know.
+fn followed(fl: ImportFlags, javascript: bool) -> bool {
+    !(fl.amd || fl.resource || fl.builtin_call || fl.exotic != 0 || (fl.require && !javascript))
+}
+
+/// The scanned files a TypeScript program holds, a flag for each: `roots`,
+/// and what those reach through imports of the kinds TypeScript reads.
+/// `target` says where the program takes an import (`None`: nowhere), and
+/// `admits` whether it takes in the scanned file found there.
+fn held<'t>(
+    files: &'t [ScannedFile],
+    position: impl Fn(&Path) -> Option<usize>,
+    roots: impl Iterator<Item = usize>,
+    target: impl Fn(&'t Import) -> Option<&'t Target>,
+    admits: impl Fn(usize, &Path) -> bool,
+) -> Vec<bool> {
+    let mut inside = vec![false; files.len()];
+    let mut queue: Vec<usize> = roots.filter(|&i| !std::mem::replace(&mut inside[i], true)).collect();
+    while let Some(i) = queue.pop() {
+        let f = &files[i];
+        let js = is_javascript(&f.path);
+        for imp in f.imports.iter().filter(|imp| followed(imp.flags, js)) {
+            if let Some(Target::Local(p)) = target(imp)
+                && let Some(j) = position(p)
+                && !inside[j]
+                && admits(j, p)
+            {
+                inside[j] = true;
+                queue.push(j);
+            }
+        }
+    }
+    inside
+}
+
+/// The tsconfigs of the whole project that set `paths`, `baseUrl` or
+/// `moduleSuffixes`, as the TypeScript programs they describe. A program
+/// holds the files its tsconfig names and the files those reach through
+/// imports, and resolves the imports of each with its own options: so an
+/// import that failed with the tsconfigs above its file is tried with every
+/// program that holds the file, wherever its tsconfig is. Tsconfigs with the
+/// same options are taken together (`Group`).
+struct Programs<'a> {
+    files: &'a [ScannedFile],
+    paths: Vec<&'a Path>,
+    index: HashMap<&'a Path, usize>,
+}
+
+/// The tsconfigs with one set of options.
+struct Group<'a> {
+    projects: Vec<Arc<Project>>,
+    /// The projects they reference, at any depth.
+    referenced: Vec<Arc<Project>>,
+    /// What the options resolve the project's specifiers to, where to anything.
+    targets: HashMap<&'a str, Target>,
+}
+
+/// An import that a tsconfig's `paths` and `baseUrl` are for: not relative.
+fn by_name(imp: &Import) -> bool {
+    !imp.specifier.starts_with('.') && !Path::new(&*imp.specifier).is_absolute()
+}
+
+/// An import for a program to try: not relative, and nothing else resolved
+/// it (a declaration comes after the programs).
+fn failed(imp: &Import) -> bool {
+    (imp.target == Target::Unresolved || imp.flags.ambient) && by_name(imp)
+}
+
+/// Whether a program has the file as TypeScript or JavaScript source (it
+/// reads no other kind, a component included).
+fn in_program(p: &Path, allow_js: bool) -> bool {
+    match p.extension().and_then(|e| e.to_str()) {
+        Some("ts" | "tsx" | "mts" | "cts") => true,
+        Some("js" | "jsx" | "mjs" | "cjs") => allow_js,
+        _ => false,
+    }
+}
+
+impl<'a> Programs<'a> {
+    /// The failed imports that the programs resolve, as (file, import,
+    /// target), in order: the ones that every program holding the file and
+    /// finding a file for the import resolves to the same file. Where two
+    /// programs name different files, TypeScript has two answers and the
+    /// import stays unresolved.
+    fn answers(files: &'a [ScannedFile], tsconfigs: &[PathBuf], resolver: &Resolvers) -> Vec<(usize, usize, Target)> {
+        if resolver.manual_tsconfig.is_some() {
+            return vec![];
+        }
+        let failing: HashSet<&str> = files.iter().flat_map(|f| &f.imports).filter(|i| failed(i)).map(|i| &*i.specifier).collect();
+        if failing.is_empty() {
+            return vec![];
+        }
+        // A program takes a name through its own `paths` first: also one
+        // that the importer's own tsconfig resolved.
+        let asked = |i: &&Import| by_name(i) && (failed(i) || matches!(i.target, Target::Local(_)));
+        let specs: HashSet<&str> = files.iter().flat_map(|f| &f.imports).filter(asked).map(|i| &*i.specifier).collect();
+        let all = resolver.projects.all(tsconfigs, &|tsconfig: &Path, name: &str| resolver.workspaces.linked(tsconfig, name));
+        let mut groups: Vec<Group> = vec![];
+        let mut by_options: HashMap<String, usize> = HashMap::new();
+        for p in all.iter().filter(|p| p.resolves()) {
+            let at = *by_options.entry(p.options()).or_insert(groups.len());
+            if at == groups.len() {
+                groups.push(Group { projects: vec![], referenced: vec![], targets: HashMap::new() });
+            }
+            groups[at].projects.push(p.clone());
+        }
+        // Few groups resolve any of the failed imports: only those are walked.
+        groups.par_iter_mut().for_each(|g| g.targets = Self::targets(resolver, &g.projects[0], &specs));
+        groups.retain(|g| g.targets.keys().any(|spec| failing.contains(spec)));
+        let by_path: HashMap<&Path, &Arc<Project>> = all.iter().map(|p| (p.tsconfig.as_path(), p)).collect();
+        for g in &mut groups {
+            let mut queue: Vec<&Path> = g.projects.iter().flat_map(|p| p.references()).map(PathBuf::as_path).collect();
+            let mut seen: HashSet<&Path> = HashSet::new();
+            while let Some(path) = queue.pop() {
+                if let Some(p) = by_path.get(path).filter(|_| seen.insert(path)) {
+                    g.referenced.push((*p).clone());
+                    queue.extend(p.references().iter().map(PathBuf::as_path));
+                }
+            }
+        }
+        let paths: Vec<&Path> = files.iter().map(|f| f.path.as_path()).collect();
+        let programs = Programs { files, index: paths.iter().enumerate().map(|(i, p)| (*p, i)).collect(), paths };
+        let mut found: Vec<(usize, usize, &Target)> = groups.par_iter().flat_map_iter(|g| programs.walk(g)).collect();
+        found.sort_by_key(|(i, j, _)| (*i, *j));
+        found.dedup();
+        // What is left twice has two targets.
+        let split: HashSet<(usize, usize)> = found.windows(2).filter(|w| (w[0].0, w[0].1) == (w[1].0, w[1].1)).map(|w| (w[0].0, w[0].1)).collect();
+        found.into_iter().filter(|(i, j, _)| !split.contains(&(*i, *j))).map(|(i, j, t)| (i, j, t.clone())).collect()
+    }
+
+    /// What the options of `project` resolve each of `specs` to, where they
+    /// name a file that is there. Most name none (under `baseUrl` every
+    /// specifier is a name), so one is looked for only when each directory
+    /// on its way lists what comes next.
+    fn targets(resolver: &Resolvers, project: &Project, specs: &HashSet<&'a str>) -> HashMap<&'a str, Target> {
+        // A directory's entries in lower case, and each without its extensions.
+        type Entries = (HashSet<String>, HashSet<String>);
+        let listed: RefCell<HashMap<PathBuf, Rc<Entries>>> = RefCell::default();
+        let entries = |dir: &Path| -> Rc<Entries> {
+            if let Some(found) = listed.borrow().get(dir) {
+                return found.clone();
+            }
+            let names: HashSet<String> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().to_lowercase()).collect();
+            let stems = names.iter().filter_map(|n| n.split('.').next()).map(String::from).collect();
+            listed.borrow_mut().entry(dir.to_path_buf()).or_insert(Rc::new((names, stems))).clone()
+        };
+        let bases = project.bases();
+        let possible = |candidate: &str| {
+            let Some((base, below)) = bases.iter().find_map(|b| Some((b, Path::new(candidate).strip_prefix(b).ok()?))) else { return true };
+            let mut dir = base.to_path_buf();
+            let mut below = below.components().peekable();
+            while let Some(c) = below.next() {
+                match c {
+                    Component::ParentDir => drop(dir.pop()),
+                    Component::Normal(name) => {
+                        let name = name.to_string_lossy().to_lowercase();
+                        let (names, stems) = &*entries(&dir);
+                        // A directory has the name as written; the file at the end may add extensions.
+                        if !names.contains(&name) && (below.peek().is_some() || !stems.contains(name.split('.').next().unwrap_or_default())) {
+                            return false;
+                        }
+                        dir.push(c);
+                    }
+                    _ => {}
+                }
+            }
+            true
+        };
+        let target = |spec: &&'a str| {
+            // As TypeScript itself: nothing here stands in for the resolver.
+            let requests = project.requests(spec, true);
+            let found = requests
+                .iter()
+                .filter(|c| possible(c))
+                .find_map(|c| resolver.plain.resolve_file(&project.tsconfig, c).ok().filter(|res| !added_json(Path::new(c), res.path())))?;
+            Some((*spec, classify(found.path(), spec)))
+        };
+        specs.iter().filter_map(target).collect()
+    }
+
+    /// The failed imports that the group's options resolve in the files its
+    /// programs hold: the files their tsconfigs name, and what those import.
+    /// A relative import is followed to its file. Any other is followed
+    /// only where the group's own `paths` and `baseUrl` take it, which
+    /// TypeScript tries first: how else it resolved for the importer's own
+    /// tsconfig (another tsconfig's alias, a workspace package's sources
+    /// before a build) says nothing about this program. A file that a
+    /// referenced project names is that project's, and isn't followed.
+    fn walk<'g>(&'g self, group: &'g Group) -> Vec<(usize, usize, &'g Target)> {
+        let allow_js = group.projects[0].allow_js();
+        let roots = group.projects.iter().flat_map(|p| p.named(&self.paths));
+        let referenced: OnceLock<Vec<bool>> = OnceLock::new();
+        let referenced = |j: usize| {
+            referenced.get_or_init(|| {
+                let mut referenced = vec![false; self.files.len()];
+                group.referenced.iter().flat_map(|p| p.named(&self.paths)).for_each(|i| referenced[i] = true);
+                referenced
+            })[j]
+        };
+        let target = |imp: &'g Import| if by_name(imp) { group.targets.get(&*imp.specifier) } else { Some(&imp.target) };
+        let inside = held(self.files, |p| self.index.get(p).copied(), roots, target, |j, p| in_program(p, allow_js) && !referenced(j));
+        let mut found = vec![];
+        for (i, f) in self.files.iter().enumerate().filter(|(i, _)| inside[*i]) {
+            for (j, imp) in f.imports.iter().enumerate().filter(|(_, imp)| failed(imp)) {
+                found.extend(group.targets.get(&*imp.specifier).map(|t| (i, j, t)));
+            }
+        }
+        found
+    }
+}
+
 /// The files each TypeScript program holds beyond the ones its tsconfig
 /// names: what those reach through imports and `/// <reference>` directives,
 /// as far as they are scanned files, starting also from the project's own
@@ -2238,7 +2511,6 @@ impl<'a> Reached<'a> {
     }
 
     fn walk(&self, resolver: &Resolvers, program: &TsProgram) -> Vec<bool> {
-        let mut inside = vec![false; self.files.len()];
         // The files are in `Path` order: the ones under a directory are together.
         let named = program.roots.under.iter().flat_map(|dir| {
             let first = self.files.partition_point(|f| f.path.as_path() < dir.as_path());
@@ -2246,29 +2518,9 @@ impl<'a> Reached<'a> {
             under.enumerate().filter(|(_, f)| program.roots.contains(&f.path)).map(move |(i, _)| first + i)
         });
         let typed = resolver.types_of(program, self).local.iter().filter_map(|p| self.position(p));
-        let mut queue: Vec<usize> = named.chain(typed).collect();
-        queue.iter().for_each(|&i| inside[i] = true);
-        while let Some(i) = queue.pop() {
-            let f = &self.files[i];
-            let js = is_javascript(&f.path);
-            for imp in &f.imports {
-                let fl = imp.flags;
-                // TypeScript follows `require` in JavaScript only, and none
-                // of the other kinds; an ambient import adds no file.
-                if fl.ambient || fl.amd || fl.resource || fl.builtin_call || fl.exotic != 0 || (fl.require && !js) {
-                    continue;
-                }
-                if let Target::Local(p) = &imp.target
-                    && let Some(j) = self.position(p)
-                    && !inside[j]
-                    && (program.roots.allow_js || !is_javascript(p))
-                {
-                    inside[j] = true;
-                    queue.push(j);
-                }
-            }
-        }
-        inside
+        // An import goes where it resolved for its file; an ambient one adds no file.
+        let target = |imp: &'a Import| (!imp.flags.ambient).then_some(&imp.target);
+        held(self.files, |p| self.position(p), named.chain(typed), target, |_, p| program.roots.allow_js || !is_javascript(p))
     }
 }
 
@@ -3090,6 +3342,99 @@ export const f = (x) => [module.require("./g"), process.getBuiltinModule("fs"), 
         s.update(std::slice::from_ref(&page)).unwrap();
         assert!(!s.work.graph_changed);
         assert_eq!(target(&s), source);
+        assert_matches_disk_plus(&s, &t, &[]);
+    }
+
+    /// An import that a program elsewhere in the project resolves follows
+    /// what the program holds: in an editor buffer, in a saved file, and
+    /// with a file deleted, also when the importing file didn't change.
+    #[test]
+    fn imports_resolved_by_a_program_follow_every_kind_of_change() {
+        let paths = r#"{ "compilerOptions": { "paths": { "@x/core": ["../core/index.ts"], "virtual:x": ["../core/index.ts"] } }, "include": ["*.ts"] }"#;
+        let t = Tmp::new(
+            "programs-live",
+            &[
+                ("package.json", "{}"),
+                ("lib/tsconfig.json", r#"{ "include": ["src"] }"#),
+                ("lib/src/a.ts", "import '@x/core'; import 'virtual:x';"),
+                ("lib/src/env.d.ts", "declare module 'virtual:x' {}"),
+                ("core/index.ts", "export {};"),
+                ("test/tsconfig.json", paths),
+                ("test/a.test.ts", "export {};"),
+            ],
+        );
+        let mut s = t.session();
+        let targets = |s: &Session| -> Vec<Target> { s.files().iter().find(|f| f.path.ends_with("a.ts")).unwrap().imports.iter().map(|i| i.target.clone()).collect() };
+        let (test, core, env) = (t.path("test/a.test.ts"), Target::Local(t.path("core/index.ts")), Target::Local(t.path("lib/src/env.d.ts")));
+        // The test program doesn't hold a.ts: only the declaration answers.
+        assert_eq!(targets(&s), [Target::Unresolved, env.clone()]);
+        // It does once the test imports it, in an editor buffer: a.ts, which
+        // didn't change, takes the program's alias, before the declaration.
+        assert!(s.overlay(&test, "import '../lib/src/a';"));
+        assert!(s.work.graph_changed);
+        assert_eq!(targets(&s), [core.clone(), core.clone()]);
+        assert_matches_disk_plus(&s, &t, &[("test/a.test.ts", "import '../lib/src/a';")]);
+        // The buffer without the import again.
+        assert!(s.overlay(&test, "export {}; "));
+        assert_eq!(targets(&s), [Target::Unresolved, env.clone()]);
+        // Saved to disk.
+        t.write("test/a.test.ts", "import '../lib/src/a';");
+        s.update(std::slice::from_ref(&test)).unwrap();
+        assert!(s.work.graph_changed);
+        assert_eq!(targets(&s), [core.clone(), core.clone()]);
+        assert_matches_disk_plus(&s, &t, &[]);
+        // An unrelated save changes nothing.
+        t.write("core/index.ts", "export {}; ");
+        s.update(&[t.path("core/index.ts")]).unwrap();
+        assert!(!s.work.graph_changed);
+        assert_eq!(targets(&s), [core.clone(), core]);
+        // The test is deleted.
+        std::fs::remove_file(&test).unwrap();
+        s.update(std::slice::from_ref(&test)).unwrap();
+        assert!(s.work.graph_changed);
+        assert_eq!(targets(&s), [Target::Unresolved, env]);
+        assert_matches_disk_plus(&s, &t, &[]);
+    }
+
+    /// The `paths` of a program that holds a file come before the
+    /// `customConditions` of one that reaches it, as in TypeScript, also
+    /// when the conditions answered first and the file didn't change.
+    #[test]
+    fn a_programs_paths_come_before_the_conditions_of_another() {
+        let lib = r#"{ "name": "lib", "exports": { ".": { "source": "./src/index.ts", "default": "./dist/index.js" } } }"#;
+        let app = r#"{ "compilerOptions": { "allowJs": true, "customConditions": ["source"] }, "include": ["src/**/*.ts"] }"#;
+        let checks = r#"{ "compilerOptions": { "allowJs": true, "paths": { "lib": ["../packages/lib/alt.ts"] } }, "include": ["*.ts"] }"#;
+        let import = "import '../packages/app/src/main';";
+        let t = Tmp::new(
+            "programs-conditions",
+            &[
+                ("package.json", r#"{ "workspaces": ["packages/*"] }"#),
+                ("packages/lib/package.json", lib),
+                ("packages/lib/src/index.ts", ""),
+                ("packages/lib/alt.ts", "export {};"),
+                ("packages/app/package.json", r#"{ "name": "app" }"#),
+                ("packages/app/tsconfig.json", app),
+                ("packages/app/src/main.ts", "import './page.js';"),
+                ("packages/app/src/page.js", "import 'lib';"),
+                ("checks/tsconfig.json", checks),
+                ("checks/entry.ts", "export {};"),
+            ],
+        );
+        let mut s = t.session();
+        let target = |s: &Session| s.files().iter().find(|f| f.path.ends_with("page.js")).unwrap().imports[0].target.clone();
+        let (source, alt) = (Target::Local(t.path("packages/lib/src/index.ts")), Target::Local(t.path("packages/lib/alt.ts")));
+        let entry = t.path("checks/entry.ts");
+        // Only the program above page.js reaches it: its conditions answer.
+        assert_eq!(target(&s), source);
+        // The program with the alias holds it too, once its entry imports main.ts.
+        assert!(s.overlay(&entry, import));
+        assert_eq!(target(&s), alt);
+        assert_matches_disk_plus(&s, &t, &[("checks/entry.ts", import)]);
+        assert!(s.overlay(&entry, "export {}; "));
+        assert_eq!(target(&s), source);
+        t.write("checks/entry.ts", import);
+        s.update(std::slice::from_ref(&entry)).unwrap();
+        assert_eq!(target(&s), alt);
         assert_matches_disk_plus(&s, &t, &[]);
     }
 
