@@ -513,6 +513,69 @@ impl Extras {
     }
 }
 
+/// Where a tsconfig's program writes its output, and where its sources
+/// start: each option is the tsconfig's own, else that of the first base
+/// that sets it, relative to the tsconfig that sets it.
+#[derive(Default)]
+pub struct Emit {
+    pub out_dir: Option<PathBuf>,
+    pub declaration_dir: Option<PathBuf>,
+    pub root_dir: Option<PathBuf>,
+    pub composite: Option<bool>,
+    /// `module` and `moduleResolution`, in lower case.
+    module: Option<String>,
+    module_resolution: Option<String>,
+}
+
+impl Emit {
+    pub fn load(tsconfig: &Path, workspace: Workspace) -> Emit {
+        fn go(path: &Path, config_dir: &Path, depth: usize, workspace: Workspace, out: &mut Emit) {
+            let Some(json) = read(path) else { return };
+            let dir = path.parent().unwrap_or(Path::new("."));
+            let co = json.get("compilerOptions");
+            let own = |key: &str| {
+                let value = co?.get(key)?.as_str()?;
+                Some(crate::workspaces::normalize(&match value.strip_prefix(CONFIG_DIR) {
+                    Some(rest) => config_dir.join(rest.trim_start_matches(['/', '\\'])),
+                    None => dir.join(value),
+                }))
+            };
+            out.out_dir = out.out_dir.take().or_else(|| own("outDir"));
+            out.declaration_dir = out.declaration_dir.take().or_else(|| own("declarationDir"));
+            out.root_dir = out.root_dir.take().or_else(|| own("rootDir"));
+            out.composite = out.composite.or_else(|| co?.get("composite")?.as_bool());
+            let name = |key: &str| Some(co?.get(key)?.as_str()?.to_lowercase());
+            out.module = out.module.take().or_else(|| name("module"));
+            out.module_resolution = out.module_resolution.take().or_else(|| name("moduleResolution"));
+            if depth < 8 {
+                for base in bases(&json, dir, workspace) {
+                    go(&base, config_dir, depth + 1, workspace, out);
+                }
+            }
+        }
+        let mut out = Emit::default();
+        go(tsconfig, tsconfig.parent().unwrap_or(Path::new(".")), 0, workspace, &mut out);
+        out
+    }
+
+    /// The module resolution that reads `exports` and `imports`, if the
+    /// tsconfig has one: `Some(true)` for Node's (`node16`, `nodenext`, or a
+    /// `module` that implies it), where a file is an ES module or CommonJS;
+    /// `Some(false)` for `bundler`. `None` for `node10` and `classic`, and
+    /// when nothing is set.
+    pub fn node_exports(&self) -> Option<bool> {
+        let node = |name: &str| matches!(name, "node16" | "node18" | "node20" | "nodenext");
+        match (self.module_resolution.as_deref(), self.module.as_deref()) {
+            (Some(resolution), _) if node(resolution) => Some(true),
+            (Some("bundler"), _) => Some(false),
+            (Some(_), _) => None,
+            (None, Some(module)) if node(module) => Some(true),
+            (None, Some("preserve")) => Some(false),
+            (None, _) => None,
+        }
+    }
+}
+
 /// A tsconfig other than the nearest `tsconfig.json` that may govern a file:
 /// one next to it or further up (`tsconfig.spec.json`, `tsconfig.build.json`,
 /// a `tsconfig.json` above a nearer one), or a project one of those lists

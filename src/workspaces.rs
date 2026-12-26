@@ -302,7 +302,7 @@ fn yaml_importers(dir: &Path, doc: &str, links: &mut Links) -> bool {
 }
 
 /// `a/b/../c` → `a/c`, without touching the disk.
-fn normalize(p: &Path) -> PathBuf {
+pub(crate) fn normalize(p: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for c in p.components() {
         match c {

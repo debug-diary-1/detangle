@@ -1,0 +1,4 @@
+{
+  "compilerOptions": { "module": "NodeNext", "moduleResolution": "NodeNext", "declaration": true, "outDir": "./development/", "rootDir": "./src" },
+  "include": ["src/**/*.ts"]
+}

@@ -1,0 +1,1 @@
+{ "name": "bare", "exports": { ".": "./dist/index.js" } }

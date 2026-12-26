@@ -2888,3 +2888,51 @@ fn ignored_declaration_files_a_tsconfig_names_are_in_its_program() {
     std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!(ignored, want);
 }
+
+/// A package that imports itself by name (or through `imports`) where
+/// `exports` names output of the package's own tsconfig (`outDir`,
+/// `declarationDir`): TypeScript takes the source file the output is built
+/// from, so nothing has to be built first.
+#[test]
+fn a_package_importing_its_own_output_gets_the_source() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/own-output");
+    // `rootDir` and `outDir`, with a `.js` name whose source is `.tsx`.
+    let elements = "packages/elements/src/test/index_test.ts";
+    let mut got = targets_of(&fixture, elements);
+    got.sort();
+    assert_eq!(
+        got,
+        resolved(&[
+            ("#gone", "unresolvable"),
+            ("#internal", "packages/elements/src/internal.ts"),
+            ("elements", "packages/elements/src/index.ts"),
+            ("elements/decorators.js", "packages/elements/src/decorators.tsx"),
+            // No source file of that name, and an entry that isn't in `outDir`.
+            ("elements/gone.js", "unresolvable"),
+            ("elements/plain.js", "unresolvable"),
+        ])
+    );
+    // `declarationDir`, set over a base's options; a subpath pattern. The
+    // package is CommonJS, so the `require` entry counts: `lib/index.js` is
+    // built from `src/index.ts`, not from the `src/index.mjs` beside it.
+    let mut got = targets_of(&fixture, "packages/core/src/index.test.ts");
+    got.sort();
+    assert_eq!(
+        got,
+        resolved(&[
+            ("@own/core", "packages/core/src/index.ts"),
+            ("@own/core/utils/join", "packages/core/src/utils/join.ts"),
+            ("@own/core/utils/split", "unresolvable"),
+        ])
+    );
+    // `composite` without `rootDir`: laid out from the tsconfig's directory.
+    assert_eq!(targets_of(&fixture, "packages/comp/test/comp.test.ts"), resolved(&[("comp", "packages/comp/src/index.ts")]));
+    // Still reported: a tsconfig without `outDir`, one whose module
+    // resolution doesn't read `exports`, and another package's import of the
+    // unbuilt package.
+    assert_eq!(targets_of(&fixture, "packages/bare/src/bare.test.ts"), resolved(&[("bare", "unresolvable")]));
+    assert_eq!(targets_of(&fixture, "packages/old/src/old.test.ts"), resolved(&[("old", "unresolvable")]));
+    let mut got = targets_of(&fixture, "packages/app/src/main.ts");
+    got.sort();
+    assert_eq!(got, resolved(&[("@own/core", "unresolvable"), ("elements", "unresolvable")]));
+}

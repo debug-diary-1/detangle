@@ -1,0 +1,1 @@
+{ "compilerOptions": { "module": "es2015", "moduleResolution": "node", "outDir": "dist", "rootDir": "src" }, "include": ["src"] }

@@ -1,0 +1,1 @@
+{ "name": "own-output", "private": true, "workspaces": ["packages/*"] }

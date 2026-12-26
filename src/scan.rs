@@ -25,7 +25,7 @@ use serde::Serialize;
 
 use crate::aliases::{Aliases, Rewrite};
 use crate::config::Options;
-use crate::tsconfig_fallback::{Extras, Fallback, Project, Projects, Roots};
+use crate::tsconfig_fallback::{Emit, Extras, Fallback, Project, Projects, Roots};
 use crate::sfc;
 
 pub const SOURCE_EXTS: &[&str] =
@@ -908,6 +908,8 @@ struct TsProgram {
     extras: Extras,
     /// What `types` and `typeRoots` bring in, once looked up.
     types: OnceLock<Types>,
+    /// Where it writes its output, once looked up.
+    emit: OnceLock<Emit>,
 }
 
 /// What a program's `compilerOptions.types` and `typeRoots` bring into it.
@@ -1067,7 +1069,7 @@ impl Resolvers {
                     found.push(r.clone());
                 }
             }
-            programs.push(Arc::new(TsProgram { tsconfig, roots, extras, types: OnceLock::new() }));
+            programs.push(Arc::new(TsProgram { tsconfig, roots, extras, types: OnceLock::new(), emit: OnceLock::new() }));
         }
         self.programs.lock().unwrap().entry(dir.to_path_buf()).or_insert(Arc::new(programs)).clone()
     }
@@ -1674,7 +1676,7 @@ fn resolve(resolver: &Resolvers, from: &Path, spec: &str, fallback: Option<&Fall
                     return Some(classify(res.path(), spec));
                 }
             }
-            if let Some(t) = resolve_unbuilt_workspace(resolver, from, spec, fallback) {
+            if let Some(t) = resolve_own_output(resolver, from, spec).or_else(|| resolve_unbuilt_workspace(resolver, from, spec, fallback)) {
                 return Some(t);
             }
             // Types-only packages (`import type { X } from "estree"`) live in @types.
@@ -1688,8 +1690,129 @@ fn resolve(resolver: &Resolvers, from: &Path, spec: &str, fallback: Option<&Fall
                 Err(_) => Some(Target::Unresolved),
             }
         }
-        Err(_) => Some(Target::Unresolved),
+        Err(_) => Some(resolve_own_output(resolver, from, spec).unwrap_or(Target::Unresolved)),
     }
+}
+
+/// A package's import of itself by name, or through its `imports`, whose
+/// entry is output of the importing file's own TypeScript program and isn't
+/// built: TypeScript takes the source file that output is built from. The
+/// program is a tsconfig in the package that names the file and sets
+/// `outDir` or `declarationDir`; the entry lies in one of them, and its path
+/// from there is the source's path from `rootDir` (with `composite` and no
+/// `rootDir`, from the tsconfig's directory), with the extension the output
+/// is built from: `development/index.d.ts` is `src/index.ts`. Every entry
+/// the importer's conditions match is tried in the order `exports` has them:
+/// `import` entries for an ES module, `require` ones for CommonJS.
+fn resolve_own_output(resolver: &Resolvers, from: &Path, spec: &str) -> Option<Target> {
+    let internal = spec.starts_with('#');
+    if !internal && !is_bare(spec) {
+        return None;
+    }
+    let package = from.ancestors().skip(1).take_while(|d| d.starts_with(&resolver.root)).find(|d| d.join("package.json").is_file())?;
+    let json: serde_json::Value = serde_json::from_slice(&std::fs::read(package.join("package.json")).ok()?).ok()?;
+    let (map, subpath) = if internal {
+        (json.get("imports")?, spec.to_string())
+    } else {
+        let name = package_name(spec);
+        if json.get("name")?.as_str()? != name {
+            return None;
+        }
+        (json.get("exports")?, format!(".{}", &spec[name.len()..]))
+    };
+    let variant = resolver.variant(from);
+    let conditions = &variant.as_ref().map_or(&resolver.main, |v| &v.main).options().condition_names;
+    let es_module = match from.extension().and_then(|e| e.to_str()) {
+        Some("mts" | "mjs") => true,
+        Some("cts" | "cjs") => false,
+        _ => in_es_module_package(from),
+    };
+    for program in resolver.programs_of(from).iter().filter(|p| p.tsconfig.starts_with(package)) {
+        let emit = program.emit.get_or_init(|| Emit::load(&program.tsconfig, &|name: &str| resolver.workspaces.linked(&program.tsconfig, name)));
+        let sources = match (&emit.root_dir, emit.composite) {
+            (Some(dir), _) => dir.clone(),
+            (None, Some(true)) => program.tsconfig.parent()?.to_path_buf(),
+            _ => continue,
+        };
+        // Without one of these TypeScript reads neither `exports` nor
+        // `imports`. With Node's, a CommonJS file takes `require` entries.
+        let Some(node) = emit.node_exports() else { continue };
+        let other = if node && !es_module { "import" } else { "require" };
+        let conditions: Vec<String> = conditions.iter().filter(|c| *c != other).cloned().collect();
+        for entry in &entries_of(map, &subpath, &conditions) {
+            let output = crate::workspaces::normalize(&package.join(entry));
+            for dir in [&emit.declaration_dir, &emit.out_dir].into_iter().flatten() {
+                if let Some(source) = output.strip_prefix(dir).ok().and_then(|rest| source_of(&sources.join(rest))) {
+                    return Some(Target::Local(source));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The source file TypeScript builds the output file `output` from, when it
+/// is there: `index.js` and `index.d.ts` come from `index.tsx`, `.ts`, `.jsx`
+/// or `.js`; the `.mjs` and `.cjs` families from their own.
+fn source_of(output: &Path) -> Option<PathBuf> {
+    const FROM: [(&str, &[&str]); 6] = [
+        (".mjs", &[".mts", ".mjs"]),
+        (".cjs", &[".cts", ".cjs"]),
+        (".js", &[".tsx", ".ts", ".jsx", ".js"]),
+        (".d.mts", &[".mts", ".mjs"]),
+        (".d.cts", &[".cts", ".cjs"]),
+        (".d.ts", &[".tsx", ".ts", ".jsx", ".js"]),
+    ];
+    let name = output.to_str()?;
+    let (stem, sources) = FROM.iter().find_map(|(ext, sources)| Some((name.strip_suffix(ext)?, sources)))?;
+    sources.iter().map(|ext| PathBuf::from(format!("{stem}{ext}"))).find(|p| p.is_file())
+}
+
+/// The files that a package.json `exports` or `imports` map names for
+/// `subpath` (`.`, `./feature`, `#internal`) under `conditions`, in the
+/// map's order: each a path in the package (`./lib/index.js`).
+fn entries_of(map: &serde_json::Value, subpath: &str, conditions: &[String]) -> Vec<String> {
+    use serde_json::Value;
+    fn collect(target: &Value, star: Option<&str>, conditions: &[String], out: &mut Vec<String>) {
+        match target {
+            Value::String(path) if path.starts_with("./") => out.push(match star {
+                Some(star) => path.replace('*', star),
+                None => path.clone(),
+            }),
+            Value::Array(targets) => targets.iter().for_each(|t| collect(t, star, conditions, out)),
+            Value::Object(by_condition) => {
+                for (condition, target) in by_condition {
+                    if condition == "default" || conditions.contains(condition) {
+                        collect(target, star, conditions, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = vec![];
+    let subpaths = map.as_object().filter(|o| o.keys().any(|k| k.starts_with(['.', '#'])));
+    let Some(subpaths) = subpaths else {
+        // `exports` without subpaths is the package itself.
+        if subpath == "." {
+            collect(map, None, conditions, &mut out);
+        }
+        return out;
+    };
+    if let Some(target) = subpaths.get(subpath) {
+        collect(target, None, conditions, &mut out);
+        return out;
+    }
+    // A pattern: one `*`; the longest part before it wins.
+    let patterns = subpaths.iter().filter_map(|(key, target)| {
+        let (before, after) = key.split_once('*')?;
+        let star = subpath.strip_prefix(before)?.strip_suffix(after)?;
+        (!star.is_empty()).then_some((before.len(), star, target))
+    });
+    if let Some((_, star, target)) = patterns.max_by_key(|(before, _, _)| *before) {
+        collect(target, Some(star), conditions, &mut out);
+    }
+    out
 }
 
 /// A workspace package of this project (linked into node_modules, its real

@@ -1,0 +1,14 @@
+{
+  "name": "elements",
+  "type": "module",
+  "exports": {
+    ".": { "types": "./development/index.d.ts", "default": "./index.js" },
+    "./decorators.js": { "types": "./development/decorators.d.ts", "default": "./decorators.js" },
+    "./gone.js": { "types": "./development/gone.d.ts", "default": "./gone.js" },
+    "./plain.js": "./plain.js"
+  },
+  "imports": {
+    "#internal": { "types": "./development/internal.d.ts", "default": "./internal.js" },
+    "#gone": "./development/gone.js"
+  }
+}
