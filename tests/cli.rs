@@ -2066,9 +2066,10 @@ fn init_infer_keeps_feature_folders_apart() {
 
 #[test]
 fn init_infer_orders_the_packages_of_a_monorepo() {
-    // Packages import each other by name. Nothing is installed (a fresh
-    // clone), so those imports are unresolved: they still count as imports
-    // of the package's folder.
+    // Packages import each other by name and nothing is installed (a fresh
+    // clone). The imports of `@acme/core` resolve to its sources; those of
+    // `@acme/ui` name build output that isn't there, so they are unresolved
+    // and still count as imports of the package's folder.
     let by_name = |folder: &str, count: usize, names: &[&str]| -> Vec<(String, String)> {
         (0..count)
             .map(|i| (format!("{folder}/src/f{i}.ts"), names.iter().map(|n| format!("import '{n}';\n")).collect::<String>() + "export {};\n"))
@@ -2083,7 +2084,7 @@ fn init_infer_orders_the_packages_of_a_monorepo() {
     assert_eq!(code, 0, "{out}");
     let toml = std::fs::read_to_string(dir.join("detangle.toml")).unwrap();
     assert!(toml.contains("#   1. core\n#   2. ui\n#   3. app\n"), "{toml}");
-    assert!(toml.contains("36 of them are unresolved imports of this project's own packages"), "{toml}");
+    assert!(toml.contains("12 of them are unresolved imports of this project's own packages"), "{toml}");
     assert!(toml.contains("from = { path = '^packages/core/' }\nto = { path = '^packages/(?:app|ui)/' }"), "{toml}");
     assert!(toml.contains("from = { path = '^packages/(?:core|ui)/' }\nto = { path = '^packages/app/' }"), "{toml}");
     std::fs::write(dir.join("packages/core/src/back.ts"), "import '../../app/src/f0';\n").unwrap();
