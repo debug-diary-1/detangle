@@ -3351,6 +3351,32 @@ fn a_package_importing_itself_takes_its_referenced_build_to_the_source() {
     assert_eq!(targets_of(&fixture, "packages/selfy/src/test/t.ts"), want);
 }
 
+/// A relative import into the output folder of a referenced project is
+/// redirected to the source too: `rel` references `mainly`, which builds
+/// `src` into `dist`. An ES module names the file in full; a name nothing
+/// is built from, and a file of a project that references nothing, stay
+/// unresolvable. TypeScript 5.9's answers.
+#[test]
+fn a_relative_import_into_a_referenced_projects_output_resolves_to_the_source() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/workspace-exports");
+    const FILES: [&str; 3] = ["packages/rel/src/c.ts", "packages/rel/src/e.mts", "packages/noref/src/rel.ts"];
+    let want = [
+        resolved(&[
+            ("../../mainly/dist/one.js", "packages/mainly/src/one.ts"),
+            ("../../mainly/dist/part", "packages/mainly/src/part/index.ts"),
+            ("../../mainly/dist/two", "packages/mainly/src/two.ts"),
+            ("../../mainly/dist/gone.js", "unresolvable"),
+        ]),
+        resolved(&[
+            ("../../mainly/dist/one.js", "packages/mainly/src/one.ts"),
+            ("../../mainly/dist/two", "unresolvable"),
+            ("../../mainly/dist/part/index.js", "packages/mainly/src/part/index.ts"),
+        ]),
+        resolved(&[("../../mainly/dist/one.js", "unresolvable")]),
+    ];
+    assert_eq!(FILES.map(|f| targets_of(&fixture, f)), want);
+}
+
 /// A workspace package with `exports` resolves through them and nothing
 /// else, as it does for Node and the compiler: a subpath it doesn't export
 /// and an entry that isn't built are unresolvable, also where a file of that
@@ -3449,6 +3475,6 @@ fn a_workspace_package_with_exports_resolves_only_through_them() {
     // package doesn't have.
     let out = Command::new(env!("CARGO_BIN_EXE_detangle")).args(["check", "-f", "json"]).current_dir(&fixture).output().unwrap();
     let err = String::from_utf8(out.stderr).unwrap();
-    let note = "note: 18 imports point at build output that isn't there (packages/core/dist/, packages/mainly/dist/, packages/deep/dist/, packages/typed/dist/, packages/typed/types/): build the project and run again\n";
+    let note = "note: 21 imports point at build output that isn't there (packages/core/dist/, packages/mainly/dist/, packages/deep/dist/, packages/typed/dist/, packages/typed/types/): build the project and run again\n";
     assert!(err.contains(note), "{err}");
 }

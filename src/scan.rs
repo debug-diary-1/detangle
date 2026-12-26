@@ -604,7 +604,10 @@ impl Session {
                 let reached = Reached { programs: Mutex::new(held), ..Reached::new(&self.files) };
                 reached.link();
                 // The programs that could take one of the imports somewhere.
-                let packages: HashSet<&Path> = pending.iter().flat_map(|(_, imports)| imports).map(|(_, package)| package.as_path()).collect();
+                let mut packages: HashSet<&Path> = HashSet::new();
+                for (i, imports) in &pending {
+                    packages.extend(imports.iter().filter_map(|(j, package)| written_for(&self.files[*i].imports[*j], package)));
+                }
                 let wanted: HashSet<usize> = packages.iter().flat_map(|package| redirects.writing(r, package).to_vec()).collect();
                 let inside: Vec<_> = programs.par_iter().enumerate().map(|(at, program)| wanted.contains(&at).then(|| reached.held(r, program))).collect();
                 let holds = |at: usize, i: usize| inside[at].as_ref().and_then(|inside| inside.get()).is_some_and(|inside| inside[i]);
@@ -2415,17 +2418,37 @@ fn referenced_entry(resolver: &Resolvers, spec: &str, conditions: &[String], pac
         Some(map) => entries_of(&map, &subpath, conditions).iter().filter_map(|entry| declaration_of(&crate::workspaces::normalize(&package.join(entry)))).collect(),
         None => unexported_declarations(package, &subpath),
     };
-    for declaration in &declarations {
-        for project in resolver.referenced(program) {
-            let Some((sources, output)) = resolver.output_of(project) else { continue };
-            let source = declaration.strip_prefix(output).ok().and_then(|rest| source_of(&sources.join(rest)));
-            if let Some(source) = source.filter(|source| project.roots.contains(source)) {
-                // With preserve_symlinks the import would stay at the link: an npm package.
-                return Some(if resolver.preserve_symlinks { Target::Npm(name.to_string()) } else { Target::Local(source) });
-            }
-        }
-    }
-    None
+    // With preserve_symlinks the import would stay at the link: an npm package.
+    let source = built_from(resolver, &declarations, program)?;
+    Some(if resolver.preserve_symlinks { Target::Npm(name.to_string()) } else { Target::Local(source) })
+}
+
+/// The source file that the first of `declarations` is built from in a
+/// project `program` references: one the project names, and that is there.
+fn built_from(resolver: &Resolvers, declarations: &[PathBuf], program: &TsProgram) -> Option<PathBuf> {
+    declarations.iter().find_map(|declaration| {
+        resolver.referenced(program).iter().find_map(|project| {
+            let (sources, output) = resolver.output_of(project)?;
+            let source = source_of(&sources.join(declaration.strip_prefix(output).ok()?))?;
+            project.roots.contains(&source).then_some(source)
+        })
+    })
+}
+
+/// The source file behind a relative import of `file`, a name that isn't
+/// there, when it is unbuilt output of a project `program` references:
+/// TypeScript redirects a file it comes to by a relative path like one it
+/// comes to through a package. The declaration is the file itself, the one
+/// beside a JavaScript file, or for a name without an extension `name.d.ts`
+/// and `name/index.d.ts`: not those where the name has to be `full`, in an
+/// ES module under Node's resolution.
+fn referenced_file(resolver: &Resolvers, file: &Path, full: bool, program: &TsProgram) -> Option<Target> {
+    let declarations = match (declaration_of(file), file.to_str()) {
+        (Some(declaration), _) => vec![declaration],
+        (None, Some(name)) if !full => vec![PathBuf::from(format!("{name}.d.ts")), file.join("index.d.ts")],
+        _ => vec![],
+    };
+    built_from(resolver, &declarations, program).map(Target::Local)
 }
 
 /// The declaration files TypeScript looks for where an import names
@@ -2468,7 +2491,8 @@ struct Redirects<'a> {
 
 /// An import of a package of the project's own as one program reads it:
 /// the package's directory, the import, the conditions, and the program's
-/// position.
+/// position. A relative import: the file it names, no import, and `full`
+/// as the one condition when the name has to be the whole file name.
 type RedirectKey = (PathBuf, String, Vec<String>, usize);
 
 impl Redirects<'_> {
@@ -2486,7 +2510,8 @@ impl Redirects<'_> {
         if let Some(known) = self.targets.lock().unwrap().get(&key) {
             return known.clone();
         }
-        let found = referenced_entry(resolver, &key.1, &key.2, &key.0, &self.programs[key.3]);
+        let program = &self.programs[key.3];
+        let found = if key.1.is_empty() { referenced_file(resolver, &key.0, !key.2.is_empty(), program) } else { referenced_entry(resolver, &key.1, &key.2, &key.0, program) };
         self.targets.lock().unwrap().entry(key).or_insert(found).clone()
     }
 }
@@ -2495,14 +2520,25 @@ impl Redirects<'_> {
 /// each by position, with the package's directory. They are the ones a
 /// program's `references` can take to a source file. The package `f` is a
 /// file of is one of them under its own name, when it has `exports`
-/// (Node's self-reference, which needs no link).
+/// (Node's self-reference, which needs no link). So is a relative import
+/// that failed, with the file it names in place of a package: a program
+/// redirects that one too when the file is output of a referenced project.
 fn redirectable(resolver: &Resolvers, f: &ScannedFile) -> Vec<(usize, PathBuf)> {
     let mut found = vec![];
     let (js, Some(dir)) = (is_javascript(&f.path), f.path.parent()) else { return found };
     let mut packages: Vec<(&str, Option<PathBuf>)> = vec![];
     for (j, imp) in f.imports.iter().enumerate() {
         let spec = &*imp.specifier;
-        if !failed(imp) || !is_bare(spec) || spec.starts_with('#') || !followed(imp.flags, js) || resolver.is_builtin(spec) || resolver.aliases.rewrite(spec).is_some() {
+        if !(imp.target == Target::Unresolved || imp.flags.ambient) || !followed(imp.flags, js) {
+            continue;
+        }
+        if spec.starts_with('.') {
+            if !spec.contains(['?', '#']) {
+                found.push((j, crate::workspaces::normalize(&dir.join(spec))));
+            }
+            continue;
+        }
+        if !is_bare(spec) || spec.starts_with('#') || resolver.is_builtin(spec) || resolver.aliases.rewrite(spec).is_some() {
             continue;
         }
         let pkg = package_name(spec);
@@ -2514,6 +2550,12 @@ fn redirectable(resolver: &Resolvers, f: &ScannedFile) -> Vec<(usize, PathBuf)> 
         found.extend(packages[at].1.clone().map(|package| (j, package)));
     }
     found
+}
+
+/// The directory that a referenced project has to write into for `imp`,
+/// one of `redirectable` with its package or file, to be redirected.
+fn written_for<'p>(imp: &Import, package: &'p Path) -> Option<&'p Path> {
+    if imp.specifier.starts_with('.') { package.parent() } else { Some(package) }
 }
 
 /// The imports of `f` among `pending` (`redirectable`) that a program with
@@ -2530,12 +2572,19 @@ fn redirected(resolver: &Resolvers, redirects: &Redirects, f: &ScannedFile, pend
     let mut es_module = None;
     for (j, package) in pending {
         let imp = &f.imports[*j];
-        let programs = redirects.writing(resolver, package);
+        let file = imp.specifier.starts_with('.');
+        let Some(written) = written_for(imp, package) else { continue };
+        let programs = redirects.writing(resolver, written);
         let found = programs.iter().filter(|&&at| holds(at)).find_map(|&at| {
             let own = own.get_or_insert_with(|| resolver.programs_of(&f.path));
             let options = if own.is_empty() { std::slice::from_ref(&redirects.programs[at]) } else { &own[..] };
             let node = options.iter().any(|p| resolver.emit_of(p).node_exports() == Some(true));
             let es_module = node && *es_module.get_or_insert_with(|| is_es_module(&f.path));
+            if file {
+                // Under Node's resolution an `import` in an ES module, and an `import()` anywhere, names the file in full.
+                let full = node && !imp.flags.require && (es_module || imp.flags.dynamic);
+                return redirects.target(resolver, (package.clone(), String::new(), if full { vec!["full".to_string()] } else { vec![] }, at));
+            }
             options.iter().find_map(|p| redirects.target(resolver, (package.clone(), imp.specifier.to_string(), referencing_conditions(resolver, p, imp.flags, es_module), at)))
         });
         answers.extend(found.map(|target| (*j, target)));
