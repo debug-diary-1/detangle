@@ -608,8 +608,9 @@ impl Session {
         let programs = if r.manual_tsconfig.is_none() { r.redirecting(&self.tsconfigs) } else { vec![] };
         if !programs.is_empty() {
             let redirects = Redirects { programs: &programs, into: Mutex::default(), targets: Mutex::default() };
-            let pending = |(i, f): (usize, &ScannedFile)| Some((i, redirectable(r, f))).filter(|(_, imports)| !imports.is_empty());
-            let mut pending: Vec<(usize, Vec<(usize, PathBuf)>)> = self.files.par_iter().enumerate().filter_map(pending).collect();
+            // The files of a directory are together: what one asked stands for the next.
+            let pending = self.files.par_iter().enumerate().map_init(OwnPackages::default, |own, (i, f)| (i, redirectable(r, own, f)));
+            let mut pending: Vec<(usize, Vec<(usize, PathBuf)>)> = pending.filter(|(_, imports)| !imports.is_empty()).collect();
             // What each program holds, kept from one round to the next
             // while nothing it holds came to import a file it doesn't.
             let mut held = HashMap::new();
@@ -2848,10 +2849,12 @@ impl Redirects<'_> {
 /// (Node's self-reference, which needs no link). So is a relative import
 /// that failed, with the file it names in place of a package: a program
 /// redirects that one too when the file is output of a referenced project.
-fn redirectable(resolver: &Resolvers, f: &ScannedFile) -> Vec<(usize, PathBuf)> {
+fn redirectable(resolver: &Resolvers, own: &mut OwnPackages, f: &ScannedFile) -> Vec<(usize, PathBuf)> {
     let mut found = vec![];
     let (js, Some(dir)) = (is_javascript(&f.path), f.path.parent()) else { return found };
-    let mut packages: Vec<(&str, Option<PathBuf>)> = vec![];
+    if own.dir != dir {
+        *own = OwnPackages { dir: dir.to_path_buf(), packages: Default::default() };
+    }
     for (j, imp) in f.imports.iter().enumerate() {
         let spec = &*imp.specifier;
         if !(imp.target == Target::Unresolved || imp.flags.ambient) || !followed(imp.flags, js) {
@@ -2867,14 +2870,23 @@ fn redirectable(resolver: &Resolvers, f: &ScannedFile) -> Vec<(usize, PathBuf)> 
             continue;
         }
         let pkg = package_name(spec);
-        let at = packages.iter().position(|(name, _)| *name == pkg).unwrap_or_else(|| {
-            let own = resolver.workspaces.own(&f.path, pkg).or_else(|| own_package(resolver, &f.path, pkg, &resolver.node_modules_from(dir)));
-            packages.push((pkg, own));
-            packages.len() - 1
-        });
-        found.extend(packages[at].1.clone().map(|package| (j, package)));
+        if !own.packages.contains_key(pkg) {
+            let package = resolver.workspaces.own(&f.path, pkg).or_else(|| own_package(resolver, &f.path, pkg, &resolver.node_modules_from(dir)));
+            own.packages.insert(pkg.to_string(), package);
+        }
+        found.extend(own.packages[pkg].clone().map(|package| (j, package)));
     }
     found
+}
+
+/// What `redirectable` asked for the files of one directory: each package
+/// they import by name, with its directory when it is one of the project's
+/// own (their own package or `own_package`, the same for every file of a
+/// directory).
+#[derive(Default)]
+struct OwnPackages {
+    dir: PathBuf,
+    packages: rustc_hash::FxHashMap<String, Option<PathBuf>>,
 }
 
 /// The directory that a referenced project has to write into for `imp`,
@@ -4635,6 +4647,33 @@ export const f = (x) => [module.require("./g"), process.getBuiltinModule("fs"), 
 
     /// A file that a tsconfig doesn't name has that tsconfig's
     /// `customConditions` for as long as a named file imports it.
+    #[test]
+    fn a_package_by_name_is_asked_again_for_the_next_directory() {
+        let t = Tmp::new(
+            "redirectable",
+            &[
+                ("package.json", r#"{ "workspaces": ["packages/*"] }"#),
+                ("packages/lib/package.json", r#"{ "name": "lib", "exports": "./dist/index.js" }"#),
+                ("packages/app/package.json", r#"{ "name": "app" }"#),
+                ("packages/app/src/a.ts", "import { a } from 'lib'; import { b } from 'lib/sub'; import { c } from 'gone';"),
+                ("packages/app/src/b.ts", "import { a } from 'lib';"),
+                // Nearer than the workspace's link, and not the project's own.
+                ("tools/node_modules/lib/README", ""),
+                ("tools/x.ts", "import { a } from 'lib';"),
+            ],
+        );
+        let s = t.session();
+        let mut carried = OwnPackages::default();
+        let found: Vec<_> = s.files().iter().map(|f| redirectable(&s.resolver, &mut carried, f)).collect();
+        // What is kept from one file to the next changes nothing.
+        assert_eq!(found, s.files().iter().map(|f| redirectable(&s.resolver, &mut OwnPackages::default(), f)).collect::<Vec<_>>());
+        let of = |name: &str| found[s.files().iter().position(|f| f.path.ends_with(name)).unwrap()].clone();
+        let lib = t.path("packages/lib");
+        assert_eq!(of("a.ts"), [(0, lib.clone()), (1, lib.clone())]);
+        assert_eq!(of("b.ts"), [(0, lib)]);
+        assert_eq!(of("x.ts"), []);
+    }
+
     #[test]
     fn reached_conditions_follow_the_import_that_reaches_the_file() {
         let lib = r#"{ "name": "lib", "exports": { ".": { "source": "./src/index.ts", "default": "./dist/index.js" } } }"#;
