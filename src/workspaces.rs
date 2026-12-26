@@ -61,6 +61,11 @@ struct Root {
     links: Links,
     /// Every linked name, to answer quickly for the npm packages.
     names: HashSet<String>,
+    /// The root's packages by name, for the links the lockfile names by
+    /// package (`workspace:*`: an empty path in `links`). Finding them
+    /// reads every directory the root's patterns cover, so they are found
+    /// when an import asks for such a link, which few projects' do.
+    named: OnceLock<HashMap<String, PathBuf>>,
 }
 
 impl Workspaces {
@@ -79,7 +84,7 @@ impl Workspaces {
         let mut links = roots
             .iter()
             .filter(|r| r.names.contains(pkg))
-            .flat_map(|r| dir.ancestors().take_while(|d| d.starts_with(&r.dir)).filter_map(|d| r.links.get(d)?.get(pkg)));
+            .flat_map(|r| dir.ancestors().take_while(|d| d.starts_with(&r.dir)).filter_map(|d| r.target(d, pkg)));
         let nearest = links.next()?;
         // A link to a directory that isn't there is no package to Node,
         // which goes on up; when no link further up has one, the nearest
@@ -155,7 +160,7 @@ impl Workspaces {
     /// project is installed: only where an install puts the link in that
     /// very `node_modules`.
     pub fn linked_in(&self, dir: &Path, pkg: &str) -> Option<PathBuf> {
-        self.above(dir).iter().find_map(|r| r.links.get(dir)?.get(pkg)).cloned()
+        self.above(dir).iter().find_map(|r| r.target(dir, pkg)).cloned()
     }
 
     fn above(&self, dir: &Path) -> Arc<Vec<Arc<Root>>> {
@@ -195,22 +200,9 @@ impl Root {
         let pnpm = dir.join("pnpm-workspace.yaml").is_file();
         let lock_text = std::fs::read_to_string(&lock).ok();
         let mut links = match lock_text.as_deref().and_then(|t| pnpm_links(dir, t)) {
-            Some(mut links) => {
-                // Entries the lockfile names by package rather than by directory.
-                if links.values().flat_map(|l| l.values()).any(|t| t.as_os_str().is_empty()) {
-                    let by_name: HashMap<String, PathBuf> =
-                        members(dir).into_iter().filter_map(|(d, p)| Some((p.get("name")?.as_str()?.to_string(), d))).collect();
-                    for l in links.values_mut() {
-                        l.retain(|name, target| {
-                            if target.as_os_str().is_empty() {
-                                *target = by_name.get(name).cloned().unwrap_or_default();
-                            }
-                            !target.as_os_str().is_empty()
-                        });
-                    }
-                }
-                links
-            }
+            // (Entries the lockfile names by package rather than by
+            // directory stay so until one is asked for: `Root::target`.)
+            Some(links) => links,
             None => {
                 // Every directory above a file is asked: most have no
                 // package.json, and most of those say nothing of workspaces
@@ -254,7 +246,19 @@ impl Root {
         }
         links.retain(|_, l| !l.is_empty());
         let names = links.values().flat_map(|l| l.keys().cloned()).collect();
-        Some(Root { dir: dir.to_path_buf(), links, names })
+        Some(Root { dir: dir.to_path_buf(), links, names, named: OnceLock::new() })
+    }
+
+    /// What an install links `pkg` to in the `node_modules` of `dir`. A link
+    /// the lockfile names by package is to the root's package of that name,
+    /// if there is one.
+    fn target(&self, dir: &Path, pkg: &str) -> Option<&PathBuf> {
+        let target = self.links.get(dir)?.get(pkg)?;
+        if !target.as_os_str().is_empty() {
+            return Some(target);
+        }
+        let named = |(dir, package): (PathBuf, Value)| Some((package.get("name")?.as_str()?.to_string(), dir));
+        self.named.get_or_init(|| members(&self.dir).into_iter().filter_map(named).collect()).get(pkg)
     }
 }
 
@@ -563,6 +567,46 @@ mod tests {
             assert_eq!((w.own(&dir.join("packages/b/src/x.ts"), "b"), w.own(&dir.join("packages/b/src/x.ts"), "root")), (None, None));
             assert_eq!(w.own(&dir.join("packages/x.ts"), "root"), Some(dir.clone()));
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A link the lockfile names by package (`workspace:*`) is to the root's
+    /// package of that name, which is looked for when an import asks for
+    /// such a link: not for an npm package, nor for a link to a directory.
+    #[test]
+    fn a_link_named_by_package_is_found_when_asked_for() {
+        let dir = std::env::temp_dir().join(format!("detangle-workspace-named-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let write = |path: &str, text: &str| {
+            std::fs::create_dir_all(dir.join(path).parent().unwrap()).unwrap();
+            std::fs::write(dir.join(path), text).unwrap();
+        };
+        write("pnpm-workspace.yaml", "packages:\n  - 'packages/**'\n");
+        write("package.json", "{}");
+        for (at, name) in [("packages/app", "app"), ("packages/deep/lib", "@p/lib"), ("packages/other", "@p/other"), ("packages/twice/a", "twice"), ("packages/twice/b", "twice")] {
+            write(&format!("{at}/package.json"), &format!(r#"{{ "name": "{name}" }}"#));
+        }
+        std::fs::create_dir_all(dir.join("packages/gone")).unwrap();
+        let lock = r#"{ "lockfileVersion": "13.0", "projects": {
+            ".": { "devDependencies": { "@p/other": "workspace:*", "nowhere": "workspace:*" } },
+            "packages/app": { "dependencies": { "@p/lib": "workspace:^", "twice": "workspace:*", "nowhere": "workspace:*", "@p/other": "link:../other", "left-pad": "1.3.0" } },
+            "packages/gone": { "dependencies": { "nowhere": "workspace:*" } } } }"#;
+        write("pnpm-lock.yaml", &format!("---\nlockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    configDependencies: {{}}\n\n---\n{lock}\n"));
+        let ws = Workspaces::default();
+        let (app, gone, top) = (dir.join("packages/app/src/a.ts"), dir.join("packages/gone/g.ts"), dir.join("t.ts"));
+        let root = ws.root(&dir).unwrap();
+        assert_eq!(ws.linked(&app, "left-pad"), None);
+        assert_eq!(ws.linked(&app, "@p/other"), Some(dir.join("packages/other")));
+        assert_eq!(ws.linked(&top, "left-pad"), None);
+        assert!(root.named.get().is_none());
+        // The package of that name; the last by directory when two have it; none for a name no package has, here or further up.
+        assert_eq!(ws.linked(&app, "@p/lib"), Some(dir.join("packages/deep/lib")));
+        assert!(root.named.get().is_some());
+        assert_eq!(ws.linked(&app, "twice"), Some(dir.join("packages/twice/b")));
+        assert_eq!(ws.linked(&top, "@p/other"), Some(dir.join("packages/other")));
+        assert_eq!((ws.linked(&app, "nowhere"), ws.linked(&gone, "nowhere"), ws.linked(&top, "nowhere")), (None, None, None));
+        assert_eq!((ws.linked_in(&dir.join("packages/app"), "@p/lib"), ws.linked_in(&dir.join("packages/gone"), "nowhere")), (Some(dir.join("packages/deep/lib")), None));
+        assert_eq!(ws.linked(&gone, "@p/other"), Some(dir.join("packages/other")));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
