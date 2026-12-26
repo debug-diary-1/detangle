@@ -1,0 +1,1 @@
+{ "name": "strict", "type": "module", "dependencies": { "lib": "^1.0.0" } }

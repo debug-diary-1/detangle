@@ -986,6 +986,12 @@ impl Resolvers {
         Some(self.custom.lock().unwrap().entry(names).or_insert(v).clone())
     }
 
+    /// The resolvers for the `customConditions` of the tsconfig at `path`,
+    /// when they apply and it has some.
+    fn conditions_of(&self, path: &Path) -> Option<Arc<Variant>> {
+        self.use_custom_conditions.then(|| self.variant_of(path)).flatten()
+    }
+
     fn is_builtin(&self, spec: &str) -> bool {
         let listed = |l: &[String]| l.iter().any(|b| b == spec || b == spec.trim_start_matches("node:"));
         match &self.builtins {
@@ -1465,14 +1471,18 @@ impl DirMemo {
     /// does: a `tsconfig.*.json` next to the nearest tsconfig.json or
     /// further up, a tsconfig.json above a nearer one, or a project one of
     /// them `references`, when its `files`, `include` and `exclude` name the
-    /// file. Each applies its `paths`, `baseUrl` and `moduleSuffixes`; the
-    /// first that finds a file wins.
+    /// file. Each applies its `paths`, `baseUrl` and `moduleSuffixes`, and
+    /// its `customConditions` to a package's `exports`; the first that finds
+    /// a file wins. The nearest tsconfig.json is one of them for a
+    /// JavaScript file it takes in with `checkJs` alone.
     fn resolve_governing(&mut self, resolver: &Resolvers, from: &Path, spec: &str) -> Option<Target> {
         let projects = self.projects.get_or_insert_with(|| resolver.projects_above(from)).clone();
         if self.governed_file != from {
             self.governed_file = from.to_path_buf();
-            self.governing = (0..projects.len()).filter(|i| projects[*i].resolves() && projects[*i].governs(from)).collect();
+            let resolves = |i: &usize| projects[*i].resolves() || resolver.conditions_of(&projects[*i].tsconfig).is_some();
+            self.governing = (0..projects.len()).filter(|i| resolves(i) && projects[*i].governs(from)).collect();
         }
+        let package = is_bare(spec) && !resolver.is_builtin(spec);
         for i in 0..self.governing.len() {
             let index = self.governing[i];
             let key = (index, spec.to_string());
@@ -1482,6 +1492,8 @@ impl DirMemo {
                     let requests = projects[index].requests(spec);
                     let found = requests.iter().find_map(|c| resolver.plain.resolve_file(from, c).ok().filter(|res| !added_json(Path::new(c), res.path())));
                     let t = found.map(|res| classify(res.path(), spec));
+                    let conditions = if package && t.is_none() { resolver.conditions_of(&projects[index].tsconfig) } else { None };
+                    let t = t.or_else(|| resolve_with_conditions(resolver, from, spec, conditions.as_deref()?));
                     self.project_targets.insert(key, t.clone());
                     t
                 }
@@ -1941,6 +1953,26 @@ fn resolve_conditioned(resolver: &Resolvers, from: &Path, spec: &str, variant: &
         return None;
     }
     resolve_unlinked(resolver, from, spec, Some(variant))
+}
+
+/// A package import with the conditions of another tsconfig that names the
+/// importing file: through `node_modules`, or through the link an install
+/// would make for a workspace package, and through `exports` or `imports`
+/// only (never into the sources of an unbuilt package).
+fn resolve_with_conditions(resolver: &Resolvers, from: &Path, spec: &str, conditions: &Variant) -> Option<Target> {
+    let resolvers = || std::iter::once(&conditions.main).chain(&conditions.without_condition);
+    if let Some(res) = resolvers().find_map(|r| r.resolve_file(from, spec).ok()) {
+        return Some(classify(res.path(), spec));
+    }
+    let pkg = package_name(spec);
+    // Once something is in node_modules for the package, that decides: also
+    // a link that points at nothing, which fails until its directory is made.
+    if from.ancestors().skip(1).any(|d| d.join("node_modules").join(pkg).symlink_metadata().is_ok()) {
+        return None;
+    }
+    let (dir, _) = resolver.workspaces.link(from, pkg)?;
+    let res = resolvers().find_map(|r| r.resolve(&dir, spec).ok())?;
+    Some(if resolver.preserve_symlinks { Target::Npm(pkg.to_string()) } else { classify(res.path(), spec) })
 }
 
 /// Whether a tsconfig that names the file sets Node's module resolution

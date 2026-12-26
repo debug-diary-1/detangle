@@ -3010,3 +3010,20 @@ fn a_link_to_a_missing_directory_gives_way_to_one_further_up() {
     // `exports` that have no entry for the package itself.
     assert_eq!(unresolvable("tests/fixtures/workspaces-fresh/pnpm-nested").len(), 3);
 }
+
+/// The `customConditions` of every tsconfig that names a file count for its
+/// imports, not only those of the nearest tsconfig.json when it lists the
+/// file: a JavaScript file that a tsconfig takes in with `checkJs` alone,
+/// and a file that a tsconfig further up names too.
+#[test]
+fn custom_conditions_come_from_every_tsconfig_that_names_the_file() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/workspaces-fresh/conditions-governing");
+    let lib = resolved(&[("lib", "packages/lib/dev/index.js")]);
+    // `checkJs` without `allowJs`, in a tsconfig the package's own extends.
+    assert_eq!(targets_of(&dir, "packages/app/dev/main.js"), lib);
+    assert_eq!(targets_of(&dir, "test/all.js"), lib);
+    // The nearest tsconfig.json has no conditions; the root one names the file too.
+    assert_eq!(targets_of(&dir, "packages/strict/src/index.ts"), lib);
+    // No tsconfig names the file: the entry without the condition, which isn't built.
+    assert_eq!(targets_of(&dir, "scripts/build.js"), resolved(&[("lib", "unresolvable")]));
+}
