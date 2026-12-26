@@ -884,11 +884,14 @@ struct Resolvers {
     unlisted: Mutex<HashMap<PathBuf, Option<Arc<Unlisted>>>>,
     /// The project's workspace packages, for when nothing is installed.
     workspaces: crate::workspaces::Workspaces,
-    /// Declaration files of installed packages that the project references,
-    /// by path: the modules each declares and the files it references.
+    /// Declaration files that aren't scanned, by path: those of installed
+    /// packages that the project references and the project's own that a
+    /// tsconfig names. The modules each declares and the files it references.
     declarations: Mutex<HashMap<PathBuf, Arc<Declarations>>>,
     /// The programs with `customConditions` at and above a directory.
     conditions: Mutex<HashMap<PathBuf, Conditions>>,
+    /// The declaration files next to the scanned files that the walk left out.
+    unscanned: OnceLock<Vec<PathBuf>>,
     /// The TypeScript programs to look for a file in at a directory.
     programs: Mutex<HashMap<PathBuf, Arc<Vec<Arc<TsProgram>>>>>,
     /// The tsconfigs above a directory besides the nearest tsconfig.json,
@@ -1122,7 +1125,13 @@ impl Resolvers {
     /// installed); without `types`, every package folder in its `typeRoots`.
     /// The packages TypeScript adds by itself from `node_modules/@types`
     /// aren't looked at.
-    fn types_of<'p>(&self, program: &'p TsProgram) -> &'p Types {
+    ///
+    /// And the declaration files the tsconfig names that aren't scanned
+    /// (`scanned` has the files that are): TypeScript has every file a
+    /// tsconfig names, whatever git ignores. Looked for where the tsconfig
+    /// names a file itself, and in the directories that hold scanned files;
+    /// an ignored directory isn't read.
+    fn types_of<'p>(&self, program: &'p TsProgram, scanned: &Reached) -> &'p Types {
         program.types.get_or_init(|| {
             let (mut types, mut seen) = (Types::default(), vec![]);
             let from = &program.tsconfig;
@@ -1159,8 +1168,39 @@ impl Resolvers {
                     }
                 }
             }
+            let under = &program.roots.under;
+            let named = under.iter().filter(|p| is_declaration(p) && scanned.position(p).is_none() && p.is_file());
+            let beside = self.unscanned_declarations(scanned).iter().filter(|p| under.iter().any(|u| p.starts_with(u)));
+            let mut unscanned: Vec<&PathBuf> = named.chain(beside).filter(|p| program.roots.contains(p)).collect();
+            unscanned.sort();
+            unscanned.dedup();
+            for path in unscanned {
+                types.declared.add_project_file(self, path, scanned, &mut types.local, &mut seen);
+            }
             types.declared.sort();
             types
+        })
+    }
+
+    /// The declaration files in the directories that hold scanned files
+    /// which aren't scanned themselves, found once.
+    fn unscanned_declarations(&self, scanned: &Reached) -> &[PathBuf] {
+        self.unscanned.get_or_init(|| {
+            let dirs = scanned.dirs().iter().filter(|d| d.starts_with(&self.root));
+            let entries = dirs.flat_map(|d| std::fs::read_dir(d).into_iter().flatten().flatten());
+            // As for TypeScript, a wildcard doesn't match a hidden file.
+            let visible = entries.filter(|e| e.file_name().to_str().is_some_and(|n| !n.starts_with('.') && n.contains(".d.")));
+            visible.map(|e| e.path()).filter(|p| is_declaration(p) && scanned.position(p).is_none()).collect()
+        })
+    }
+
+    /// What the declaration file at `path` declares and references, read once.
+    fn declarations_of(&self, path: &Path) -> Arc<Declarations> {
+        let cached = self.declarations.lock().unwrap().get(path).cloned();
+        cached.unwrap_or_else(|| {
+            let d = Arc::new(Declarations::read(path));
+            self.declarations.lock().unwrap().insert(path.to_path_buf(), d.clone());
+            d
         })
     }
 
@@ -1233,6 +1273,7 @@ fn make_resolver(root: &Path, opts: &Options) -> Result<Resolvers> {
         workspaces: Default::default(),
         declarations: Mutex::default(),
         conditions: Mutex::default(),
+        unscanned: OnceLock::new(),
         programs: Mutex::default(),
         projects: Projects::default(),
     })
@@ -1847,19 +1888,12 @@ impl Ambient {
     fn add_package_file(&mut self, resolver: &Resolvers, by: &Path, from: &Path, spec: &str, seen: &mut Vec<PathBuf>) {
         let Ok(res) = resolver.resolve_file(from, spec) else { return };
         let path = res.path();
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        let is_declaration = [".d.ts", ".d.mts", ".d.cts"].iter().any(|e| name.ends_with(e));
-        if !is_declaration || seen.len() >= 256 || seen.iter().any(|p| p == path) {
+        if !is_declaration(path) || seen.len() >= 256 || seen.iter().any(|p| p == path) {
             return;
         }
         seen.push(path.to_path_buf());
         let Some(pkg) = package_from_path(path) else { return };
-        let cached = resolver.declarations.lock().unwrap().get(path).cloned();
-        let decls = cached.unwrap_or_else(|| {
-            let d = Arc::new(Declarations::read(path));
-            resolver.declarations.lock().unwrap().insert(path.to_path_buf(), d.clone());
-            d
-        });
+        let decls = resolver.declarations_of(path);
         // `@types/foo` stands for `foo`, as for a types-only package.
         let pkg = match pkg.strip_prefix("@types/") {
             Some(t) if t.contains("__") => format!("@{}", t.replacen("__", "/", 1)),
@@ -1871,6 +1905,29 @@ impl Ambient {
         }
         for r in &decls.references {
             self.add_package_file(resolver, by, path, r, seen);
+        }
+    }
+
+    /// The declarations of `path`, a declaration file of the project that
+    /// isn't scanned, and of what it references: package files, and other
+    /// files of the project that aren't scanned. A scanned file it
+    /// references goes to `local`, for the program to start from.
+    fn add_project_file(&mut self, resolver: &Resolvers, path: &Path, scanned: &Reached, local: &mut Vec<PathBuf>, seen: &mut Vec<PathBuf>) {
+        if seen.len() >= 256 || seen.iter().any(|p| p == path) {
+            return;
+        }
+        seen.push(path.to_path_buf());
+        let decls = resolver.declarations_of(path);
+        for name in &decls.names {
+            self.add(name, Declared { target: Target::Local(path.to_path_buf()), by: path.to_path_buf() });
+        }
+        for r in &decls.references {
+            match resolve(resolver, path, r, None) {
+                Some(Target::Local(p)) if scanned.position(&p).is_some() => local.push(p),
+                Some(Target::Local(p)) if is_declaration(&p) => self.add_project_file(resolver, &p, scanned, local, seen),
+                Some(Target::Npm(_)) => self.add_package_file(resolver, path, path, r, seen),
+                _ => {}
+            }
         }
     }
 
@@ -1895,7 +1952,7 @@ impl Ambient {
         let named = |d: &&Declared| d.by == from || programs.iter().any(|p| p.roots.contains(&d.by));
         let found = self.of(spec).find(named);
         let found = found.or_else(|| self.of(spec).find(|d| programs.iter().any(|p| reached.by(resolver, p, &d.by))));
-        let found = found.or_else(|| programs.iter().find_map(|p| resolver.types_of(p).declared.of(spec).next()));
+        let found = found.or_else(|| programs.iter().find_map(|p| resolver.types_of(p, reached).declared.of(spec).next()));
         found.map(|d| d.target.clone())
     }
 
@@ -1928,6 +1985,8 @@ impl Ambient {
 struct Reached<'a> {
     files: &'a [ScannedFile],
     index: OnceLock<HashMap<&'a Path, usize>>,
+    /// The directories that hold a scanned file, at any depth.
+    dirs: OnceLock<Vec<&'a Path>>,
     /// By tsconfig: for each scanned file, whether the program has it.
     programs: Mutex<HashMap<PathBuf, Arc<OnceLock<Vec<bool>>>>>,
 }
@@ -1936,9 +1995,25 @@ fn is_javascript(p: &Path) -> bool {
     p.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e, "js" | "jsx" | "mjs" | "cjs"))
 }
 
+fn is_declaration(p: &Path) -> bool {
+    p.file_name().and_then(|n| n.to_str()).is_some_and(|n| [".d.ts", ".d.mts", ".d.cts"].iter().any(|e| n.ends_with(e)))
+}
+
 impl<'a> Reached<'a> {
     fn new(files: &'a [ScannedFile]) -> Self {
-        Reached { files, index: OnceLock::new(), programs: Mutex::default() }
+        Reached { files, index: OnceLock::new(), dirs: OnceLock::new(), programs: Mutex::default() }
+    }
+
+    fn dirs(&self) -> &[&'a Path] {
+        self.dirs.get_or_init(|| {
+            let mut seen: std::collections::HashSet<&Path> = Default::default();
+            let mut dirs = vec![];
+            for f in self.files {
+                // Up to the first directory another file led to already.
+                dirs.extend(f.path.ancestors().skip(1).take_while(|d| seen.insert(d)));
+            }
+            dirs
+        })
     }
 
     fn position(&self, path: &Path) -> Option<usize> {
@@ -1966,7 +2041,7 @@ impl<'a> Reached<'a> {
             let under = self.files[first..].iter().take_while(move |f| f.path.starts_with(dir));
             under.enumerate().filter(|(_, f)| program.roots.contains(&f.path)).map(move |(i, _)| first + i)
         });
-        let typed = resolver.types_of(program).local.iter().filter_map(|p| self.position(p));
+        let typed = resolver.types_of(program, self).local.iter().filter_map(|p| self.position(p));
         let mut queue: Vec<usize> = named.chain(typed).collect();
         queue.iter().for_each(|&i| inside[i] = true);
         while let Some(i) = queue.pop() {

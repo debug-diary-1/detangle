@@ -2837,3 +2837,54 @@ fn custom_conditions_apply_to_the_files_a_program_reaches() {
         assert_eq!(linked, want);
     }
 }
+
+/// TypeScript has every file a tsconfig names, whatever git ignores. A
+/// declaration file that a framework writes and the project's .gitignore
+/// lists (env.d.ts, with `/// <reference types="framework/client" />`) still
+/// brings the modules that the framework's types declare into the program.
+#[test]
+fn ignored_declaration_files_a_tsconfig_names_are_in_its_program() {
+    let dir = std::env::temp_dir().join(format!("detangle-ignored-declarations-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let write = |rel: &str, body: &str| {
+        let p = dir.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, body).unwrap();
+    };
+    write("package.json", r#"{ "name": "site", "devDependencies": { "framework": "1.0.0" } }"#);
+    write("node_modules/framework/package.json", r#"{ "name": "framework", "version": "1.0.0", "exports": { "./client": "./client.d.ts" } }"#);
+    write("node_modules/framework/client.d.ts", "/// <reference path=\"./types/content.d.ts\" />\ndeclare module 'framework:middleware' {}\n");
+    write("node_modules/framework/types/content.d.ts", "declare module 'framework:content' {}\n");
+    write("tsconfig.json", r#"{ "include": [".gen/types.d.ts", "src"] }"#);
+    write("src/env.d.ts", "/// <reference types=\"framework/client\" />\n/// <reference path=\"./more.d.ts\" />\n");
+    write("src/more.d.ts", "declare module 'virtual:more' {}\n");
+    write(".gen/types.d.ts", "declare module 'virtual:generated' {}\n");
+    write("build/stale.d.ts", "declare module 'virtual:stale' {}\n");
+    write("src/a.ts", "import 'framework:content';\nimport 'framework:middleware';\nimport 'virtual:more';\nimport 'virtual:generated';\nimport 'framework:missing';\nimport 'virtual:stale';\n");
+    // Another program, which names none of those files.
+    write("other/tsconfig.json", r#"{ "include": ["src"] }"#);
+    write("other/src/b.ts", "import 'framework:content';\n");
+    let run = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_detangle")).args(["check", "-f", "json"]).current_dir(&dir).env("NO_COLOR", "1").output().unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let mut hits: Vec<(String, String)> = v
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|x| x["rule"] == "not-to-unresolvable")
+            .map(|x| (x["from"].as_str().unwrap().to_string(), x["to"].as_str().unwrap().to_string()))
+            .collect();
+        hits.sort();
+        hits
+    };
+    let s = |from: &str, to: &str| (from.to_string(), to.to_string());
+    // Still reported: a name nothing declares, a declaration in a folder the
+    // tsconfig doesn't name, and an import in a program without the files.
+    let want = [s("other/src/b.ts", "framework:content"), s("src/a.ts", "framework:missing"), s("src/a.ts", "virtual:stale")];
+    assert_eq!(run(), want);
+    // The same when git ignores the files the framework writes.
+    write(".gitignore", "env.d.ts\nmore.d.ts\n.gen/\nbuild/\n");
+    let ignored = run();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(ignored, want);
+}
