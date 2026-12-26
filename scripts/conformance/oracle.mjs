@@ -113,6 +113,9 @@ function packageHasExports(resolved, spec) {
 // A node10 program does not read `exports`. True when the file it took for `spec` is one the package's `exports` do not
 // lead to: the same import resolved with the program's options under a resolution that reads `exports`, as an
 // `import` and as a `require`, comes to another file or to none.
+// A name that matches a `paths` pattern is tested like any other: the pattern's target may not be there, and the
+// program then goes on to the package's folder. The other resolution has the same `paths`, so an answer that did
+// come through them is the same under both and is not marked.
 function ignoresExports(spec, containingFile, options, resolved) {
   if (!packageHasExports(resolved, spec)) return false;
   const alt = { ...options, moduleResolution: ts.ModuleResolutionKind.Bundler };
@@ -226,7 +229,7 @@ for (let qi = 0; qi < queue.length; qi++) {
         row.via = row.kind === 'relative' ? 'relative' : pm && row.status === 'file' ? 'paths' : row.status === 'package' ? 'node_modules'
           : ws.byName.has(pkgNameOf(spec)) ? 'workspace' : options.baseUrl ? 'baseUrl' : 'other';
         if (row.status === 'file' && hasReferences) { const src = redirectSource(program, rm.resolvedFileName); if (src) row.redirectSource = src; }
-        if (row.status === 'file' && resolution === 'Node10' && row.kind === 'bare' && !pm && !row.redirectSource && ignoresExports(spec, sf.fileName, options, real(mapPath(rm.resolvedFileName)))) row.node10IgnoresExports = true;
+        if (row.status === 'file' && resolution === 'Node10' && row.kind === 'bare' && !row.redirectSource && ignoresExports(spec, sf.fileName, options, real(mapPath(rm.resolvedFileName)))) row.node10IgnoresExports = true;
       } else {
         let sym;
         try { checker = checker || program.getTypeChecker(); sym = checker.getSymbolAtLocation(node); } catch { sym = undefined; }
