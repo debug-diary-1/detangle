@@ -3137,9 +3137,12 @@ fn paths_targets_follow_a_workspace_link_before_an_install() {
 /// else, as it does for Node and the compiler: a subpath it doesn't export
 /// and an entry that isn't built are unresolvable, also where a file of that
 /// name lies in the package's folder (a stub that re-exports `dist/`, a
-/// folder, a deep source file). As TypeScript does, every entry the
-/// conditions match is tried in turn for a file that is there. The same on
-/// a fresh clone and once the packages are linked.
+/// folder, a deep source file). The one exception is TypeScript's own: an
+/// entry that is unbuilt output of a project the importing file's program
+/// lists under `references` is the source file it is built from. And as
+/// TypeScript does, every entry the conditions match is tried in turn for
+/// a file that is there. The same on a fresh clone and once the packages
+/// are linked.
 #[test]
 fn a_workspace_package_with_exports_resolves_only_through_them() {
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/workspace-exports");
@@ -3156,13 +3159,16 @@ fn a_workspace_package_with_exports_resolves_only_through_them() {
     let targets = |dir: &std::path::Path| FILES.map(|f| targets_of(dir, f));
     let want = [
         resolved(&[
-            // Entries that aren't built, and one that is there.
-            ("@x/core", "unresolvable"),
-            ("@x/core/no-react", "unresolvable"),
-            ("@x/core/plain-js", "unresolvable"),
+            // Output of a referenced project: `outDir` to `rootDir`, a `.js`
+            // entry by the declaration file beside it, and `declarationDir`.
+            ("@x/core", "packages/core/src/index.ts"),
+            ("@x/core/no-react", "packages/core/src/no-react.ts"),
+            ("@x/core/plain-js", "packages/core/src/plain-js.ts"),
             ("@x/core/built", "packages/core/built.js"),
-            ("@x/typed", "unresolvable"),
-            // A folder and files that `exports` don't name.
+            ("@x/typed", "packages/typed/src/index.ts"),
+            // Not that project's output, a source it leaves out, a folder
+            // and files that `exports` don't name, `outDir` where the
+            // declarations go to `declarationDir`.
             ("@x/core/esm", "unresolvable"),
             ("@x/core/left-out", "unresolvable"),
             ("@x/core/folder", "unresolvable"),
@@ -3174,14 +3180,20 @@ fn a_workspace_package_with_exports_resolves_only_through_them() {
             ("plain/extra", "packages/plain/extra.js"),
             ("unbuilt-main", "packages/unbuilt-main/index.ts"),
         ]),
+        // Files the tsconfig with the references doesn't name.
         resolved(&[("@x/core", "unresolvable"), ("@x/core/built", "packages/core/built.js")]),
         resolved(&[("@x/core/no-react", "unresolvable")]),
-        resolved(&[("@x/core", "unresolvable"), ("@x/core/no-react", "unresolvable"), ("@x/core/by-kind", "unresolvable")]),
+        // A reference through a solution tsconfig, under `node16`: an
+        // `import` in a CommonJS file takes the `require` entry, the
+        // declaration beside `dist/by-kind.js`; an `import()` the `import`
+        // one, which is no output of that project.
+        resolved(&[("@x/core", "packages/core/src/index.ts"), ("@x/core/no-react", "packages/core/src/no-react.ts"), ("@x/core/by-kind", "packages/core/src/by-kind.ts")]),
         resolved(&[("@x/core/by-kind", "unresolvable")]),
-        resolved(&[("@x/core", "unresolvable"), ("@x/core/no-react", "unresolvable")]),
-        // The entries are build output, until one that is there (`types`
-        // and `require` aren't, `import` is a source file). Nor is the
-        // entry of a condition the import doesn't match.
+        // A program whose module resolution doesn't read `exports` itself.
+        resolved(&[("@x/core", "packages/core/src/index.ts"), ("@x/core/no-react", "packages/core/src/no-react.ts")]),
+        // No reference: the entries are build output, until one that is
+        // there (`types` and `require` aren't, `import` is a source file).
+        // Nor is the entry of a condition the import doesn't match.
         resolved(&[
             ("@x/core", "unresolvable"),
             ("@x/core/no-react", "unresolvable"),
@@ -3193,6 +3205,7 @@ fn a_workspace_package_with_exports_resolves_only_through_them() {
             ("@x/core/icons/Add", "packages/core/icon.d.ts"),
             ("@x/core/icons/Gone", "unresolvable"),
         ]),
+        // `disableSourceOfProjectReferenceRedirect`.
         resolved(&[("@x/core", "unresolvable")]),
     ];
     assert_eq!(targets(&fixture), want);

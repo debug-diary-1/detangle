@@ -529,6 +529,9 @@ pub struct Emit {
     pub declaration_dir: Option<PathBuf>,
     pub root_dir: Option<PathBuf>,
     pub composite: Option<bool>,
+    /// `disableSourceOfProjectReferenceRedirect`: unbuilt output of a
+    /// referenced project isn't taken from its source.
+    pub no_source_redirect: Option<bool>,
     /// `module` and `moduleResolution`, in lower case.
     module: Option<String>,
     module_resolution: Option<String>,
@@ -551,6 +554,7 @@ impl Emit {
             out.declaration_dir = out.declaration_dir.take().or_else(|| own("declarationDir"));
             out.root_dir = out.root_dir.take().or_else(|| own("rootDir"));
             out.composite = out.composite.or_else(|| co?.get("composite")?.as_bool());
+            out.no_source_redirect = out.no_source_redirect.or_else(|| co?.get("disableSourceOfProjectReferenceRedirect")?.as_bool());
             let name = |key: &str| Some(co?.get(key)?.as_str()?.to_lowercase());
             out.module = out.module.take().or_else(|| name("module"));
             out.module_resolution = out.module_resolution.take().or_else(|| name("moduleResolution"));

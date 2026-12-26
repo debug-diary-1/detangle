@@ -969,6 +969,9 @@ struct TsProgram {
     types: OnceLock<Types>,
     /// Where it writes its output, once looked up.
     emit: OnceLock<Emit>,
+    /// The projects it lists under `references`, and those they list in
+    /// turn, once looked up.
+    referenced: OnceLock<Vec<Arc<TsProgram>>>,
 }
 
 /// What a program's `compilerOptions.types` and `typeRoots` bring into it.
@@ -1134,9 +1137,39 @@ impl Resolvers {
                     found.push(r.clone());
                 }
             }
-            programs.push(Arc::new(TsProgram { tsconfig, roots, extras, types: OnceLock::new(), emit: OnceLock::new() }));
+            programs.push(Arc::new(TsProgram { tsconfig, roots, extras, types: OnceLock::new(), emit: OnceLock::new(), referenced: OnceLock::new() }));
         }
         self.programs.lock().unwrap().entry(dir.to_path_buf()).or_insert(Arc::new(programs)).clone()
+    }
+
+    /// Where `program` writes its output, read once.
+    fn emit_of<'p>(&self, program: &'p TsProgram) -> &'p Emit {
+        program.emit.get_or_init(|| Emit::load(&program.tsconfig, &|name: &str| self.workspaces.linked(&program.tsconfig, name)))
+    }
+
+    /// The projects that `program` lists under `references` and the ones
+    /// those list in turn (a solution tsconfig hands on its own), each once:
+    /// TypeScript's resolved project references.
+    fn referenced<'p>(&self, program: &'p TsProgram) -> &'p [Arc<TsProgram>] {
+        program.referenced.get_or_init(|| {
+            let mut found: Vec<Arc<TsProgram>> = vec![];
+            let mut queue: std::collections::VecDeque<PathBuf> = program.extras.references.iter().cloned().collect();
+            while let Some(path) = queue.pop_front().filter(|_| found.len() < 256) {
+                if path == program.tsconfig || found.iter().any(|p| p.tsconfig == path) || !path.is_file() {
+                    continue;
+                }
+                // The one its own directory has, when it is called tsconfig*.json.
+                let known = path.parent().and_then(|dir| self.programs_in(dir).iter().find(|p| p.tsconfig == path).cloned());
+                let project = known.unwrap_or_else(|| {
+                    let workspace = |name: &str| self.workspaces.linked(&path, name);
+                    let (roots, extras) = (Roots::load(&path, &workspace), Extras::load(&path, &workspace));
+                    Arc::new(TsProgram { tsconfig: path.clone(), roots, extras, types: OnceLock::new(), emit: OnceLock::new(), referenced: OnceLock::new() })
+                });
+                queue.extend(project.extras.references.iter().cloned());
+                found.push(project);
+            }
+            found
+        })
     }
 
     /// The programs TypeScript has `file` in as a file its tsconfig names:
@@ -1411,7 +1444,7 @@ impl ScannedFile {
                 .iter()
                 .filter(|(_, flags)| !flags.declares)
                 .filter_map(|(specifier, flags)| {
-                    let target = m.resolve(resolver, &self.path, specifier)?;
+                    let target = m.resolve(resolver, &self.path, specifier, *flags)?;
                     Some(Import { specifier: specifier.clone(), flags: *flags, target })
                 })
                 .collect();
@@ -1448,6 +1481,13 @@ struct DirMemo {
     governing: Vec<usize>,
     /// What each of them resolves the imports that failed to.
     project_targets: rustc_hash::FxHashMap<(usize, String), Option<Target>>,
+    /// The file whose imports were last tried as output of a referenced
+    /// project, and the programs that name it and have `references`.
+    referencing_file: PathBuf,
+    referencing: Vec<Arc<TsProgram>>,
+    /// The project's own packages that the directory's files import, by the
+    /// name imported: each one's directory (`None` for any other name).
+    own_packages: rustc_hash::FxHashMap<String, Option<PathBuf>>,
     targets: rustc_hash::FxHashMap<String, Option<Target>>,
 }
 
@@ -1490,11 +1530,13 @@ impl DirMemo {
             self.projects = None;
             self.governed_file.clear();
             self.project_targets.clear();
+            self.referencing_file.clear();
+            self.own_packages.clear();
             self.targets.clear();
         }
     }
 
-    fn resolve(&mut self, resolver: &Resolvers, from: &Path, spec: &str) -> Option<Target> {
+    fn resolve(&mut self, resolver: &Resolvers, from: &Path, spec: &str, flags: ImportFlags) -> Option<Target> {
         let t = match self.targets.get(spec) {
             Some(t) => t.clone(),
             None => {
@@ -1504,7 +1546,41 @@ impl DirMemo {
                 t
             }
         };
-        if matches!(t, Some(Target::Unresolved)) { self.resolve_unlisted(resolver, from, spec).or_else(|| self.resolve_governing(resolver, from, spec)).or(t) } else { t }
+        if !matches!(t, Some(Target::Unresolved)) {
+            return t;
+        }
+        self.resolve_unlisted(resolver, from, spec).or_else(|| self.resolve_governing(resolver, from, spec)).or_else(|| self.resolve_referenced(resolver, from, spec, flags)).or(t)
+    }
+
+    /// An import of one of the project's own packages that failed is tried
+    /// as output of a project that the importing file's programs list under
+    /// `references` (`referenced_source`). The programs are the file's own,
+    /// so files of one directory differ: a test the tsconfig leaves out has
+    /// no program with references, and its import stays unresolved. So does
+    /// an import of a kind TypeScript doesn't read (a `require` call in a
+    /// TypeScript file): only Node resolves that one, to what is built.
+    fn resolve_referenced(&mut self, resolver: &Resolvers, from: &Path, spec: &str, flags: ImportFlags) -> Option<Target> {
+        if !is_bare(spec) || spec.starts_with('#') || !followed(flags, is_javascript(from)) || resolver.is_builtin(spec) || resolver.aliases.rewrite(spec).is_some() {
+            return None;
+        }
+        if self.referencing_file != from {
+            self.referencing_file = from.to_path_buf();
+            let redirects = |p: &Arc<TsProgram>| !p.extras.references.is_empty() && resolver.emit_of(p).no_source_redirect != Some(true);
+            self.referencing = resolver.programs_of(from).into_iter().filter(redirects).collect();
+        }
+        if self.referencing.is_empty() {
+            return None;
+        }
+        let pkg = package_name(spec);
+        let package = match self.own_packages.get(pkg) {
+            Some(known) => known.clone(),
+            None => {
+                let found = own_package(resolver, from, pkg);
+                self.own_packages.insert(pkg.to_string(), found.clone());
+                found
+            }
+        }?;
+        referenced_source(resolver, from, spec, flags, &package, &self.referencing)
     }
 
     /// An import that fails in a file no tsconfig.json lists is tried with
@@ -1869,7 +1945,7 @@ fn resolve_own_output(resolver: &Resolvers, from: &Path, spec: &str) -> Option<T
     let conditions = &variant.as_ref().map_or(&resolver.main, |v| &v.main).options().condition_names;
     let es_module = is_es_module(from);
     for program in resolver.programs_of(from).iter().filter(|p| p.tsconfig.starts_with(package)) {
-        let emit = program.emit.get_or_init(|| Emit::load(&program.tsconfig, &|name: &str| resolver.workspaces.linked(&program.tsconfig, name)));
+        let emit = resolver.emit_of(program);
         let sources = match (&emit.root_dir, emit.composite) {
             (Some(dir), _) => dir.clone(),
             (None, Some(true)) => program.tsconfig.parent()?.to_path_buf(),
@@ -1907,6 +1983,16 @@ fn source_of(output: &Path) -> Option<PathBuf> {
     let name = output.to_str()?;
     let (stem, sources) = FROM.iter().find_map(|(ext, sources)| Some((name.strip_suffix(ext)?, sources)))?;
     sources.iter().map(|ext| PathBuf::from(format!("{stem}{ext}"))).find(|p| p.is_file())
+}
+
+/// The declaration file TypeScript looks for where an `exports` entry names
+/// `output`: the entry itself when it is one, else the one beside a
+/// JavaScript file (`index.js` has `index.d.ts`, `index.mjs` has
+/// `index.d.mts`).
+fn declaration_of(output: &Path) -> Option<PathBuf> {
+    const BESIDE: [(&str, &str); 7] = [(".d.ts", ".d.ts"), (".d.mts", ".d.mts"), (".d.cts", ".d.cts"), (".mjs", ".d.mts"), (".cjs", ".d.cts"), (".jsx", ".d.ts"), (".js", ".d.ts")];
+    let name = output.to_str()?;
+    BESIDE.iter().find_map(|(ext, declaration)| Some(PathBuf::from(format!("{}{declaration}", name.strip_suffix(ext)?))))
 }
 
 /// The first file there is among those that the `exports` of the project's
@@ -1951,6 +2037,57 @@ fn own_package(resolver: &Resolvers, from: &Path, pkg: &str) -> Option<PathBuf> 
         None if links().any(|p| p.symlink_metadata().is_ok()) => None,
         None => resolver.workspaces.linked(from, pkg),
     }
+}
+
+/// An import of the project's own package at `package` whose `exports` entry
+/// isn't there because it is output, not built yet, of a TypeScript project
+/// that one of `programs` (the importing file's, each with `references`)
+/// lists there, directly or through the references of a project it lists:
+/// TypeScript takes the source file that output is built from (its "source
+/// of project reference redirect"), unless the importing program sets
+/// `disableSourceOfProjectReferenceRedirect`. As there, only a declaration
+/// file stands for its source: the entry itself, or the one TypeScript looks
+/// for beside a JavaScript entry. It lies in the referenced project's
+/// `declarationDir`, else its `outDir`, else beside the source, and its path
+/// from there is the source's path from `rootDir` (with `composite` and no
+/// `rootDir`, from the tsconfig's directory). The source has to be a file
+/// the referenced project names. Every entry the conditions of the importing
+/// program match is tried in the order `exports` has them: `import` entries
+/// or `require` ones by the kind of import (under Node's resolution a
+/// CommonJS file's `import` is a `require`, and its `import()` isn't); a
+/// program whose module resolution doesn't read `exports` gets the entries
+/// the resolver's own conditions match.
+fn referenced_source(resolver: &Resolvers, from: &Path, spec: &str, flags: ImportFlags, package: &Path, programs: &[Arc<TsProgram>]) -> Option<Target> {
+    let json: serde_json::Value = serde_json::from_slice(&std::fs::read(package.join("package.json")).ok()?).ok()?;
+    let map = json.get("exports").filter(|exports| !exports.is_null())?;
+    let name = package_name(spec);
+    let subpath = format!(".{}", &spec[name.len()..]);
+    let es_module = is_es_module(from);
+    for program in programs {
+        let variant = resolver.conditions_of(&program.tsconfig);
+        let conditions = &variant.as_ref().map_or(&resolver.main, |v| &v.main).options().condition_names;
+        let required = |node: bool| flags.require || (node && !es_module && !flags.dynamic);
+        let other = resolver.emit_of(program).node_exports().map(|node| if required(node) { "import" } else { "require" });
+        let conditions: Vec<String> = conditions.iter().filter(|c| Some(c.as_str()) != other).cloned().collect();
+        for entry in &entries_of(map, &subpath, &conditions) {
+            let Some(declaration) = declaration_of(&crate::workspaces::normalize(&package.join(entry))) else { continue };
+            for project in resolver.referenced(program) {
+                let emit = resolver.emit_of(project);
+                let sources = match (&emit.root_dir, emit.composite, project.tsconfig.parent()) {
+                    (Some(dir), _, _) => dir.as_path(),
+                    (None, Some(true), Some(dir)) => dir,
+                    _ => continue,
+                };
+                let output = emit.declaration_dir.as_deref().or(emit.out_dir.as_deref()).unwrap_or(sources);
+                let source = declaration.strip_prefix(output).ok().and_then(|rest| source_of(&sources.join(rest)));
+                if let Some(source) = source.filter(|source| project.roots.contains(source)) {
+                    // With preserve_symlinks the import would stay at the link: an npm package.
+                    return Some(if resolver.preserve_symlinks { Target::Npm(name.to_string()) } else { Target::Local(source) });
+                }
+            }
+        }
+    }
+    None
 }
 
 /// The files that a package.json `exports` or `imports` map names for
@@ -2170,8 +2307,7 @@ fn resolve_with_conditions(resolver: &Resolvers, from: &Path, spec: &str, condit
 /// (`node16`, `nodenext`).
 fn node_resolution(resolver: &Resolvers, file: &Path) -> bool {
     resolver.programs_of(file).iter().any(|program| {
-        let emit = program.emit.get_or_init(|| Emit::load(&program.tsconfig, &|name: &str| resolver.workspaces.linked(&program.tsconfig, name)));
-        emit.node_exports() == Some(true)
+        resolver.emit_of(program).node_exports() == Some(true)
     })
 }
 
