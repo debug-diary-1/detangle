@@ -91,6 +91,37 @@ fn exports_fall_through_to_the_next_condition() {
     assert!(!found.iter().any(|(from, _)| from == "src/a.ts"), "{found:?}");
 }
 
+/// Node matches the `module-sync` condition of `exports` for `import` and
+/// for `require` (since 22.12): a package that has only that entry loads
+/// in a JavaScript file that Node alone reads. TypeScript has no such
+/// condition, so a file a tsconfig takes in keeps the compiler's answer,
+/// and a condition Node doesn't know matches nothing.
+#[test]
+fn the_module_sync_condition_matches() {
+    let files = [
+        ("node_modules/sync/package.json", r#"{ "name": "sync", "version": "1.0.0", "type": "module", "exports": { ".": { "module-sync": "./index.js" } } }"#),
+        ("node_modules/sync/index.js", "export default 1;\n"),
+        ("node_modules/other/package.json", r#"{ "name": "other", "version": "1.0.0", "exports": { ".": { "module-async": "./index.js" } } }"#),
+        ("node_modules/other/index.js", "export default 1;\n"),
+        ("main.js", "import a from 'sync';\nimport b from 'other';\nexport default [a, b];\n"),
+        ("checked/tsconfig.json", r#"{ "compilerOptions": { "moduleResolution": "bundler", "allowJs": true }, "include": ["*"] }"#),
+        ("checked/a.ts", "import a from 'sync';\nexport default a;\n"),
+        ("checked/b.js", "import a from 'sync';\nexport default a;\n"),
+    ];
+    let dir = std::env::temp_dir().join(format!("detangle-module-sync-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("package.json"), r#"{ "name": "m", "dependencies": { "sync": "1.0.0", "other": "1.0.0" } }"#).unwrap();
+    for (path, contents) in files {
+        std::fs::create_dir_all(dir.join(path).parent().unwrap()).unwrap();
+        std::fs::write(dir.join(path), contents).unwrap();
+    }
+    let found = [targets_of(&dir, "main.js"), targets_of(&dir, "checked/a.ts"), targets_of(&dir, "checked/b.js")];
+    std::fs::remove_dir_all(&dir).unwrap();
+    let pair = |spec: &str, to: &str| (spec.to_string(), to.to_string());
+    assert_eq!(found, [vec![pair("sync", "sync"), pair("other", "unresolvable")], vec![pair("sync", "unresolvable")], vec![pair("sync", "unresolvable")]]);
+}
+
 /// With no condition's file on disk, the import is still unresolvable.
 #[test]
 fn exports_with_no_existing_target_stay_unresolvable() {

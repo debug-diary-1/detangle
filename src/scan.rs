@@ -1044,6 +1044,8 @@ struct Resolvers {
     node_modules: Mutex<HashMap<PathBuf, Arc<Vec<PathBuf>>>>,
     /// Whether a tsconfig takes in the JavaScript files of a directory.
     javascript: Mutex<HashMap<PathBuf, bool>>,
+    /// `main` with Node's `module-sync` condition, made when first asked for.
+    module_sync: OnceLock<Resolver>,
     /// The tsconfigs above a directory besides the nearest tsconfig.json,
     /// loaded when an import in it fails.
     projects: Projects,
@@ -1585,6 +1587,7 @@ fn make_resolver(root: &Path, opts: &Options) -> Result<Resolvers> {
         exported: Mutex::default(),
         node_modules: Mutex::default(),
         javascript: Mutex::default(),
+        module_sync: OnceLock::new(),
         projects: Projects::default(),
         node_names: Mutex::default(),
     })
@@ -2224,7 +2227,7 @@ fn resolve(resolver: &Resolvers, from: &Path, spec: &str, fallback: Option<&Fall
                 }
             }
             let conditions = &variant.as_ref().map_or(&resolver.main, |v| &v.main).options().condition_names;
-            if let Some(t) = resolve_own_output(resolver, from, spec).or_else(|| resolve_unbuilt_workspace(resolver, from, spec, fallback)).or_else(|| resolve_listed(resolver, from, spec, conditions)) {
+            if let Some(t) = resolve_own_output(resolver, from, spec).or_else(|| resolve_unbuilt_workspace(resolver, from, spec, fallback)).or_else(|| resolve_listed(resolver, from, spec, conditions)).or_else(|| resolve_module_sync(resolver, from, spec)) {
                 return Some(t);
             }
             // Types-only packages (`import type { X } from "estree"`) live in @types.
@@ -2733,6 +2736,23 @@ fn entry_of<'m, 's>(map: &'m serde_json::Value, subpath: &'s str) -> Option<(&'m
         (!star.is_empty()).then_some((before.len(), star, target))
     });
     patterns.max_by_key(|(before, _, _)| *before).map(|(_, star, target)| (target, Some(star)))
+}
+
+/// A package import that failed in a JavaScript file that no tsconfig takes
+/// in, with Node's `module-sync` condition as well: Node matches it for
+/// `import` and for `require` (22.12 on), and only Node reads such a file.
+/// TypeScript has no such condition, so a file it reads keeps its answer.
+/// Not with an explicit `condition_names`, which is used as written.
+fn resolve_module_sync(resolver: &Resolvers, from: &Path, spec: &str) -> Option<Target> {
+    if !resolver.use_custom_conditions || !is_javascript(from) || resolver.takes_javascript(from) {
+        return None;
+    }
+    let with = resolver.module_sync.get_or_init(|| {
+        let mut condition_names = vec!["module-sync".to_string()];
+        condition_names.extend(resolver.main.options().condition_names.iter().cloned());
+        resolver.main.clone_with_options(ResolveOptions { condition_names, ..resolver.main.options().clone() })
+    });
+    Some(classify(with.resolve_file(from, spec).ok()?.path(), spec))
 }
 
 /// An import of a package installed in a `node_modules` above `from`, not
