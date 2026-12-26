@@ -13,7 +13,7 @@ for (const tier of ['install-free', 'installed']) {
     const t = {}; const cls = {}; let exit0 = 0, errs = 0, unres = 0;
     for (const k of ks) { const r = sets[i].get(k); for (const [a, b] of Object.entries(r.counts)) if (typeof b === 'number') t[a] = (t[a] || 0) + b; for (const f of r.falseErrors || []) cls[f.class] = (cls[f.class] || 0) + 1;
       if (r.detangleExit === 0) exit0++; for (const [a, b] of Object.entries(r.detangleRules || {})) if (/\(error\)/.test(a)) { errs += b; if (a.startsWith('not-to-unresolvable')) unres += b; } }
-    console.log(l, JSON.stringify({ imports: t.importsTotal, agree: (t.agree || 0) + (t.agreeAmbient || 0), disagree: t.disagree, falseErrors: t.falseErrors, detangleOnly: t.detangleOnly, trueErrors: t.trueErrors, bothUnresolvedNoProgram: t.bothUnresolvedNoProgram, declaredNotInstalled: t.declaredNotInstalledDetUnresolved, unjudged: t.unjudged, errorsAllRules: errs, unresolvableErrors: unres, exit0 }));
+    console.log(l, JSON.stringify({ imports: t.importsTotal, agree: (t.agree || 0) + (t.agreeAmbient || 0), disagree: t.disagree, falseErrors: t.falseErrors, detangleOnly: t.detangleOnly, trueErrors: t.trueErrors, bothUnresolvedNoProgram: t.bothUnresolvedNoProgram, declaredNotInstalled: t.declaredNotInstalledDetUnresolved, notLinkedByInstall: t.notLinkedByInstall || 0, unjudged: t.unjudged, errorsAllRules: errs, unresolvableErrors: unres, exit0 }));
     console.log('  classes', JSON.stringify(Object.fromEntries(Object.entries(cls).sort((a, b) => b[1] - a[1]))));
   });
 }
