@@ -8,10 +8,14 @@
 //! something got better. When no strategy has anything left, the project's
 //! checks run; if one fails, the first change that breaks it is found by
 //! bisection, undone and never proposed again.
+//!
+//! Progress is journalled (`journal`), so an interrupted run continues
+//! where it stopped the next time `detangle fix` runs.
 
 pub mod barrel;
 pub mod decls;
 pub mod exports;
+pub mod journal;
 pub mod model;
 pub mod move_decl;
 pub mod type_only;
@@ -72,6 +76,8 @@ pub struct Options {
     pub dry_run: bool,
     /// Strategies to use (empty: all).
     pub only: Vec<String>,
+    /// Throw away the progress of an interrupted run and start over.
+    pub restart: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
@@ -192,6 +198,20 @@ struct Fixer {
     rejected: HashSet<String>,
     changes: Vec<Change>,
     only: Vec<String>,
+    journal: Option<journal::Journal>,
+    /// The first `good` applied changes pass the checks together.
+    good: usize,
+    /// The first `bad.0` applied changes fail the check `bad.1` (its output: `bad.2`).
+    bad: Option<(usize, &'static str, String)>,
+    /// When the checks last ran (or the run began).
+    since_check: std::time::Instant,
+    /// How long planning may go on with unverified changes before the
+    /// checks run on what there is, so an interrupted run has kept work.
+    checkpoint: std::time::Duration,
+}
+
+fn static_kind(kind: &str) -> Option<&'static str> {
+    STRATEGIES.iter().map(|(n, _)| *n).find(|n| *n == kind)
 }
 
 fn write(path: &Path, contents: Option<&str>) -> Result<()> {
@@ -231,9 +251,44 @@ impl Fixer {
         self.changes.push(Change { kind: c.kind, summary: c.summary.clone(), files, status, reason });
     }
 
-    /// Proposes and applies rewrites until none improves the graph.
-    fn plan(&mut self) -> Result<()> {
+    /// Rejects `c` for good, with a line in the report when `reason` is given.
+    fn reject(&mut self, c: &Candidate, reason: Option<String>) -> Result<()> {
+        self.rejected.insert(c.key.clone());
+        let shown = reason.as_ref().map(|r| journal::Rejection {
+            kind: c.kind.to_string(),
+            summary: c.summary.clone(),
+            files: c.writes.iter().map(|(p, _)| self.rel(p)).collect(),
+            reason: r.clone(),
+        });
+        if let Some(j) = &mut self.journal {
+            j.rejected(&c.key, shown)?;
+        }
+        if reason.is_some() {
+            self.record(c, "rejected", reason);
+        }
+        Ok(())
+    }
+
+    /// Whether planning should stop for the checks to run on what there is.
+    fn checkpoint_due(&self) -> bool {
+        self.journal.is_some() && self.applied.len() > self.good && self.since_check.elapsed() >= self.checkpoint
+    }
+
+    fn set_good(&mut self, n: usize) -> Result<()> {
+        self.good = n;
+        if let Some(j) = &mut self.journal {
+            j.good(n)?;
+        }
+        Ok(())
+    }
+
+    /// Proposes and applies rewrites until none improves the graph (`true`)
+    /// or a checkpoint is due (`false`).
+    fn plan(&mut self) -> Result<bool> {
         loop {
+            if self.checkpoint_due() {
+                return Ok(false);
+            }
             let a = self.analyze()?;
             let mut state = State::of(&a);
             let ctx = Ctx { graph: &a.graph, violations: &a.violations, targets: targets(&a) };
@@ -253,8 +308,18 @@ impl Fixer {
                 if self.rejected.contains(&c.key) || c.writes.iter().any(|(p, _)| touched.contains(p)) {
                     continue;
                 }
+                if self.checkpoint_due() {
+                    return Ok(false);
+                }
                 let previous: Vec<(PathBuf, Option<String>)> =
                     c.writes.iter().map(|(p, _)| (p.clone(), std::fs::read_to_string(p).ok())).collect();
+                if self.journal.is_some() {
+                    let files: Vec<(String, Option<&str>)> = c.writes.iter().map(|(p, s)| (self.rel(p), s.as_deref())).collect();
+                    let root = self.root.clone();
+                    if let Some(j) = &mut self.journal {
+                        j.trying(&files, |p| std::fs::read_to_string(root.join(p)).ok())?;
+                    }
+                }
                 self.put(&c.writes)?;
                 let next = State::of(&self.analyze()?);
                 let written: BTreeSet<String> = c.writes.iter().map(|(p, _)| self.rel(p)).collect();
@@ -263,22 +328,31 @@ impl Fixer {
                         self.original.entry(p.clone()).or_insert_with(|| old.clone());
                         touched.insert(p.clone());
                     }
+                    if self.journal.is_some() {
+                        let r = journal::Rewrite {
+                            kind: c.kind.to_string(),
+                            key: c.key.clone(),
+                            summary: c.summary.clone(),
+                            writes: c.writes.iter().map(|(p, s)| (self.rel(p), s.clone())).collect(),
+                        };
+                        if let Some(j) = &mut self.journal {
+                            j.applied(r)?;
+                        }
+                    }
                     self.applied.push(Applied { candidate: c, previous });
                     state = next;
                     progress = true;
                 } else {
                     self.put(&previous)?;
-                    self.rejected.insert(c.key.clone());
                     // A rewrite that leaves the graph exactly as it was is no
                     // longer needed (an earlier one already took its import
                     // out of the cycle): not worth a line in the report.
-                    if next.metrics != state.metrics || next.keys != state.keys {
-                        self.record(&c, "rejected", Some("the dependency graph didn't improve".into()));
-                    }
+                    let worth = next.metrics != state.metrics || next.keys != state.keys;
+                    self.reject(&c, worth.then(|| "the dependency graph didn't improve".to_string()))?;
                 }
             }
             if !progress {
-                return Ok(());
+                return Ok(true);
             }
         }
     }
@@ -315,41 +389,64 @@ impl Fixer {
 
     /// Makes the applied changes pass the checks, dropping those that don't.
     fn verify(&mut self, checks: &mut [Check]) -> Result<()> {
-        // Changes before this index are known to pass together.
-        let mut good = 0;
         loop {
-            self.plan()?;
-            if self.applied.len() == good {
-                return Ok(());
-            }
-            let Some((name, tail)) = self.failing(checks)? else {
-                // Verified, and plan() had nothing more to offer.
-                return Ok(());
-            };
-            // Find the longest prefix of the unverified changes that passes.
-            let all = self.rewind(good)?;
-            let (mut lo, mut hi) = (0, all.len()); // prefix lengths: lo passes, hi fails
-            let mut last = (name, tail);
-            while hi - lo > 1 {
-                let mid = (lo + hi) / 2;
-                self.rewind(good)?;
-                self.replay(all[..mid].to_vec())?;
-                match self.failing(checks)? {
-                    Some(f) => {
-                        hi = mid;
-                        last = f;
+            if self.bad.is_none() {
+                let exhausted = self.plan()?;
+                if self.applied.len() == self.good {
+                    if exhausted {
+                        return Ok(());
                     }
-                    None => lo = mid,
+                    continue;
+                }
+                let failed = self.failing(checks)?;
+                self.since_check = std::time::Instant::now();
+                match failed {
+                    None => {
+                        self.set_good(self.applied.len())?;
+                        if exhausted {
+                            // Verified, and plan() had nothing more to offer.
+                            return Ok(());
+                        }
+                        continue;
+                    }
+                    Some((name, tail)) => {
+                        if let Some(j) = &mut self.journal {
+                            j.bad(self.applied.len(), name, &tail)?;
+                        }
+                        self.bad = Some((self.applied.len(), name, tail));
+                    }
                 }
             }
-            // Keep the `lo` that pass; the next one is the culprit.
-            self.rewind(good)?;
-            self.replay(all[..lo].to_vec())?;
-            let culprit = &all[lo];
-            good += lo;
-            self.rejected.insert(culprit.candidate.key.clone());
-            let brief: String = last.1.lines().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
-            self.record(&culprit.candidate, "rejected", Some(format!("{} failed:\n{brief}", last.0)));
+            // Find the longest prefix of the unverified changes that passes:
+            // the first `good` pass, the first `bad` don't.
+            let base = self.good;
+            let rest = self.rewind(base)?;
+            while let Some((bad, _, _)) = &self.bad
+                && bad - self.good > 1
+            {
+                let mid = (self.good + bad) / 2;
+                self.rewind(self.good)?;
+                self.replay(rest[self.good - base..mid - base].to_vec())?;
+                match self.failing(checks)? {
+                    Some((name, tail)) => {
+                        if let Some(j) = &mut self.journal {
+                            j.bad(mid, name, &tail)?;
+                        }
+                        self.bad = Some((mid, name, tail));
+                    }
+                    None => self.set_good(mid)?,
+                }
+            }
+            // Keep those that pass; the next one is the culprit.
+            self.rewind(self.good)?;
+            let culprit = rest[self.good - base].candidate.clone();
+            let (_, name, tail) = self.bad.take().expect("a failing prefix");
+            if let Some(j) = &mut self.journal {
+                j.truncated(self.good)?;
+            }
+            let brief: String = tail.lines().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
+            self.reject(&culprit, Some(format!("{name} failed:\n{brief}")))?;
+            self.since_check = std::time::Instant::now();
             // What came after the culprit was planned on top of it: plan again.
         }
     }
@@ -376,6 +473,51 @@ impl Fixer {
     }
 }
 
+/// Puts back what an interrupted run left and loads its progress into
+/// `fixer`. With `restart`, only puts the files back.
+fn resume(fixer: &mut Fixer, l: journal::Loaded, header: &journal::Header, at: &Path, restart: bool) -> Result<Option<State>> {
+    let root = fixer.root.clone();
+    let again = "run `detangle fix --restart` to put the files back as they were and start over";
+    if !restart && l.header.as_ref() != Some(header) {
+        bail!("an interrupted `detangle fix` ran with other rewrites or check commands; run it the same way to continue, or {again}");
+    }
+    for (p, _) in &l.originals {
+        let now = journal::hash(std::fs::read_to_string(root.join(p)).ok().as_deref());
+        if !l.written.get(p).is_some_and(|known| known.contains(&now)) {
+            bail!(
+                "{p} changed since `detangle fix` was interrupted, so it can't continue without overwriting that edit.\n\
+                 Put the file back (or delete {} to keep the tree as it is), then run `detangle fix` again",
+                at.display()
+            );
+        }
+    }
+    let originals: Vec<(PathBuf, Option<String>)> = l.originals.iter().map(|(p, c)| (root.join(p), c.clone())).collect();
+    fixer.put(&originals)?;
+    if restart {
+        return Ok(None);
+    }
+    fixer.original = originals.into_iter().collect();
+    let before = State::of(&fixer.analyze()?);
+    for r in l.applied {
+        let kind = static_kind(&r.kind).with_context(|| format!("the interrupted run used a rewrite this version doesn't have ({}); {again}", r.kind))?;
+        let writes: Vec<(PathBuf, Option<String>)> = r.writes.into_iter().map(|(p, c)| (root.join(p), c)).collect();
+        let previous = writes.iter().map(|(p, _)| (p.clone(), std::fs::read_to_string(p).ok())).collect();
+        fixer.put(&writes)?;
+        fixer.applied.push(Applied { candidate: Candidate { kind, key: r.key, summary: r.summary, writes }, previous });
+    }
+    for (key, shown) in l.rejected {
+        fixer.rejected.insert(key);
+        if let Some(s) = shown
+            && let Some(kind) = static_kind(&s.kind)
+        {
+            fixer.changes.push(Change { kind, summary: s.summary, files: s.files, status: "rejected", reason: Some(s.reason) });
+        }
+    }
+    fixer.good = l.good.min(fixer.applied.len());
+    fixer.bad = l.bad.filter(|b| b.0 <= fixer.applied.len() && b.0 > fixer.good).map(|(n, check, tail)| (n, if check == "typecheck" { "typecheck" } else { "test" }, tail));
+    Ok(Some(before))
+}
+
 pub fn run(opts: &Options) -> Result<Report> {
     let project = Project::open(&opts.path, opts.config.as_deref(), opts.mode.as_deref(), &opts.cache)?;
     let root = project.root().to_path_buf();
@@ -385,6 +527,7 @@ pub fn run(opts: &Options) -> Result<Report> {
             bail!("--only {o}: no such rewrite (one of: {})", names.join(", "));
         }
     }
+    let checkpoint = std::env::var("DETANGLE_FIX_CHECKPOINT_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(600);
     let mut fixer = Fixer {
         project,
         root: root.clone(),
@@ -393,14 +536,70 @@ pub fn run(opts: &Options) -> Result<Report> {
         rejected: HashSet::new(),
         changes: vec![],
         only: opts.only.clone(),
+        journal: None,
+        good: 0,
+        bad: None,
+        since_check: std::time::Instant::now(),
+        checkpoint: std::time::Duration::from_secs(checkpoint),
     };
-    let before = State::of(&fixer.analyze()?);
+    let at = journal::location(&root);
+    let mut left = journal::load(&at)?;
+    if opts.dry_run && left.is_some() && !opts.restart {
+        bail!("a `detangle fix` on this project was interrupted; run `detangle fix` to continue it, or `detangle fix --restart` to put the files back and start over");
+    }
     let mut checks: Vec<Check> = vec![];
     if !opts.dry_run {
         checks.extend(verify::resolve("typecheck", &opts.typecheck, &root)?);
         checks.extend(verify::resolve("test", &opts.test, &root)?);
     }
-    fixer.plan()?;
+    let header = journal::Header { version: 1, only: opts.only.clone(), checks: checks.iter().map(|c| c.command.clone()).collect() };
+    if opts.restart
+        && let Some(l) = left.take()
+    {
+        resume(&mut fixer, l, &header, &at, true)?;
+        let _ = std::fs::remove_file(&at);
+    }
+    let mut baselined = false;
+    let mut resumed = None;
+    if let Some(l) = left {
+        if let Some(ms) = &l.baseline {
+            for (c, ms) in checks.iter_mut().zip(ms) {
+                c.baseline_ms = *ms;
+            }
+            baselined = true;
+        }
+        resumed = Some(journal::Loaded { originals: l.originals.clone(), ..Default::default() });
+        let before = resume(&mut fixer, l, &header, &at, false)?.expect("not a restart");
+        eprintln!(
+            "continuing an interrupted fix: {} change(s) so far, {} of them checked (--restart starts over)",
+            fixer.applied.len(),
+            fixer.good
+        );
+        fixer.since_check = std::time::Instant::now();
+        return finish(opts, fixer, before, checks, header, at, resumed, baselined);
+    }
+    let before = State::of(&fixer.analyze()?);
+    finish(opts, fixer, before, checks, header, at, resumed, baselined)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish(
+    opts: &Options,
+    mut fixer: Fixer,
+    before: State,
+    mut checks: Vec<Check>,
+    header: journal::Header,
+    at: PathBuf,
+    resumed: Option<journal::Loaded>,
+    baselined: bool,
+) -> Result<Report> {
+    let root = fixer.root.clone();
+    if !opts.dry_run {
+        fixer.journal = Some(journal::Journal::open(&at, &header, resumed.as_ref())?);
+    }
+    if fixer.bad.is_none() {
+        fixer.plan()?;
+    }
     if opts.dry_run {
         let diff = fixer.diff();
         let kept: Vec<Candidate> = fixer.applied.iter().map(|a| a.candidate.clone()).collect();
@@ -412,24 +611,38 @@ pub fn run(opts: &Options) -> Result<Report> {
         return Ok(report(&root, true, &before, &after, checks, fixer.changes, diff));
     }
     if !fixer.applied.is_empty() {
-        // The checks have to pass on the code as it was, or they can't judge a change.
-        let planned = fixer.rewind(0)?;
-        for c in checks.iter_mut() {
-            let out = c.run(&root)?;
-            c.baseline_ms = out.ms;
-            if !out.ok {
-                bail!(
-                    "`{}` fails before any change, so it can't judge a fix:\n{}\n\nFix it first, or pass a --{} command that passes",
-                    c.command,
-                    out.tail,
-                    c.name
-                );
+        if !baselined {
+            // The checks have to pass on the code as it was, or they can't judge a change.
+            let planned = fixer.rewind(0)?;
+            for c in checks.iter_mut() {
+                let out = c.run(&root)?;
+                c.baseline_ms = out.ms;
+                if !out.ok {
+                    if let Some(j) = fixer.journal.take() {
+                        j.finish();
+                    }
+                    bail!(
+                        "`{}` fails before any change, so it can't judge a fix:\n{}\n\nFix it first, or pass a --{} command that passes",
+                        c.command,
+                        out.tail,
+                        c.name
+                    );
+                }
             }
+            if let Some(j) = &mut fixer.journal {
+                j.baseline(checks.iter().map(|c| c.baseline_ms).collect())?;
+            }
+            fixer.replay(planned)?;
         }
-        fixer.replay(planned)?;
         if let Err(e) = fixer.verify(&mut checks) {
             // Leave the tree as it was rather than half-verified.
-            let _ = fixer.rewind(0);
+            let originals: Vec<(PathBuf, Option<String>)> = fixer.original.iter().map(|(p, c)| (p.clone(), c.clone())).collect();
+            if fixer.rewind(0).is_ok()
+                && fixer.put(&originals).is_ok()
+                && let Some(j) = fixer.journal.take()
+            {
+                j.finish();
+            }
             return Err(e);
         }
     }
@@ -439,6 +652,9 @@ pub fn run(opts: &Options) -> Result<Report> {
     }
     let after = State::of(&fixer.analyze()?);
     let diff = fixer.diff();
+    if let Some(j) = fixer.journal.take() {
+        j.finish();
+    }
     Ok(report(&root, false, &before, &after, checks, fixer.changes, diff))
 }
 

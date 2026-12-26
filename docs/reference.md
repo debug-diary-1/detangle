@@ -424,6 +424,7 @@ Importing past an index file changes which modules a file loads and in what orde
 | `--no-test` | Keep changes without running tests |
 | `--dry-run` | Report what would change; no check runs, and the files end as they were |
 | `--only <rewrite>` | Use only this rewrite (repeatable) |
+| `--restart` | Discard the progress of an interrupted run: put its files back as they were and start over |
 | `--diff` | Print the unified diff of what was changed (with `--dry-run`: would be) |
 | `-f json` | The report as one JSON document on stdout |
 
@@ -442,6 +443,8 @@ The JSON report:
 | `diff` | Unified diff of everything kept (in a dry run: proposed) |
 
 An index file in a cycle is taken out of it in one step, all its importers at once, when that leaves fewer imports in cycles; otherwise each importer is tried on its own. When the modules behind the index file import each other for real, going direct would only trade one import through the index file for several between them, and nothing is changed.
+
+**Interrupted runs.** `fix` records its progress as it goes (in `node_modules/.cache/detangle/fix-progress.jsonl`, or the temp directory when the project has no `node_modules`). If it is killed or times out, the tree may hold changes the checks have not passed yet; run `detangle fix` again with the same options and it continues: it puts the files back in a known state, does not repeat the checks on the untouched tree or on changes that already passed, and picks up a search for a failing change where it stopped. While it plans for more than ten minutes with unchecked changes it runs the checks on what it has, so a long run always has checked work to return to. It refuses to continue over a file edited since the interruption. `--restart` puts every file back and starts from nothing.
 
 `fix` exits 0 when it ran, whether or not cycles remain; run `detangle check` afterwards for the verdict. Run it on a clean working tree: it edits files in place, also during `--dry-run` (which puts them back), and `git diff` is the review.
 

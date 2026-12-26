@@ -182,6 +182,9 @@ enum Cmd {
         /// Only use these rewrites (e.g. type-only)
         #[arg(long, value_name = "REWRITE")]
         only: Vec<String>,
+        /// Throw away the progress of an interrupted run, put the files back and start over
+        #[arg(long)]
+        restart: bool,
         /// Print the diff of what was changed (or, with --dry-run, would be)
         #[arg(long)]
         diff: bool,
@@ -463,7 +466,7 @@ fn run() -> Result<ExitCode> {
             let failing = errors > 0 || (strict && warnings > 0);
             return Ok(if failing { ExitCode::FAILURE } else { ExitCode::SUCCESS });
         }
-        Cmd::Fix { target, typecheck, no_typecheck, test, no_test, dry_run, only, diff, format } => {
+        Cmd::Fix { target, typecheck, no_typecheck, test, no_test, dry_run, only, restart, diff, format } => {
             use detangle::fix::{self, verify::Wanted};
             let wanted = |cmd: Option<String>, off: bool| match cmd {
                 Some(c) => Wanted::Command(c),
@@ -479,6 +482,7 @@ fn run() -> Result<ExitCode> {
                 test: wanted(test, no_test),
                 dry_run,
                 only,
+                restart,
             })?;
             match format {
                 AffectedFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),

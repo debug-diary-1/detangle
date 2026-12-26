@@ -2290,3 +2290,149 @@ fn fix_lifts_a_variable_with_the_code_that_assigns_to_it() {
     assert_eq!(fix_file(&dir, "src/a.ts"), "import { make } from './dep';\nexport const low = make();\n");
     assert_eq!(fix_file(&dir, "src/c.ts"), "import { high, count } from './aExtra';\nexport const c = () => high() + count;\n");
 }
+
+/// `fix_run` for a run that may be killed: no exit code then.
+#[cfg(unix)]
+fn fix_raw(dir: &std::path::Path, args: &[&str], env: &[(&str, &str)]) -> (serde_json::Value, String, Option<i32>) {
+    let out = Command::new(env!("CARGO_BIN_EXE_detangle"))
+        .arg("fix").args(args).args(["-f", "json"]).current_dir(dir).env("NO_COLOR", "1")
+        .env_remove("NODE_ENV").env_remove("BABEL_ENV").envs(env.iter().copied()).output().unwrap();
+    let json = serde_json::from_str(&String::from_utf8(out.stdout).unwrap()).unwrap_or(serde_json::Value::Null);
+    (json, String::from_utf8(out.stderr).unwrap(), out.status.code())
+}
+
+/// A "test suite" that counts its runs in `count`, kills the `detangle`
+/// that started it on run `kill_on`, and fails while `fail_if` holds.
+#[cfg(unix)]
+fn fix_counting_check(dir: &std::path::Path, kill_on: u32, fail_if: &str) {
+    std::fs::write(
+        dir.join("check.sh"),
+        format!(
+            "n=$(cat count 2>/dev/null || echo 0); n=$((n+1)); echo $n > count\n\
+             if [ $n -eq {kill_on} ]; then\n\
+               p=$PPID\n\
+               while [ \"$(ps -o comm= -p $p)\" != detangle ]; do p=$(ps -o ppid= -p $p | tr -d ' '); done\n\
+               kill -9 $p; sleep 5\n\
+             fi\n\
+             if {fail_if}; then exit 1; fi\n"
+        ),
+    ).unwrap();
+}
+
+#[cfg(unix)]
+const CHECKED: &[&str] = &["--no-typecheck", "--test", "sh check.sh"];
+
+#[cfg(unix)]
+#[test]
+fn fix_continues_an_interrupted_run_where_it_stopped() {
+    let dir = fix_project("interrupted", TYPE_CYCLE);
+    // Run 1 is the check on the untouched tree; run 2, on the change, is killed.
+    fix_counting_check(&dir, 2, "false");
+    let (_, _, code) = fix_raw(&dir, CHECKED, &[]);
+    assert_eq!(code, None, "the run was killed");
+    assert!(fix_file(&dir, "src/a.ts").contains("import type"), "the unchecked change is still in the tree");
+    let (r, err, code) = fix_raw(&dir, CHECKED, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(err.contains("continuing an interrupted fix: 1 change(s) so far, 0 of them checked"), "{err}");
+    assert_eq!(r["before"]["cycle_groups"], 1, "measured on the files as they were before the first run");
+    assert_eq!(r["after"]["cycle_groups"], 0);
+    assert_eq!(r["changes"][0]["status"], "kept");
+    assert!(r["diff"].as_str().unwrap().contains("+import type { B } from './b';"));
+    assert_eq!(fix_file(&dir, "count").trim(), "3", "the check on the untouched tree didn't run again");
+    // Nothing is left to continue.
+    let (r, err, code) = fix_raw(&dir, CHECKED, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(!err.contains("continuing"), "{err}");
+    assert_eq!(r["changes"].as_array().unwrap().len(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn fix_restart_puts_an_interrupted_runs_files_back() {
+    let dir = fix_project("restart", TYPE_CYCLE);
+    fix_counting_check(&dir, 2, "false");
+    assert_eq!(fix_raw(&dir, CHECKED, &[]).2, None);
+    // A dry run won't plan on top of a half-finished fix.
+    let (_, err, code) = fix_raw(&dir, &["--dry-run"], &[]);
+    assert_ne!(code, Some(0));
+    assert!(err.contains("was interrupted"), "{err}");
+    let (r, err, code) = fix_raw(&dir, &["--dry-run", "--restart"], &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(r["changes"][0]["status"], "proposed");
+    assert_eq!(fix_file(&dir, "src/a.ts"), TYPE_CYCLE[0].1);
+    let (_, err, code) = fix_raw(&dir, &["--dry-run"], &[]);
+    assert_eq!(code, Some(0), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn fix_wont_continue_over_an_edit_made_since_it_was_interrupted() {
+    let dir = fix_project("edited-since", TYPE_CYCLE);
+    fix_counting_check(&dir, 2, "false");
+    assert_eq!(fix_raw(&dir, CHECKED, &[]).2, None);
+    let mine = "import { B } from './b';\nexport interface A { b: B }\nexport const a = 2;\n";
+    std::fs::write(dir.join("src/a.ts"), mine).unwrap();
+    let (_, err, code) = fix_raw(&dir, CHECKED, &[]);
+    assert_ne!(code, Some(0));
+    assert!(err.contains("src/a.ts changed since `detangle fix` was interrupted"), "{err}");
+    assert_eq!(fix_file(&dir, "src/a.ts"), mine);
+    // Run differently, it says how to go on instead of guessing.
+    std::fs::write(dir.join("src/a.ts"), TYPE_CYCLE[0].1).unwrap();
+    let (_, err, code) = fix_raw(&dir, &["--no-typecheck", "--test", "sh check.sh", "--only", "type-only"], &[]);
+    assert_ne!(code, Some(0));
+    assert!(err.contains("--restart"), "{err}");
+    let (r, err, code) = fix_raw(&dir, CHECKED, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(r["after"]["cycle_groups"], 0);
+}
+
+#[cfg(unix)]
+const THREE_CYCLES: &[(&str, &str)] = &[
+    ("one/a.ts", "import { B } from './b';\nexport interface A { b: B }\nexport const a = 1;\n"),
+    ("one/b.ts", "import { a } from './a';\nexport interface B { n: number }\nexport const b = a + 1;\n"),
+    ("two/a.ts", "import { B } from './b';\nexport interface A { b: B }\nexport const a = 1;\n"),
+    ("two/b.ts", "import { a } from './a';\nexport interface B { n: number }\nexport const b = a + 1;\n"),
+    ("three/a.ts", "import { B } from './b';\nexport interface A { b: B }\nexport const a = 1;\n"),
+    ("three/b.ts", "import { a } from './a';\nexport interface B { n: number }\nexport const b = a + 1;\n"),
+];
+
+#[cfg(unix)]
+#[test]
+fn fix_continues_the_search_for_a_failing_change() {
+    let dir = fix_tree("interrupted-search", THREE_CYCLES);
+    let args = [CHECKED, &["--only", "type-only"]].concat();
+    // The suite rejects the change to two/a.ts. Run 1: untouched tree. Run 2:
+    // all three changes, fails. Run 3, the first of the search, is killed.
+    fix_counting_check(&dir, 3, "grep -q 'import type' two/a.ts");
+    assert_eq!(fix_raw(&dir, &args, &[]).2, None);
+    let (r, err, code) = fix_raw(&dir, &args, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(err.contains("continuing an interrupted fix: 3 change(s) so far"), "{err}");
+    assert_eq!(r["before"]["cycle_groups"], 3);
+    assert_eq!(r["after"]["cycle_groups"], 1);
+    let status = |s: &str| r["changes"].as_array().unwrap().iter().filter(|c| c["status"] == s).count();
+    assert_eq!((status("kept"), status("rejected")), (2, 1), "{r}");
+    assert_eq!(fix_file(&dir, "two/a.ts"), THREE_CYCLES[2].1);
+    // Neither the untouched tree nor all three changes were checked again:
+    // at most two more runs to find the culprit and one on what is kept.
+    let runs: u32 = fix_file(&dir, "count").trim().parse().unwrap();
+    assert!(runs <= 6, "{runs} runs");
+}
+
+#[cfg(unix)]
+#[test]
+fn fix_checks_what_it_has_when_planning_takes_long() {
+    let dir = fix_tree("checkpoint", THREE_CYCLES);
+    fix_counting_check(&dir, 0, "false");
+    // With no time allowed between checks, each change is checked as it lands.
+    let (r, err, code) = fix_raw(&dir, CHECKED, &[("DETANGLE_FIX_CHECKPOINT_SECS", "0")]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(r["after"]["cycle_groups"], 0);
+    assert_eq!(fix_file(&dir, "count").trim(), "4", "untouched tree, then once per change");
+    // Normally the checks run once on the untouched tree and once on everything.
+    let dir = fix_tree("no-checkpoint", THREE_CYCLES);
+    fix_counting_check(&dir, 0, "false");
+    let (_, err, code) = fix_raw(&dir, CHECKED, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(fix_file(&dir, "count").trim(), "2");
+}

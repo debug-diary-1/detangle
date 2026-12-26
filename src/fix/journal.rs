@@ -1,0 +1,218 @@
+//! The progress of a `detangle fix` run, written as it goes so that a run
+//! that is interrupted (killed, timed out, the machine went away) continues
+//! where it stopped instead of starting over.
+//!
+//! One JSON object per line, appended: what each touched file held before,
+//! every change that passed the graph test, every rejection, and how many
+//! of the changes the project's checks have passed with. A file's original
+//! contents are recorded before it is first written, so whatever state the
+//! tree was left in, it can be put back.
+
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Header {
+    pub version: u32,
+    pub only: Vec<String>,
+    /// The check commands, in order.
+    pub checks: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Rewrite {
+    pub kind: String,
+    pub key: String,
+    pub summary: String,
+    /// Paths relative to the root; `None` deletes.
+    pub writes: Vec<(String, Option<String>)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Rejection {
+    pub kind: String,
+    pub summary: String,
+    pub files: Vec<String>,
+    pub reason: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Event {
+    Header(Header),
+    /// A file as it was before `fix` touched it.
+    Original { path: String, contents: Option<String> },
+    /// Contents about to be written, by hash: lets a later run tell its own
+    /// writes from someone else's edits.
+    Trying { files: Vec<(String, Option<u64>)> },
+    Applied(Rewrite),
+    Rejected { key: String, shown: Option<Rejection> },
+    /// The first `n` applied changes pass the checks together.
+    Good { n: usize },
+    /// The first `n` applied changes fail a check.
+    Bad { n: usize, check: String, tail: String },
+    /// Applied changes from `len` on were undone.
+    Truncated { len: usize },
+    /// The checks passed on the untouched tree, each in this many ms.
+    Baseline { ms: Vec<u64> },
+}
+
+pub fn hash(contents: Option<&str>) -> Option<u64> {
+    contents.map(|c| {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        c.hash(&mut h);
+        h.finish()
+    })
+}
+
+/// What an interrupted run left behind.
+#[derive(Default)]
+pub struct Loaded {
+    pub header: Option<Header>,
+    pub originals: Vec<(String, Option<String>)>,
+    /// Every content `fix` wrote or meant to write, per file.
+    pub written: HashMap<String, HashSet<Option<u64>>>,
+    pub applied: Vec<Rewrite>,
+    pub rejected: Vec<(String, Option<Rejection>)>,
+    pub good: usize,
+    pub bad: Option<(usize, String, String)>,
+    pub baseline: Option<Vec<u64>>,
+}
+
+pub struct Journal {
+    path: PathBuf,
+    file: std::fs::File,
+    recorded: HashSet<String>,
+}
+
+/// Where the journal of the project at `root` lives: with the parse cache
+/// when the project has a `node_modules`, else in the temp directory.
+pub fn location(root: &Path) -> PathBuf {
+    if root.join("node_modules").is_dir() {
+        return root.join("node_modules/.cache/detangle/fix-progress.jsonl");
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    root.hash(&mut h);
+    std::env::temp_dir().join(format!("detangle-fix-{:016x}.jsonl", h.finish()))
+}
+
+pub fn load(path: &Path) -> Result<Option<Loaded>> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let mut l = Loaded::default();
+    for line in text.lines() {
+        // A run killed mid-write leaves a torn last line: what it described
+        // hadn't happened yet.
+        let Ok(e) = serde_json::from_str::<Event>(line) else { break };
+        match e {
+            Event::Header(h) => l.header = Some(h),
+            Event::Original { path, contents } => {
+                l.written.entry(path.clone()).or_default().insert(hash(contents.as_deref()));
+                l.originals.push((path, contents));
+            }
+            Event::Trying { files } => {
+                for (p, h) in files {
+                    l.written.entry(p).or_default().insert(h);
+                }
+            }
+            Event::Applied(r) => l.applied.push(r),
+            Event::Rejected { key, shown } => l.rejected.push((key, shown)),
+            Event::Good { n } => {
+                l.good = n;
+                if l.bad.as_ref().is_some_and(|b| b.0 <= n) {
+                    l.bad = None;
+                }
+            }
+            Event::Bad { n, check, tail } => l.bad = Some((n, check, tail)),
+            Event::Truncated { len } => {
+                l.applied.truncate(len);
+                l.good = l.good.min(len);
+                l.bad = None;
+            }
+            Event::Baseline { ms } => l.baseline = Some(ms),
+        }
+    }
+    Ok(l.header.is_some().then_some(l))
+}
+
+impl Journal {
+    /// Opens the journal for appending; a new one starts with `header`.
+    pub fn open(path: &Path, header: &Header, resumed: Option<&Loaded>) -> Result<Journal> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .truncate(false)
+            .open(path)
+            .with_context(|| format!("opening {}", path.display()))?;
+        let mut j = Journal { path: path.to_path_buf(), file, recorded: HashSet::new() };
+        match resumed {
+            Some(l) => {
+                j.recorded = l.originals.iter().map(|(p, _)| p.clone()).collect();
+                // Ends a torn last line, if there is one.
+                j.file.write_all(b"\n")?;
+            }
+            None => j.append(&Event::Header(header.clone()))?,
+        }
+        Ok(j)
+    }
+
+    fn append(&mut self, e: &Event) -> Result<()> {
+        let mut line = serde_json::to_string(e)?;
+        line.push('\n');
+        self.file.write_all(line.as_bytes()).with_context(|| format!("writing {}", self.path.display()))?;
+        self.file.flush()?;
+        Ok(())
+    }
+
+    /// Call before writing `files` (relative path, new contents, and a way to
+    /// read what is there now).
+    pub fn trying(&mut self, files: &[(String, Option<&str>)], current: impl Fn(&str) -> Option<String>) -> Result<()> {
+        for (p, _) in files {
+            if self.recorded.insert(p.clone()) {
+                let contents = current(p);
+                self.append(&Event::Original { path: p.clone(), contents })?;
+            }
+        }
+        self.append(&Event::Trying { files: files.iter().map(|(p, c)| (p.clone(), hash(*c))).collect() })
+    }
+
+    pub fn applied(&mut self, r: Rewrite) -> Result<()> {
+        self.append(&Event::Applied(r))
+    }
+
+    pub fn rejected(&mut self, key: &str, shown: Option<Rejection>) -> Result<()> {
+        self.append(&Event::Rejected { key: key.to_string(), shown })
+    }
+
+    pub fn good(&mut self, n: usize) -> Result<()> {
+        self.append(&Event::Good { n })
+    }
+
+    pub fn bad(&mut self, n: usize, check: &str, tail: &str) -> Result<()> {
+        self.append(&Event::Bad { n, check: check.to_string(), tail: tail.to_string() })
+    }
+
+    pub fn truncated(&mut self, len: usize) -> Result<()> {
+        self.append(&Event::Truncated { len })
+    }
+
+    pub fn baseline(&mut self, ms: Vec<u64>) -> Result<()> {
+        self.append(&Event::Baseline { ms })
+    }
+
+    /// The run is over and the tree is in its final state.
+    pub fn finish(self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
