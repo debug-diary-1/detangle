@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// oracle.mjs <project-dir> [--installed] [--out file.jsonl] [--max-files 4000] [--budget-sec 900]
+// oracle.mjs <project-dir> [--installed] [--out file.jsonl] [--max-files 4000] [--max-files-references 40000] [--budget-sec 900]
 // What does TypeScript (as a full program per tsconfig), and failing that Node, say about every import specifier?
 // Output: JSON lines {file, specifier, oracle, status, target, tsconfig, kind, via, reason, ...}
 //   redirectSource: the import resolves to output of a referenced project, and the program reads this source file for it
@@ -14,12 +14,15 @@ import {
   nearestPkgDir, declaredWhere, installedAbove,
 } from './lib.mjs';
 
-const { pos, flags } = parseArgs(process.argv.slice(2), ['--out', '--max-files', '--budget-sec']);
+const { pos, flags } = parseArgs(process.argv.slice(2), ['--out', '--max-files', '--max-files-references', '--budget-sec']);
 if (!pos[0]) { console.error('usage: oracle.mjs <project-dir> [--installed] [--out f] [--max-files n] [--budget-sec n]'); process.exit(2); }
 const root = fs.realpathSync(path.resolve(pos[0]));
 guardHeldOut(root);
 const installed = !!flags.installed;
 const MAX_FILES = Number(flags['max-files'] || 4000);
+// A program with `references` reads the sources of the projects it references, and answers for their files too: left
+// out, the imports it alone resolves would count as broken. So its size is capped far higher.
+const MAX_FILES_REFERENCES = Math.max(MAX_FILES, Number(flags['max-files-references'] || 40000));
 const BUDGET_MS = Number(flags['budget-sec'] || 900) * 1000;
 const t0 = Date.now();
 const log = (...a) => console.error('[oracle]', ...a);
@@ -153,8 +156,10 @@ for (let qi = 0; qi < queue.length; qi++) {
   const dirty = cfgErrors.length > 0;
   const own = parsed.fileNames.filter(f => f.startsWith(root + '/'));
   if (own.length === 0) { skipped.push({ tsconfig: cfgRel, reason: 'no files of its own' }); continue; }
-  const skip = reason => { skipped.push({ tsconfig: cfgRel, reason, files: own.length }); for (const f of own) if (!inSkipped.has(rel(f))) inSkipped.set(rel(f), reason); };
-  if (parsed.fileNames.length > MAX_FILES) { skip(`over the file cap: ${parsed.fileNames.length} root files > ${MAX_FILES}`); continue; }
+  const references = (parsed.projectReferences || []).length > 0;
+  const skip = reason => { skipped.push({ tsconfig: cfgRel, reason, files: own.length, ...(references && { references }) }); for (const f of own) if (!inSkipped.has(rel(f))) inSkipped.set(rel(f), reason); };
+  const cap = references ? MAX_FILES_REFERENCES : MAX_FILES;
+  if (parsed.fileNames.length > cap) { skip(`over the file cap: ${parsed.fileNames.length} root files > ${cap}`); continue; }
   if (Date.now() - t0 > BUDGET_MS) { skip(`time budget of ${BUDGET_MS / 1000}s used up`); continue; }
   const tp = Date.now();
   let program, checker = null;
@@ -288,6 +293,9 @@ for (const f of files) {
 log(`${nFallbackFiles} source files in no program judged by Node / no-config resolution; ${nRequireRows} require() specifiers in program files judged by resolveModuleName`);
 
 // ---- 3. what an unresolved answer is allowed to mean -------------------------------------------------------------------
+// A skipped program with `references` could have held any file of the projects it references and taken its imports of
+// a workspace package to their sources: nothing here can say such an import is broken.
+const skippedReferences = skipped.filter(s => s.references).map(s => s.tsconfig);
 const existsCache = new Map();
 const isFile = p => { let v = existsCache.get(p); if (v === undefined) { try { v = fs.statSync(p).isFile(); } catch { v = false; } existsCache.set(p, v); } return v; };
 const out = [];
@@ -322,6 +330,7 @@ for (const row of best.values()) {
       if (declared) row.declared = declared;
       if (row.requireUnresolved && !row.dirtyConfig && !row.workspace) { row.status = 'unjudged'; row.reason = declared && !installed ? 'declared-not-installed' : 'require-call-in-ts-file (no program answer; ambient declarations not consulted)'; }
       else if (row.dirtyConfig || row.skippedTsconfig) { row.status = 'unjudged'; row.reason = row.dirtyConfig ? 'tsconfig-has-errors' : 'tsconfig-skipped'; }
+      else if (row.workspace && skippedReferences.length) { row.status = 'unjudged'; row.reason = 'tsconfig-with-references-skipped'; row.skippedTsconfig = skippedReferences[0]; }
       else if (row.workspace) { row.reason = 'workspace package entry not found (unbuilt output or no matching export)'; }
       else if (!installed) {
         row.status = 'unjudged';

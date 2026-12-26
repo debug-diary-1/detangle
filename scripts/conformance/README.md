@@ -31,7 +31,10 @@ to check that a resolver change does not make them worse.
   registry version in `node_modules`), otherwise in its own column. The same goes for a declared package that a
   base tsconfig, run as a program with classic resolution, finds as a same-named file beside the importer.
 - **Not judged.** Programs over the size cap (`--budget-sec`, 4,000 root files) and files that are not
-  JavaScript or TypeScript. Never counted as correct.
+  JavaScript or TypeScript. Never counted as correct. A tsconfig with `references` is run up to 40,000 root files:
+  its program answers for the files of the projects it references too, so leaving it out turns imports that only
+  it resolves into broken ones. When one is skipped all the same, no unresolved import of a workspace package in
+  the project is judged.
 
 A change must not hide a broken import. `seed.mjs` rewrites imports that both sides resolve into names that
 cannot exist and checks that every one is reported.
