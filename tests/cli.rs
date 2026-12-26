@@ -2030,6 +2030,10 @@ fn layered_files() -> Vec<(String, String)> {
     .concat()
 }
 
+/// What every inferred rule has on both sides: it leaves test, fixture,
+/// mock, end-to-end, example and story folders alone.
+const NOT_TESTS: &str = r"path_not = '(^|/)(__)?(tests?|testing|e2e|fixtures?|mocks?|examples?|stories)(__)?/'";
+
 #[test]
 fn init_without_infer_writes_the_starter_config_unchanged() {
     let dir = infer_project("plain", &layered_files());
@@ -2052,8 +2056,8 @@ fn init_infer_writes_the_layers_a_project_follows() {
     assert_eq!(toml, dry, "the same project gives the same file");
     assert!(toml.starts_with(detangle::config::DEFAULT_CONFIG), "{toml}");
     assert!(toml.contains("#   1. utils\n#   2. hooks\n#   3. components\n#   4. pages\n"), "{toml}");
-    assert!(toml.contains("from = { path = '^src/utils/' }\nto = { path = '^src/(?:components|hooks|pages)/' }"), "{toml}");
-    assert!(toml.contains("from = { path = '^src/(?:components|hooks|utils)/' }\nto = { path = '^src/pages/' }"), "{toml}");
+    assert!(toml.contains(&format!("from = {{ path = '^src/utils/', {NOT_TESTS} }}\nto = {{ path = '^src/(?:components|hooks|pages)/', {NOT_TESTS} }}")), "{toml}");
+    assert!(toml.contains(&format!("from = {{ path = '^src/(?:components|hooks|utils)/', {NOT_TESTS} }}\nto = {{ path = '^src/pages/', {NOT_TESTS} }}")), "{toml}");
     assert!(!dir.join(".detangle-baseline.json").exists(), "nothing to baseline");
     // The rules pass as the project stands, and report the next import that goes up a layer.
     let (out, _, code) = run_in(&dir, &["check"]);
@@ -2082,8 +2086,12 @@ fn init_infer_keeps_feature_folders_apart() {
     let toml = std::fs::read_to_string(dir.join("detangle.toml")).unwrap();
     assert!(toml.contains("name = \"inferred-peers-src-features\""), "{toml}");
     assert!(toml.contains("0 of the 54 imports that leave one go to another"), "{toml}");
-    assert!(toml.contains("from = { path = '^src/features/([^/]+)/' }\nto = { path = '^src/features/[^/]+/', path_not = '^src/features/$1/' }"), "{toml}");
-    assert!(toml.contains("from = { path = '^src/shared/' }\nto = { path = '^src/features/' }"), "{toml}");
+    let tests = NOT_TESTS.strip_prefix("path_not = ").unwrap();
+    assert!(
+        toml.contains(&format!("from = {{ path = '^src/features/([^/]+)/', {NOT_TESTS} }}\nto = {{ path = '^src/features/[^/]+/', path_not = ['^src/features/$1/', {tests}] }}")),
+        "{toml}"
+    );
+    assert!(toml.contains(&format!("from = {{ path = '^src/shared/', {NOT_TESTS} }}\nto = {{ path = '^src/features/', {NOT_TESTS} }}")), "{toml}");
     let (out, _, code) = run_in(&dir, &["check"]);
     assert_eq!(code, 0, "{out}");
     // A feature added later is a peer too.
@@ -2116,8 +2124,8 @@ fn init_infer_orders_the_packages_of_a_monorepo() {
     let toml = std::fs::read_to_string(dir.join("detangle.toml")).unwrap();
     assert!(toml.contains("#   1. core\n#   2. ui\n#   3. app\n"), "{toml}");
     assert!(toml.contains("12 of them are unresolved imports of this project's own packages"), "{toml}");
-    assert!(toml.contains("from = { path = '^packages/core/' }\nto = { path = '^packages/(?:app|ui)/' }"), "{toml}");
-    assert!(toml.contains("from = { path = '^packages/(?:core|ui)/' }\nto = { path = '^packages/app/' }"), "{toml}");
+    assert!(toml.contains(&format!("from = {{ path = '^packages/core/', {NOT_TESTS} }}\nto = {{ path = '^packages/(?:app|ui)/', {NOT_TESTS} }}")), "{toml}");
+    assert!(toml.contains(&format!("from = {{ path = '^packages/(?:core|ui)/', {NOT_TESTS} }}\nto = {{ path = '^packages/app/', {NOT_TESTS} }}")), "{toml}");
     std::fs::write(dir.join("packages/core/src/back.ts"), "import '../../app/src/f0';\n").unwrap();
     let (out, _, code) = run_in(&dir, &["check"]);
     std::fs::remove_dir_all(&dir).unwrap();
@@ -2152,6 +2160,59 @@ fn init_infer_baselines_a_rule_the_project_breaks_a_little() {
     std::fs::remove_dir_all(&dir).unwrap();
     assert_ne!(code, 0, "{err}");
     assert!(err.contains("already exists"), "{err}");
+}
+
+#[test]
+fn init_infer_leaves_test_folders_out_of_the_layers() {
+    // The four layers, a test folder beside them that imports the top and
+    // the bottom one, and tests of the bottom layer that import the top one.
+    // Counted, `test` would be a fifth layer and utils would import pages.
+    let mut files = [layered_files(), infer_files("src/test", 5, &[("src/pages", 5), ("src/utils", 5)])].concat();
+    files.push(("src/utils/__tests__/u.test.ts".into(), (0..5).map(|j| format!("import '../../pages/f{j}';\n")).collect()));
+    let dir = infer_project("tests-left-out", &files);
+    let (out, _, code) = run_in(&dir, &["init", "--infer"]);
+    assert_eq!(code, 0, "{out}");
+    let toml = std::fs::read_to_string(dir.join("detangle.toml")).unwrap();
+    assert!(toml.contains("#   1. utils\n#   2. hooks\n#   3. components\n#   4. pages\n\n"), "{toml}");
+    assert!(toml.contains(&format!("from = {{ path = '^src/utils/', {NOT_TESTS} }}\nto = {{ path = '^src/(?:components|hooks|pages)/', {NOT_TESTS} }}")), "{toml}");
+    assert!(toml.contains("0 of the 50 imports between them go upward"), "{toml}");
+    assert!(toml.contains("# were left out, with the 55 imports from or to them: every rule's path_not exempts them."), "{toml}");
+    assert!(!dir.join(".detangle-baseline.json").exists(), "the tests' imports break no rule");
+    // Tests may go on importing any layer; production code may not.
+    std::fs::write(dir.join("src/utils/__tests__/more.test.ts"), "import '../../pages/f1';\n").unwrap();
+    let (out, _, code) = run_in(&dir, &["check"]);
+    assert_eq!(code, 0, "{out}");
+    std::fs::write(dir.join("src/utils/back.ts"), "import '../pages/f0';\n").unwrap();
+    let (out, _, code) = run_in(&dir, &["check"]);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("inferred-layers-src-1") && out.contains("src/utils/back.ts") && !out.contains("more.test.ts"), "{out}");
+}
+
+#[test]
+fn init_infer_counts_the_imports_that_check_reports() {
+    // Three features and a folder of icons with no source file in it, which
+    // one feature imports. The peers rule is about every folder of
+    // src/features/, so the comment counts that import, as the baseline does.
+    let mut files = [
+        infer_files("src/shared", 6, &[]),
+        infer_files("src/features/cart", 3, &[("src/shared", 6)]),
+        infer_files("src/features/search", 3, &[("src/shared", 6)]),
+        infer_files("src/features/profile", 3, &[("src/shared", 6)]),
+    ]
+    .concat();
+    files.push(("src/features/icons/logo.svg".into(), "<svg/>\n".into()));
+    files.push(("src/features/cart/logo.ts".into(), "import '../icons/logo.svg';\n".into()));
+    let dir = infer_project("tally", &files);
+    let (out, _, code) = run_in(&dir, &["init", "--infer"]);
+    assert_eq!(code, 0, "{out}");
+    let toml = std::fs::read_to_string(dir.join("detangle.toml")).unwrap();
+    assert!(toml.contains("1 of the 55 imports that leave one go to another"), "{toml}");
+    let baseline = std::fs::read_to_string(dir.join(".detangle-baseline.json")).unwrap();
+    assert_eq!(baseline.matches("\"rule\": \"inferred-peers-src-features\"").count(), 1, "{baseline}");
+    let (out, _, code) = run_in(&dir, &["check"]);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(code, 0, "{out}");
 }
 
 #[test]

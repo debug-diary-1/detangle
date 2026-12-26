@@ -18,6 +18,10 @@
 //! against the graph before it is returned: a rule the project breaks in
 //! under 2% of the imports it is about keeps those imports in a baseline,
 //! and a rule it breaks more often is dropped.
+//!
+//! The rules are about production code. Test, fixture, mock, end-to-end,
+//! example and story folders (`LEFT_OUT`) are not units, the imports from
+//! and to the files in them are not counted, and every rule exempts them.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -47,6 +51,14 @@ const MAX_CHILDREN: usize = 1500;
 const MAX_NAMES: usize = 8;
 /// Most directories listed as not decided.
 const MAX_NOTES: usize = 6;
+/// Folders that are not production code, as a pattern on a file's path: the
+/// folders the starter `not-to-test` rule lets import tests (`test`, `tests`,
+/// `testing`, `e2e`, `__test__`, `__tests__`, `__mocks__`), and `fixture`,
+/// `fixtures`, `mock`, `mocks`, `example`, `examples` and `stories`, each
+/// with or without the double underscores.
+pub const LEFT_OUT: &str = r"(^|/)(__)?(tests?|testing|e2e|fixtures?|mocks?|examples?|stories)(__)?/";
+/// The same, for a comment.
+const LEFT_OUT_NAMES: &str = "test(s), testing, e2e, fixture(s), mock(s), example(s), stories, also written __tests__";
 
 pub struct Inferred {
     /// The detangle.toml.
@@ -59,12 +71,50 @@ pub struct Inferred {
 
 struct Rule {
     name: String,
+    /// Up to the tally, which `tally` adds once the rule has been checked.
     comment: String,
     from: String,
     to: String,
-    /// The imports the rule is about: its existing violations are tolerated
-    /// below 2% of these.
-    about: u32,
+    tally: Tally,
+}
+
+/// What a rule's comment counts. The imports that break the rule are the
+/// ones `rules::evaluate` reports for it, so that the comment, the baseline
+/// and `detangle check` agree.
+enum Tally {
+    /// `leave`: imports that leave one of the peers.
+    Peers { leave: u32 },
+    /// `down`: imports from the upper side to the lower one. `unseen`:
+    /// unresolved imports of the project's own packages that go upward,
+    /// which no rule matches until they resolve.
+    Layers { down: u32, unseen: u32 },
+}
+
+impl Rule {
+    /// The imports the rule is about, `broken` of which break it: those are
+    /// tolerated below 2% of these.
+    fn about(&self, broken: u32) -> u32 {
+        match self.tally {
+            Tally::Peers { leave } => leave,
+            Tally::Layers { down, .. } => down + broken,
+        }
+    }
+
+    fn tally(&self, broken: u32) -> String {
+        match self.tally {
+            Tally::Peers { leave } => format!("{}: {broken} of the {leave} imports that leave one go to another.", self.comment),
+            Tally::Layers { down, unseen } => format!(
+                "{}: {broken} of the {} imports between them go upward{}.",
+                self.comment,
+                down + broken,
+                match unseen {
+                    0 => String::new(),
+                    1 => " (and 1 unresolved import of the project's own packages)".to_string(),
+                    n => format!(" (and {n} unresolved imports of the project's own packages)"),
+                }
+            ),
+        }
+    }
 }
 
 /// What was found in one directory.
@@ -81,6 +131,9 @@ struct Siblings {
     children: BTreeSet<String>,
     /// Imports between two children: (from, to) → file-to-file imports.
     between: BTreeMap<(String, String), u32>,
+    /// Those of `between` that are unresolved imports of the project's own
+    /// packages.
+    own: BTreeMap<(String, String), u32>,
 }
 
 fn under_2_percent(part: u32, whole: u32) -> bool {
@@ -128,16 +181,18 @@ fn slug(parent: &str) -> String {
 /// Reads the sibling sets off the module graph. Also returns, per folder,
 /// the imports leaving its subtree for another local file, and the number
 /// of imports counted, of unresolved imports of the project's own packages
-/// among them, and of unresolved imports left out.
+/// among them, of unresolved imports left out, and of imports from or to a
+/// file in a `LEFT_OUT` folder, which are left out too.
 ///
 /// An unresolved import of one of the project's own packages (`packages`:
 /// name and folder) counts as an import of that folder: in a fresh clone
 /// those are unresolved only because the package isn't built, and leaving
 /// them out would make packages that depend on each other look like peers.
-fn siblings(g: &Graph, packages: &[(String, String)]) -> (BTreeMap<String, Siblings>, BTreeMap<String, u32>, [u32; 3]) {
+fn siblings(g: &Graph, packages: &[(String, String)], left_out: &regex::Regex) -> (BTreeMap<String, Siblings>, BTreeMap<String, u32>, [u32; 4]) {
     let mut sets: BTreeMap<String, Siblings> = BTreeMap::new();
     let mut leaving: BTreeMap<String, u32> = BTreeMap::new();
-    for m in g.modules.iter().filter(|m| m.kind == ModuleKind::Local && m.scanned) {
+    let out: Vec<bool> = g.modules.iter().map(|m| m.kind == ModuleKind::Local && left_out.is_match(&m.id)).collect();
+    for (_, m) in g.modules.iter().enumerate().filter(|(i, m)| m.kind == ModuleKind::Local && m.scanned && !out[*i]) {
         let mut at = 0;
         while let Some(i) = m.id[at..].find('/') {
             let (parent, name) = (&m.id[..at.saturating_sub(1)], &m.id[at..at + i]);
@@ -145,12 +200,17 @@ fn siblings(g: &Graph, packages: &[(String, String)]) -> (BTreeMap<String, Sibli
             at += i + 1;
         }
     }
-    let (mut local, mut own, mut unresolved) = (0, 0, 0);
+    let (mut local, mut own, mut unresolved, mut tests) = (0, 0, 0, 0);
     for e in &g.edges {
         let (a, b) = (&g.modules[e.from], &g.modules[e.to]);
         if a.kind != ModuleKind::Local || e.from == e.to {
             continue;
         }
+        if out[e.from] || out[e.to] {
+            tests += u32::from(b.kind == ModuleKind::Local);
+            continue;
+        }
+        let mut unbuilt = false;
         let da: Vec<&str> = a.id.split('/').collect();
         // The last segment is the file.
         let da = &da[..da.len() - 1];
@@ -162,8 +222,13 @@ fn siblings(g: &Graph, packages: &[(String, String)]) -> (BTreeMap<String, Sibli
             ModuleKind::Unresolved => {
                 let package = packages.iter().find(|(name, _)| b.id.strip_prefix(name.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')));
                 match package {
+                    Some((_, folder)) if left_out.is_match(&format!("{folder}/")) => {
+                        tests += 1;
+                        continue;
+                    }
                     Some((_, folder)) => {
                         own += 1;
+                        unbuilt = true;
                         folder.split('/').collect()
                     }
                     None => {
@@ -178,13 +243,17 @@ fn siblings(g: &Graph, packages: &[(String, String)]) -> (BTreeMap<String, Sibli
         let common = da.iter().zip(&db).take_while(|(x, y)| x == y).count();
         if da.len() > common && db.len() > common {
             let set = sets.entry(da[..common].join("/")).or_default();
-            *set.between.entry((da[common].to_string(), db[common].to_string())).or_default() += 1;
+            let pair = (da[common].to_string(), db[common].to_string());
+            if unbuilt {
+                *set.own.entry(pair.clone()).or_default() += 1;
+            }
+            *set.between.entry(pair).or_default() += 1;
         }
         for depth in common..da.len() {
             *leaving.entry(da[..=depth].join("/")).or_default() += 1;
         }
     }
-    (sets, leaving, [local, own, unresolved])
+    (sets, leaving, [local, own, unresolved, tests])
 }
 
 /// Looks at one directory's children. Returns rules, or a note about why
@@ -210,6 +279,7 @@ fn look(parent: &str, set: &Siblings, leaving: &BTreeMap<String, u32>) -> Option
     let outward: u32 = out.iter().sum();
     let here = show(parent);
     let prefix = if parent.is_empty() { String::new() } else { format!("{}/", fancy_regex::escape(parent)) };
+    let tests = lit(LEFT_OUT);
 
     // Peers: all the children, when they (almost) never import each other.
     if n >= MIN_PEERS && under_2_percent(cross, outward) {
@@ -218,17 +288,16 @@ fn look(parent: &str, set: &Siblings, leaving: &BTreeMap<String, u32>) -> Option
                 Err(format!("{here}: no imports between its {n} folders, but only {} them: too few to call it a rule", if outward == 1 { "1 import leaves".to_string() } else { format!("{outward} imports leave") }))
             });
         }
-        let comment = format!("Folders in {here} don't import each other: {cross} of the {outward} imports that leave one go to another.");
         return Some(Ok(Dir {
             parent: parent.to_string(),
             weight: outward,
-            lines: vec![format!("{here}: {n} folders that don't import each other ({cross} of {outward} imports that leave one).")],
+            lines: vec![format!("{here}: {n} folders that don't import each other.")],
             rules: vec![Rule {
                 name: format!("{PREFIX}peers-{}", slug(parent)),
-                comment,
-                from: format!("{{ path = {} }}", lit(&format!("^{prefix}([^/]+)/"))),
-                to: format!("{{ path = {}, path_not = {} }}", lit(&format!("^{prefix}[^/]+/")), lit(&format!("^{prefix}$1/"))),
-                about: outward,
+                comment: format!("Folders in {here} don't import each other"),
+                from: format!("{{ path = {}, path_not = {tests} }}", lit(&format!("^{prefix}([^/]+)/"))),
+                to: format!("{{ path = {}, path_not = [{}, {tests}] }}", lit(&format!("^{prefix}[^/]+/")), lit(&format!("^{prefix}$1/"))),
+                tally: Tally::Peers { leave: outward },
             }],
         }));
     }
@@ -313,7 +382,7 @@ fn look(parent: &str, set: &Siblings, leaving: &BTreeMap<String, u32>) -> Option
         lower: Vec<usize>,
         upper: Vec<usize>,
         down: u32,
-        up: u32,
+        unseen: u32,
     }
     let mut boundaries: Vec<Boundary> = vec![];
     for level in 0..depth {
@@ -324,9 +393,13 @@ fn look(parent: &str, set: &Siblings, leaving: &BTreeMap<String, u32>) -> Option
         let expand = |us: &[usize]| us.iter().flat_map(|&u| members(u)).collect::<Vec<usize>>();
         let (lower, upper) = (expand(&lower), expand(&upper));
         let sum = |from: &[usize], to: &[usize]| -> u32 { from.iter().flat_map(|&a| to.iter().filter_map(move |&b| w.get(&(a, b)))).sum() };
-        let (down, up) = (sum(&upper, &lower), sum(&lower, &upper));
+        let down = sum(&upper, &lower);
         if down >= MIN_LAYER_IMPORTS && !boundaries.iter().any(|b| b.lower == lower && b.upper == upper) {
-            boundaries.push(Boundary { lower, upper, down, up });
+            let mut unseen = 0;
+            for (&a, &b) in lower.iter().flat_map(|a| upper.iter().map(move |b| (a, b))) {
+                unseen += set.own.get(&(kids[a].to_string(), kids[b].to_string())).copied().unwrap_or(0);
+            }
+            boundaries.push(Boundary { lower, upper, down, unseen });
         }
     }
     if boundaries.len() > MAX_BOUNDARIES {
@@ -340,16 +413,10 @@ fn look(parent: &str, set: &Siblings, leaving: &BTreeMap<String, u32>) -> Option
         let (lower, upper): (Vec<&str>, Vec<&str>) = (b.lower.iter().map(|&a| kids[a]).collect(), b.upper.iter().map(|&a| kids[a]).collect());
         found.push(Rule {
             name: format!("{PREFIX}layers-{}-{}", slug(parent), i + 1),
-            comment: format!(
-                "In {here}, the lower layer ({}) doesn't import the upper one ({}): {} of the {} imports between them go upward.",
-                list(&lower),
-                list(&upper),
-                b.up,
-                b.up + b.down
-            ),
-            from: format!("{{ path = {} }}", lit(&any_of(parent, &lower))),
-            to: format!("{{ path = {} }}", lit(&any_of(parent, &upper))),
-            about: b.up + b.down,
+            comment: format!("In {here}, the lower layer ({}) doesn't import the upper one ({})", list(&lower), list(&upper)),
+            from: format!("{{ path = {}, path_not = {tests} }}", lit(&any_of(parent, &lower))),
+            to: format!("{{ path = {}, path_not = {tests} }}", lit(&any_of(parent, &upper))),
+            tally: Tally::Layers { down: b.down, unseen: b.unseen },
         });
     }
 
@@ -364,29 +431,28 @@ fn look(parent: &str, set: &Siblings, leaving: &BTreeMap<String, u32>) -> Option
     if let Some((leave, s)) = peers {
         let names: Vec<&str> = s.iter().map(|&a| kids[a]).collect();
         let others: Vec<&str> = (0..n).filter(|a| !s.contains(a)).map(|a| kids[a]).collect();
-        let among: u32 = s.iter().flat_map(|&a| s.iter().filter_map(move |&b| w.get(&(a, b)))).sum();
         let (from, to, who) = if others.len() < names.len() {
             // Written so that a new folder is a peer too.
             let rest = any_of(parent, &others);
             (
-                format!("{{ path = {}, path_not = {} }}", lit(&format!("^{prefix}([^/]+)/")), lit(&rest)),
-                format!("{{ path = {}, path_not = [{}, {}] }}", lit(&format!("^{prefix}[^/]+/")), lit(&format!("^{prefix}$1/")), lit(&rest)),
+                format!("{{ path = {}, path_not = [{}, {tests}] }}", lit(&format!("^{prefix}([^/]+)/")), lit(&rest)),
+                format!("{{ path = {}, path_not = [{}, {}, {tests}] }}", lit(&format!("^{prefix}[^/]+/")), lit(&format!("^{prefix}$1/")), lit(&rest)),
                 format!("Folders in {here} other than {}", list(&others)),
             )
         } else {
             let these = any_of(parent, &names).replacen("(?:", "(", 1);
             (
-                format!("{{ path = {} }}", lit(&these)),
-                format!("{{ path = {}, path_not = {} }}", lit(&any_of(parent, &names)), lit(&format!("^{prefix}$1/"))),
+                format!("{{ path = {}, path_not = {tests} }}", lit(&these)),
+                format!("{{ path = {}, path_not = [{}, {tests}] }}", lit(&any_of(parent, &names)), lit(&format!("^{prefix}$1/"))),
                 format!("In {here}, {}", list(&names)),
             )
         };
         found.push(Rule {
             name: format!("{PREFIX}peers-{}", slug(parent)),
-            comment: format!("{who} don't import each other: {among} of the {leave} imports that leave one go to another."),
+            comment: format!("{who} don't import each other"),
             from,
             to,
-            about: leave,
+            tally: Tally::Peers { leave },
         });
     }
     if found.is_empty() {
@@ -395,7 +461,7 @@ fn look(parent: &str, set: &Siblings, leaving: &BTreeMap<String, u32>) -> Option
     Some(Ok(Dir { parent: parent.to_string(), weight: cross, lines, rules: found }))
 }
 
-fn render(dirs: &[Dir], notes: &[String], header: &[String], baseline: usize) -> Result<String> {
+fn render(dirs: &[Dir], notes: &[String], header: &[String], broken: &BTreeMap<String, u32>, baseline: usize) -> Result<String> {
     let mut text = config::DEFAULT_CONFIG.to_string();
     if baseline > 0 {
         const TABLE: &str = "[options]\n";
@@ -421,7 +487,7 @@ fn render(dirs: &[Dir], notes: &[String], header: &[String], baseline: usize) ->
             text += &format!(
                 "\n[[forbidden]]\nname = {}\nseverity = \"error\"\ncomment = {}\nfrom = {}\nto = {}\n",
                 quoted(&r.name),
-                quoted(&r.comment),
+                quoted(&r.tally(broken.get(&r.name).copied().unwrap_or(0))),
                 r.from,
                 r.to
             );
@@ -440,7 +506,8 @@ fn render(dirs: &[Dir], notes: &[String], header: &[String], baseline: usize) ->
 /// options), with the rules its imports already follow. `packages` are the
 /// project's own workspace packages: (name, root-relative folder).
 pub fn infer(g: &Graph, packages: &[(String, String)]) -> Result<Inferred> {
-    let (sets, leaving, [local, own, unresolved]) = siblings(g, packages);
+    let left_out = regex::Regex::new(LEFT_OUT).context("internal error: the pattern for test folders is invalid")?;
+    let (sets, leaving, [local, own, unresolved, tests]) = siblings(g, packages, &left_out);
     let (mut dirs, mut notes): (Vec<Dir>, Vec<String>) = (vec![], vec![]);
     for (parent, set) in &sets {
         match look(parent, set, &leaving) {
@@ -470,7 +537,7 @@ pub fn infer(g: &Graph, packages: &[(String, String)]) -> Result<Inferred> {
     }
 
     // Check the rules against the graph they came from.
-    let draft = render(&dirs, &notes, &[], 0)?;
+    let draft = render(&dirs, &notes, &[], &BTreeMap::new(), 0)?;
     let cfg: Config = toml::from_str(&draft).context("internal error: the inferred detangle.toml doesn't parse")?;
     rules::validate(&cfg).context("internal error: the inferred rules are invalid")?;
     let violations: Vec<rules::Violation> = rules::evaluate(g, &cfg)?.into_iter().filter(|v| v.rule.starts_with(PREFIX)).collect();
@@ -482,9 +549,9 @@ pub fn infer(g: &Graph, packages: &[(String, String)]) -> Result<Inferred> {
         let here = show(&d.parent);
         d.rules.retain(|r| {
             let b = broken.get(&r.name).copied().unwrap_or(0);
-            let keep = b == 0 || under_2_percent(b, r.about);
+            let keep = b == 0 || under_2_percent(b, r.about(b));
             if !keep {
-                notes.push(format!("{here}: a rule was dropped because {b} of the {} imports it is about already break it", r.about));
+                notes.push(format!("{here}: a rule was dropped because {b} of the {} imports it is about already break it", r.about(b)));
             }
             keep
         });
@@ -504,6 +571,13 @@ pub fn infer(g: &Graph, packages: &[(String, String)]) -> Result<Inferred> {
         header.push(format!("{unresolved} other imports could not be resolved (install the dependencies and run this again)"));
         header.push("and were left out: an import with no known target neither supports nor breaks a rule.".to_string());
     }
+    header.push("The rules are about production code. Test, fixture, mock, end-to-end, example and story".to_string());
+    header.push(format!("folders ({LEFT_OUT_NAMES})"));
+    header.push(match tests {
+        0 => "are left out of them: every rule's path_not exempts them.".to_string(),
+        1 => "were left out, with the 1 import from or to them: every rule's path_not exempts them.".to_string(),
+        n => format!("were left out, with the {n} imports from or to them: every rule's path_not exempts them."),
+    });
     if count == 0 {
         header.push("No rules were inferred: no directory's folders import each other in one direction,".to_string());
         header.push("or stay apart, with enough imports to call it a rule.".to_string());
@@ -515,9 +589,9 @@ pub fn infer(g: &Graph, packages: &[(String, String)]) -> Result<Inferred> {
         header.push("They are ordinary rules: rename them, edit the folder lists, or delete the ones".to_string());
         header.push("that describe an accident rather than a decision.".to_string());
     }
-    let text = render(&dirs, &notes, &header, baseline.len())?;
+    let text = render(&dirs, &notes, &header, &broken, baseline.len())?;
     let cfg: Config = toml::from_str(&text).context("internal error: the inferred detangle.toml doesn't parse")?;
     rules::validate(&cfg).context("internal error: the inferred rules are invalid")?;
-    let rules = dirs.iter().flat_map(|d| &d.rules).map(|r| (r.name.clone(), r.comment.clone())).collect();
+    let rules = dirs.iter().flat_map(|d| &d.rules).map(|r| (r.name.clone(), r.tally(broken.get(&r.name).copied().unwrap_or(0)))).collect();
     Ok(Inferred { text, baseline, rules })
 }

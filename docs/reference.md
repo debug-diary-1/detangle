@@ -329,18 +329,19 @@ It looks at sibling folders, the children of one directory (`src/*`, `packages/*
 name = "inferred-layers-src-1"
 severity = "error"
 comment = "In src/, the lower layer (utils) doesn't import the upper one (components, hooks, pages): 0 of the 214 imports between them go upward."
-from = { path = '^src/utils/' }
-to = { path = '^src/(?:components|hooks|pages)/' }
+from = { path = '^src/utils/', path_not = '(^|/)(__)?(tests?|testing|e2e|fixtures?|mocks?|examples?|stories)(__)?/' }
+to = { path = '^src/(?:components|hooks|pages)/', path_not = '(^|/)(__)?(tests?|testing|e2e|fixtures?|mocks?|examples?|stories)(__)?/' }
 ```
 
 What it decides, and what it leaves to you:
 
-- The rules are ordinary `[[forbidden]]` rules named `inferred-…`, with the count they rest on in the comment. They describe what the imports do today, which is not always what was intended: delete the ones that describe an accident.
+- The rules are ordinary `[[forbidden]]` rules named `inferred-…`, with the count they rest on in the comment. The imports the comment says break the rule today are the ones `detangle check` finds for it, which are the ones in the baseline. They describe what the imports do today, which is not always what was intended: delete the ones that describe an accident.
+- The rules are about production code. Folders named `test`, `tests`, `testing`, `e2e`, `fixture`, `fixtures`, `mock`, `mocks`, `example`, `examples` or `stories`, with or without double underscores around the name (`__tests__`, `__mocks__`, `__fixtures__`), are left out at any depth: they are not layers or peers, no rule is written for the folders inside them, the imports from and to their files aren't counted (the file says how many there were), and every rule's `path_not` exempts them on both sides, so a test may import any layer. These are the folders the starter `not-to-test` rule lets import tests, plus fixtures, mocks, examples and stories. Test files that sit beside the code (`cart.test.ts`) are not left out: they belong to their folder. To hold tests to the rules as well, delete the `path_not`.
 - A rule needs evidence: at least 20 imports across a layer boundary, or 30 imports leaving a set of at least three peers. Directories with less are listed under "Not decided" at the end of the file, and so are folders that import each other in a cycle.
 - A rule that under 2% of the imports it is about already break is still written. Those imports go to `.detangle-baseline.json`, which the file sets as `options.baseline`, so only new ones fail (one entry per rule and import). A rule broken more often is not written. The tolerance can misread a small shared folder among large peers as a peer: check any peers rule that comes with baseline entries.
 - At most six directories get rules (the ones with the most imports behind them) and at most three boundaries each; the rest are named in the file.
 - Only resolved imports between the project's own files count. An import that can't be resolved is left out, except an import of one of the project's own workspace packages, which counts as an import of that package's folder (in a fresh clone these are unresolved only because nothing is installed or built). The file says how many of each there were. Run it after installing dependencies for the most complete picture: an import that only resolves once dependencies are installed can break a rule inferred before, and is not in the baseline.
-- It reads the project with the built-in options, from the project root, and doesn't look at folder names, tags or existing configs. If the project already has rules for another tool, `detangle migrate` converts those instead.
+- It reads the project with the built-in options, from the project root, and apart from the test folders above doesn't look at folder names, tags or existing configs. If the project already has rules for another tool, `detangle migrate` converts those instead.
 
 ## Node.js API
 
