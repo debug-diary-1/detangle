@@ -2031,17 +2031,17 @@ impl DirMemo {
     }
 
     /// Whether `from`, a file of the directory, is an ES module.
-    fn es_module(&mut self, from: &Path) -> bool {
+    fn es_module(&mut self, resolver: &Resolvers, from: &Path) -> bool {
         match from.extension().and_then(|e| e.to_str()) {
             Some("mts" | "mjs") => true,
             Some("cts" | "cjs") => false,
-            _ => *self.es_package.get_or_insert_with(|| in_es_module_package(from)),
+            _ => *self.es_package.get_or_insert_with(|| from.parent().is_some_and(|dir| resolver.disk.in_es_module_package(dir))),
         }
     }
 
     /// `full_names_only`, with what the directory already knows.
     fn full_names_only(&mut self, resolver: &Resolvers, from: &Path, spec: &str) -> bool {
-        is_bare(spec) && !spec.starts_with('#') && self.es_module(from) && resolver.workspaces.declares(from, package_name(spec))
+        is_bare(spec) && !spec.starts_with('#') && self.es_module(resolver, from) && resolver.workspaces.declares(from, package_name(spec))
     }
 
     /// In an ES module under `node16` or `nodenext` resolution, TypeScript
@@ -2062,7 +2062,7 @@ impl DirMemo {
             resolver.node_names(tsconfig.path())
         });
         let names = names.clone()?;
-        if !self.es_module(from) {
+        if !self.es_module(resolver, from) {
             return None;
         }
         if let Some(t) = self.in_full.get(spec) {
