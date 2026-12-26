@@ -36,7 +36,7 @@ pub struct Workspaces {
     there: RwLock<HashMap<PathBuf, bool>>,
     /// The package a directory's files can import by its own name: the name
     /// and directory of the nearest package.json, if it has `exports`.
-    own: RwLock<HashMap<PathBuf, Option<(String, PathBuf)>>>,
+    own: RwLock<HashMap<PathBuf, Option<Arc<Own>>>>,
     /// What the package.json in a directory declares (`None` without one).
     declared: RwLock<HashMap<PathBuf, Option<Arc<Declared>>>>,
 }
@@ -44,6 +44,9 @@ pub struct Workspaces {
 /// The packages a package.json declares, each with whether its version is
 /// one that comes from the registry.
 type Declared = HashMap<String, bool>;
+
+/// A package that has `exports`: its name and its directory.
+type Own = (String, PathBuf);
 
 /// A directory's workspace root, once read: `None` when it isn't one.
 type Once = OnceLock<Option<Arc<Root>>>;
@@ -100,17 +103,26 @@ impl Workspaces {
     /// package's own name and it has `exports`: Node's self-reference, which
     /// takes the nearest package.json and no other.
     pub fn own(&self, from: &Path, pkg: &str) -> Option<PathBuf> {
-        let dir = from.parent()?;
-        let cached = self.own.read().unwrap().get(dir).cloned();
-        let nearest = cached.unwrap_or_else(|| {
-            let found = dir.ancestors().find(|d| d.join("package.json").is_file()).and_then(|d| {
-                let json = read_json(&d.join("package.json"))?;
+        let nearest = self.own_above(from.parent()?);
+        nearest.as_deref().filter(|(name, _)| name == pkg).map(|(_, dir)| dir.clone())
+    }
+
+    /// The name and directory of the nearest package.json at or above `dir`,
+    /// if it has `exports`: read once, for every directory below it.
+    fn own_above(&self, dir: &Path) -> Option<Arc<Own>> {
+        if let Some(known) = self.own.read().unwrap().get(dir) {
+            return known.clone();
+        }
+        let file = dir.join("package.json");
+        let found = if file.is_file() {
+            read_json(&file).and_then(|json| {
                 json.get("exports").filter(|e| !e.is_null())?;
-                Some((json.get("name")?.as_str()?.to_string(), d.to_path_buf()))
-            });
-            self.own.write().unwrap().entry(dir.to_path_buf()).or_insert(found).clone()
-        });
-        nearest.filter(|(name, _)| name == pkg).map(|(_, dir)| dir)
+                Some(Arc::new((json.get("name")?.as_str()?.to_string(), dir.to_path_buf())))
+            })
+        } else {
+            dir.parent().and_then(|parent| self.own_above(parent))
+        };
+        self.own.write().unwrap().entry(dir.to_path_buf()).or_insert(found).clone()
     }
 
     /// Whether `pkg` is a package that an install brings for `from` from the
@@ -523,6 +535,33 @@ mod tests {
             std::fs::write(dir.join(name).join("packages/lib/package.json"), r#"{ "name": "lib" }"#).unwrap();
             let linked = Workspaces::default().linked(&dir.join(name).join("src/a.ts"), "lib");
             assert_eq!(linked, root.then(|| dir.join(name).join("packages/lib")), "{name}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A file imports by its own name the package of the nearest
+    /// package.json, which is read once for the directories below it.
+    #[test]
+    fn a_package_is_its_own_by_the_nearest_package_json() {
+        let dir = std::env::temp_dir().join(format!("detangle-workspace-own-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let write = |rel: &str, body: &str| {
+            std::fs::create_dir_all(dir.join(rel).parent().unwrap()).unwrap();
+            std::fs::write(dir.join(rel), body).unwrap();
+        };
+        write("package.json", r#"{ "name": "root", "exports": "./index.js" }"#);
+        write("packages/a/package.json", r#"{ "name": "a", "exports": { ".": "./index.js" } }"#);
+        write("packages/a/src/deep/x.ts", "");
+        write("packages/b/package.json", r#"{ "name": "b" }"#);
+        write("packages/b/src/x.ts", "");
+        let w = Workspaces::default();
+        for _ in 0..2 {
+            assert_eq!(w.own(&dir.join("packages/a/src/deep/x.ts"), "a"), Some(dir.join("packages/a")));
+            assert_eq!(w.own(&dir.join("packages/a/src/y.ts"), "a"), Some(dir.join("packages/a")));
+            assert_eq!(w.own(&dir.join("packages/a/src/y.ts"), "root"), None);
+            // Without `exports` a package doesn't import itself, and the one above isn't asked.
+            assert_eq!((w.own(&dir.join("packages/b/src/x.ts"), "b"), w.own(&dir.join("packages/b/src/x.ts"), "root")), (None, None));
+            assert_eq!(w.own(&dir.join("packages/x.ts"), "root"), Some(dir.clone()));
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
