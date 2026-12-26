@@ -532,12 +532,19 @@ impl Roots {
         if !self.under.iter().any(|dir| file.starts_with(dir)) {
             return false;
         }
-        let f = file.to_string_lossy().replace('\\', "/");
+        let f = file.to_string_lossy();
+        let f = if f.contains('\\') { f.replace('\\', "/").into() } else { f };
         if !self.allow_js && [".js", ".jsx", ".mjs", ".cjs"].iter().any(|e| f.ends_with(e)) {
             return false;
         }
-        self.files.contains(&f)
-            || (self.include.as_ref().is_some_and(|g| g.is_match(&f)) && !self.exclude.as_ref().is_some_and(|g| g.is_match(&f)))
+        self.files.iter().any(|named| **named == *f)
+            || (self.include.as_ref().is_some_and(|g| g.is_match(&*f)) && !self.exclude.as_ref().is_some_and(|g| g.is_match(&*f)))
+    }
+
+    /// Whether a file in `dir` can be one of the program's root files: one
+    /// of `under` is the directory, above it, or a file in it.
+    pub fn may_hold(&self, dir: &Path) -> bool {
+        self.under.iter().any(|u| dir.starts_with(u) || u.parent() == Some(dir))
     }
 }
 
@@ -774,6 +781,13 @@ impl Project {
         source && (self.project || alone) && self.roots.contains(file)
     }
 
+    /// Whether a file in `dir` can be one of its root files, by where its
+    /// `files` and `include` point alone: asked once for a directory, where
+    /// `governs` is asked for each file.
+    pub fn may_govern_in(&self, dir: &Path) -> bool {
+        self.roots.may_hold(dir)
+    }
+
     /// The files it names among `files`, which are in `Path` order, by
     /// position; with `alone`, also as a tsconfig that names none itself and
     /// that no tsconfig extends.
@@ -855,18 +869,25 @@ impl Projects {
             .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("tsconfig") && n.ends_with(".json")))
             .collect();
         here.sort_by_key(|p| (p.file_name().is_none_or(|n| n != "tsconfig.json"), p.clone()));
-        let mut out: Vec<std::sync::Arc<Project>> = vec![];
-        for path in here {
-            self.add(&path, 0, &mut out, linked);
-        }
-        if let Some(parent) = dir.parent().filter(|p| p.starts_with(root)) {
-            for project in self.above(parent, root, linked).iter() {
-                if !out.iter().any(|p| p.tsconfig == project.tsconfig) {
-                    out.push(project.clone());
+        let above = dir.parent().filter(|p| p.starts_with(root)).map(|parent| self.above(parent, root, linked));
+        let out = match above {
+            // Most directories have no tsconfig of their own: the ones
+            // above it are theirs as they are, and one list serves all.
+            Some(above) if here.is_empty() => above,
+            above => {
+                let mut out: Vec<std::sync::Arc<Project>> = vec![];
+                let mut seen = std::collections::HashSet::new();
+                for path in here {
+                    self.add(&path, 0, &mut out, &mut seen, linked);
                 }
+                for project in above.iter().flat_map(|above| above.iter()) {
+                    if seen.insert(project.tsconfig.clone()) {
+                        out.push(project.clone());
+                    }
+                }
+                std::sync::Arc::new(out)
             }
-        }
-        let out = std::sync::Arc::new(out);
+        };
         self.by_dir.lock().unwrap().insert(dir.to_path_buf(), out.clone());
         out
     }
@@ -877,14 +898,16 @@ impl Projects {
         let mut seen = std::collections::HashSet::new();
         for path in paths {
             let mut found = vec![];
-            self.add(path, 0, &mut found, linked);
+            self.add(path, 0, &mut found, &mut std::collections::HashSet::new(), linked);
             out.extend(found.into_iter().filter(|p| seen.insert(p.tsconfig.clone())));
         }
         out
     }
 
-    fn add(&self, path: &Path, depth: usize, out: &mut Vec<std::sync::Arc<Project>>, linked: &dyn Fn(&Path, &str) -> Option<PathBuf>) {
-        if depth > 8 || out.iter().any(|p| p.tsconfig == path) {
+    /// Adds the project at `path` and the ones it references to `out`,
+    /// each once: `seen` has the paths of the ones in `out`.
+    fn add(&self, path: &Path, depth: usize, out: &mut Vec<std::sync::Arc<Project>>, seen: &mut std::collections::HashSet<PathBuf>, linked: &dyn Fn(&Path, &str) -> Option<PathBuf>) {
+        if depth > 8 || !seen.insert(path.to_path_buf()) {
             return;
         }
         let cached = self.by_path.lock().unwrap().get(path).cloned();
@@ -895,7 +918,7 @@ impl Projects {
         });
         out.push(project.clone());
         for reference in &project.references {
-            self.add(reference, depth + 1, out, linked);
+            self.add(reference, depth + 1, out, seen, linked);
         }
     }
 }
@@ -942,6 +965,60 @@ mod tests {
         forget();
         assert_eq!(custom_conditions(&tsconfig, none), ["two"]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A program is only asked about a file where its `files` and `include`
+    /// point: nothing it names lies elsewhere.
+    #[test]
+    fn a_root_file_is_under_what_the_tsconfig_names() {
+        let dir = std::env::temp_dir().join(format!("detangle-roots-under-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let none: Workspace = &|_: &str| None;
+        let tsconfigs = [
+            ("a/tsconfig.json", r#"{}"#),
+            ("a/tsconfig.src.json", r#"{ "include": ["src"], "exclude": ["src/gen"] }"#),
+            ("a/tsconfig.files.json", r#"{ "files": ["main.ts", "../b/[id]/page.ts"], "include": ["types/*.d.ts"] }"#),
+            ("a/tsconfig.up.json", r#"{ "include": ["../b/**/*.ts", "./src/**/*"] }"#),
+            ("a/tsconfig.star.json", r#"{ "compilerOptions": { "allowJs": true }, "include": ["*/lib", "s?c/*.js"] }"#),
+            ("a/tsconfig.config.json", r#"{ "include": ["${configDir}/src/x.ts"] }"#),
+            ("[b]/tsconfig.json", r#"{ "include": ["src"] }"#),
+        ];
+        let files = [
+            "a/main.ts", "a/src/x.ts", "a/src/gen/y.ts", "a/src/deep/er/z.tsx", "a/types/env.d.ts", "a/types/more/env.d.ts", "a/pkg/lib/i.ts", "a/src/i.js",
+            "b/x.ts", "b/[id]/page.ts", "b/deep/y.ts", "[b]/src/x.ts", "[b]/x.ts", "c/x.ts", "a.ts",
+        ];
+        let mut named = 0;
+        for (tsconfig, body) in tsconfigs {
+            std::fs::create_dir_all(dir.join(tsconfig).parent().unwrap()).unwrap();
+            std::fs::write(dir.join(tsconfig), body).unwrap();
+            // The project of a tsconfig governs no file of a directory it can't name one in.
+            let project = Project::load(&dir.join(tsconfig), none);
+            for file in files.map(|f| dir.join(f)) {
+                assert!(!project.governs(&file) || project.may_govern_in(file.parent().unwrap()), "{tsconfig}: {}", file.display());
+            }
+            for wildcards in [false, true] {
+                let roots = Roots::read(&dir.join(tsconfig), none, wildcards);
+                for file in files.map(|f| dir.join(f)) {
+                    let contains = roots.contains(&file);
+                    named += usize::from(contains);
+                    assert!(!contains || roots.may_hold(file.parent().unwrap()), "{tsconfig}: {}", file.display());
+                }
+            }
+        }
+        // A backslash in a file's own name is no way under a folder: the
+        // file is under what it is in, as the disk has it.
+        if cfg!(unix) {
+            std::fs::write(dir.join("a/tsconfig.deep.json"), r#"{ "include": ["src/deep"] }"#).unwrap();
+            let roots = Roots::read(&dir.join("a/tsconfig.deep.json"), none, true);
+            let odd = dir.join("a").join("src\\deep\\z.ts");
+            assert!(!roots.contains(&odd) && !roots.may_hold(odd.parent().unwrap()));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        // The tsconfigs name files in every way, and a directory nothing points at is left out.
+        assert_eq!(named, 44);
+        let roots = Roots { allow_js: false, files: vec![], include: None, exclude: None, under: vec![PathBuf::from("/p/src"), PathBuf::from("/p/main.ts")] };
+        assert!(roots.may_hold(Path::new("/p/src")) && roots.may_hold(Path::new("/p/src/a/b")) && roots.may_hold(Path::new("/p")));
+        assert!(!roots.may_hold(Path::new("/p/lib")) && !roots.may_hold(Path::new("/")) && !roots.may_hold(Path::new("/p/srcs")));
     }
 
     #[test]

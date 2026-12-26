@@ -1836,6 +1836,8 @@ struct DirMemo {
     /// The other tsconfigs above the directory, looked up at the first
     /// import that fails.
     projects: Option<Arc<Vec<Arc<Project>>>>,
+    /// Which of them resolve anything and can name a file of the directory.
+    near: Option<Vec<usize>>,
     /// The file whose imports were last tried with them, and which of them
     /// govern it: files of one directory differ (`a.ts` and `a.spec.ts`).
     governed_file: PathBuf,
@@ -1909,6 +1911,7 @@ impl DirMemo {
             self.unlisted = (!ungoverned).then_some(None);
             self.unlisted_targets.clear();
             self.projects = None;
+            self.near = None;
             self.governed_file.clear();
             self.project_targets.clear();
             self.referencing_file.clear();
@@ -2104,7 +2107,9 @@ impl DirMemo {
         if self.governed_file != from {
             self.governed_file = from.to_path_buf();
             let resolves = |i: &usize| projects[*i].resolves() || resolver.conditions_of(&projects[*i].tsconfig).is_some();
-            self.governing = (0..projects.len()).filter(|i| resolves(i) && projects[*i].governs(from)).collect();
+            // Few of them can name a file of this directory at all.
+            let near = self.near.get_or_insert_with(|| (0..projects.len()).filter(|i| projects[*i].may_govern_in(&self.dir) && resolves(i)).collect());
+            self.governing = near.iter().copied().filter(|i| projects[*i].governs(from)).collect();
         }
         let package = is_bare(spec) && !resolver.is_builtin(spec);
         let full_only = !self.governing.is_empty() && self.full_names_only(resolver, from, spec);
