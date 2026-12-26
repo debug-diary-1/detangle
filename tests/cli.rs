@@ -1713,3 +1713,25 @@ fn custom_conditions_are_per_tsconfig() {
     assert!(found.contains(&("ca/f.ts".into(), "pb/x".into())), "{found:?}");
     assert!(found.contains(&("cb/f.ts".into(), "pa/x".into())), "{found:?}");
 }
+
+#[cfg(unix)]
+#[test]
+fn a_closed_pipe_ends_the_run_quietly() {
+    // `detangle check | head -0`: the reader is gone before the first line.
+    // Like any Unix filter, the process ends on SIGPIPE, with no panic.
+    use std::os::unix::process::ExitStatusExt;
+    for args in [&["check", FIXTURE][..], &["graph", FIXTURE, "-f", "json"], &["affected", "-C", FIXTURE, "src/utils/helper.test.ts", "-f", "json"]] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let out = Command::new(env!("CARGO_BIN_EXE_detangle"))
+            .args(args)
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .env("NO_COLOR", "1")
+            .stdout(writer)
+            .output()
+            .unwrap();
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(!err.contains("panicked") && !err.contains("Broken pipe"), "{args:?}: {err}");
+        assert_eq!(out.status.signal(), Some(13), "{args:?}: {:?}", out.status);
+    }
+}

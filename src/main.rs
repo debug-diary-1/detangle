@@ -317,7 +317,23 @@ fn announce(project: Project) -> Project {
     project
 }
 
+/// Rust starts every program with SIGPIPE ignored, so writing to a pipe whose
+/// reader has gone (`detangle check | head`) fails with an error, which
+/// `println!` turns into a panic. Restore the default action, as for any
+/// Unix filter: the process ends there, quietly, killed by the signal.
+/// Only the CLI does this; the library also runs inside Node.js.
+#[cfg(unix)]
+fn end_on_closed_pipe() {
+    // SAFETY: `signal` with `SIG_DFL` installs no handler, and this runs
+    // first in `main`, before any other thread exists.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+}
+
 fn main() -> ExitCode {
+    #[cfg(unix)]
+    end_on_closed_pipe();
     let t = std::time::Instant::now();
     let code = main_inner();
     timing("total", t);

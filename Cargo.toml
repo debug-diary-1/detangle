@@ -60,6 +60,10 @@ serde = { version = "1.0.229", features = ["derive", "rc"] }
 serde_json = "1.0.151"
 toml = "1.1.6"
 
+# The CLI restores the default SIGPIPE action, so a closed pipe ends it quietly.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.189"
+
 # What release archives and npm packages ship: release, without symbols.
 [profile.dist]
 inherits = "release"
