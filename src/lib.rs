@@ -9,6 +9,7 @@ pub mod config;
 pub mod dotenv;
 pub mod graph;
 pub mod groups;
+pub mod infer;
 pub mod live;
 pub mod migrate;
 mod project;

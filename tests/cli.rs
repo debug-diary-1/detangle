@@ -1900,3 +1900,185 @@ fn test_support_code_may_import_test_files() {
     assert_eq!(reported, production);
     assert!(v.as_array().unwrap().iter().all(|x| x["rule"] != "not-to-unresolvable"), "{v:#}");
 }
+/// A project in a temporary directory for `init --infer`.
+fn infer_project(name: &str, files: &[(String, String)]) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("detangle-infer-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("package.json"), r#"{"name":"infer-fixture","private":true,"workspaces":["packages/*"]}"#).unwrap();
+    for (path, contents) in files {
+        std::fs::create_dir_all(dir.join(path).parent().unwrap()).unwrap();
+        std::fs::write(dir.join(path), contents).unwrap();
+    }
+    dir
+}
+
+fn run_in(dir: &std::path::Path, args: &[&str]) -> (String, String, i32) {
+    let out = Command::new(env!("CARGO_BIN_EXE_detangle"))
+        .args(args).current_dir(dir).env("NO_COLOR", "1")
+        .env_remove("NODE_ENV").env_remove("BABEL_ENV").output().unwrap();
+    (String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap(), out.status.code().unwrap())
+}
+
+/// `count` files in `folder`, each importing every file of each `(folder, count)` in `imports`.
+fn infer_files(folder: &str, count: usize, imports: &[(&str, usize)]) -> Vec<(String, String)> {
+    let up = "../".repeat(folder.matches('/').count() + 1);
+    let up = up.as_str();
+    (0..count)
+        .map(|i| {
+            let body: String = imports.iter().flat_map(|(to, n)| (0..*n).map(move |j| format!("import '{up}{to}/f{j}';\n"))).collect();
+            (format!("{folder}/f{i}.ts"), format!("{body}export const x{i} = {i};\n"))
+        })
+        .collect()
+}
+
+/// utils ← hooks ← components ← pages, under src/.
+fn layered_files() -> Vec<(String, String)> {
+    [
+        infer_files("src/utils", 5, &[]),
+        infer_files("src/hooks", 5, &[("src/utils", 5)]),
+        infer_files("src/components", 5, &[("src/hooks", 5), ("src/utils", 5)]),
+        infer_files("src/pages", 5, &[("src/components", 5)]),
+    ]
+    .concat()
+}
+
+#[test]
+fn init_without_infer_writes_the_starter_config_unchanged() {
+    let dir = infer_project("plain", &layered_files());
+    let (out, _, code) = run_in(&dir, &["init"]);
+    let toml = std::fs::read_to_string(dir.join("detangle.toml")).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(toml, detangle::config::DEFAULT_CONFIG);
+}
+
+#[test]
+fn init_infer_writes_the_layers_a_project_follows() {
+    let dir = infer_project("layered", &layered_files());
+    let (dry, _, code) = run_in(&dir, &["init", "--infer", "--dry-run"]);
+    assert_eq!(code, 0, "{dry}");
+    assert!(!dir.join("detangle.toml").exists(), "--dry-run writes nothing");
+    let (out, _, code) = run_in(&dir, &["init", "--infer"]);
+    assert_eq!(code, 0, "{out}");
+    let toml = std::fs::read_to_string(dir.join("detangle.toml")).unwrap();
+    assert_eq!(toml, dry, "the same project gives the same file");
+    assert!(toml.starts_with(detangle::config::DEFAULT_CONFIG), "{toml}");
+    assert!(toml.contains("#   1. utils\n#   2. hooks\n#   3. components\n#   4. pages\n"), "{toml}");
+    assert!(toml.contains("from = { path = '^src/utils/' }\nto = { path = '^src/(?:components|hooks|pages)/' }"), "{toml}");
+    assert!(toml.contains("from = { path = '^src/(?:components|hooks|utils)/' }\nto = { path = '^src/pages/' }"), "{toml}");
+    assert!(!dir.join(".detangle-baseline.json").exists(), "nothing to baseline");
+    // The rules pass as the project stands, and report the next import that goes up a layer.
+    let (out, _, code) = run_in(&dir, &["check"]);
+    assert_eq!(code, 0, "{out}");
+    std::fs::write(dir.join("src/utils/back.ts"), "import '../pages/f0';\n").unwrap();
+    std::fs::write(dir.join("src/hooks/back.ts"), "import '../components/f0';\n").unwrap();
+    let (out, _, code) = run_in(&dir, &["check"]);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("inferred-layers-src-1") && out.contains("src/utils/back.ts"), "{out}");
+    assert!(out.contains("inferred-layers-src-2") && out.contains("src/hooks/back.ts"), "{out}");
+}
+
+#[test]
+fn init_infer_keeps_feature_folders_apart() {
+    let files = [
+        infer_files("src/shared", 6, &[]),
+        infer_files("src/features/cart", 3, &[("src/shared", 6)]),
+        infer_files("src/features/search", 3, &[("src/shared", 6)]),
+        infer_files("src/features/profile", 3, &[("src/shared", 6)]),
+    ]
+    .concat();
+    let dir = infer_project("features", &files);
+    let (out, _, code) = run_in(&dir, &["init", "--infer"]);
+    assert_eq!(code, 0, "{out}");
+    let toml = std::fs::read_to_string(dir.join("detangle.toml")).unwrap();
+    assert!(toml.contains("name = \"inferred-peers-src-features\""), "{toml}");
+    assert!(toml.contains("0 of the 54 imports that leave one go to another"), "{toml}");
+    assert!(toml.contains("from = { path = '^src/features/([^/]+)/' }\nto = { path = '^src/features/[^/]+/', path_not = '^src/features/$1/' }"), "{toml}");
+    assert!(toml.contains("from = { path = '^src/shared/' }\nto = { path = '^src/features/' }"), "{toml}");
+    let (out, _, code) = run_in(&dir, &["check"]);
+    assert_eq!(code, 0, "{out}");
+    // A feature added later is a peer too.
+    std::fs::create_dir_all(dir.join("src/features/orders")).unwrap();
+    std::fs::write(dir.join("src/features/orders/o.ts"), "import '../cart/f0';\nimport '../../shared/f0';\n").unwrap();
+    let (out, _, code) = run_in(&dir, &["check"]);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("inferred-peers-src-features") && out.contains("src/features/orders/o.ts"), "{out}");
+}
+
+#[test]
+fn init_infer_orders_the_packages_of_a_monorepo() {
+    // Packages import each other by name. Nothing is installed (a fresh
+    // clone), so those imports are unresolved: they still count as imports
+    // of the package's folder.
+    let by_name = |folder: &str, count: usize, names: &[&str]| -> Vec<(String, String)> {
+        (0..count)
+            .map(|i| (format!("{folder}/src/f{i}.ts"), names.iter().map(|n| format!("import '{n}';\n")).collect::<String>() + "export {};\n"))
+            .collect()
+    };
+    let mut files = [by_name("packages/core", 4, &[]), by_name("packages/ui", 12, &["@acme/core"]), by_name("packages/app", 12, &["@acme/ui", "@acme/core"])].concat();
+    files.push(("packages/core/package.json".into(), r#"{"name":"@acme/core","main":"src/f0.ts"}"#.into()));
+    files.push(("packages/ui/package.json".into(), r#"{"name":"@acme/ui","main":"dist/index.js"}"#.into()));
+    files.push(("packages/app/package.json".into(), r#"{"name":"@acme/app","main":"src/f0.ts"}"#.into()));
+    let dir = infer_project("monorepo", &files);
+    let (out, _, code) = run_in(&dir, &["init", "--infer"]);
+    assert_eq!(code, 0, "{out}");
+    let toml = std::fs::read_to_string(dir.join("detangle.toml")).unwrap();
+    assert!(toml.contains("#   1. core\n#   2. ui\n#   3. app\n"), "{toml}");
+    assert!(toml.contains("36 of them are unresolved imports of this project's own packages"), "{toml}");
+    assert!(toml.contains("from = { path = '^packages/core/' }\nto = { path = '^packages/(?:app|ui)/' }"), "{toml}");
+    assert!(toml.contains("from = { path = '^packages/(?:core|ui)/' }\nto = { path = '^packages/app/' }"), "{toml}");
+    std::fs::write(dir.join("packages/core/src/back.ts"), "import '../../app/src/f0';\n").unwrap();
+    let (out, _, code) = run_in(&dir, &["check"]);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("inferred-layers-packages-1") && out.contains("packages/core/src/back.ts"), "{out}");
+}
+
+#[test]
+fn init_infer_baselines_a_rule_the_project_breaks_a_little() {
+    // 60 imports go down from hooks to utils, and one goes up.
+    let mut files = [infer_files("src/utils", 6, &[]), infer_files("src/hooks", 10, &[("src/utils", 6)])].concat();
+    files.push(("src/utils/legacy.ts".into(), "import '../hooks/f0';\n".into()));
+    let dir = infer_project("baseline", &files);
+    let (out, _, code) = run_in(&dir, &["init", "--infer"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("Already against these rules today: 1 import, recorded in"), "{out}");
+    let toml = std::fs::read_to_string(dir.join("detangle.toml")).unwrap();
+    assert!(toml.contains("baseline = \".detangle-baseline.json\""), "{toml}");
+    assert!(toml.contains("1 of the 61 imports between them go upward"), "{toml}");
+    let baseline = std::fs::read_to_string(dir.join(".detangle-baseline.json")).unwrap();
+    assert!(baseline.contains("\"rule\": \"inferred-layers-src-1\"") && baseline.contains("\"from\": \"src/utils/legacy.ts\""), "{baseline}");
+    assert_eq!(baseline.matches("\"rule\"").count(), 1, "only the inferred rule's violations: {baseline}");
+    let (out, _, code) = run_in(&dir, &["check"]);
+    assert_eq!(code, 0, "{out}");
+    // The recorded import stays accepted; a new one fails.
+    std::fs::write(dir.join("src/utils/new.ts"), "import '../hooks/f1';\n").unwrap();
+    let (out, _, code) = run_in(&dir, &["check"]);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("src/utils/new.ts") && !out.contains("src/utils/legacy.ts"), "{out}");
+    // A second run doesn't overwrite either file unasked.
+    let (_, err, code) = run_in(&dir, &["init", "--infer"]);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_ne!(code, 0, "{err}");
+    assert!(err.contains("already exists"), "{err}");
+}
+
+#[test]
+fn init_infer_writes_no_rules_for_a_project_without_layers() {
+    // Flat: one folder. Tangled: two folders that import each other freely.
+    let flat: Vec<(String, String)> = (0..8).map(|i| (format!("src/f{i}.ts"), format!("import './f{}';\n", (i + 1) % 8))).collect();
+    let tangled = [infer_files("src/a", 5, &[("src/b", 5)]), infer_files("src/b", 5, &[("src/a", 5)])].concat();
+    for (name, files) in [("flat", flat), ("tangled", tangled)] {
+        let dir = infer_project(name, &files);
+        let (out, _, code) = run_in(&dir, &["init", "--infer"]);
+        let toml = std::fs::read_to_string(dir.join("detangle.toml")).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(code, 0, "{out}");
+        assert!(out.contains("No layers inferred"), "{out}");
+        assert!(toml.starts_with(detangle::config::DEFAULT_CONFIG) && toml.contains("# No rules were inferred"), "{toml}");
+        assert!(!toml.contains("inferred-"), "{name}: {toml}");
+    }
+}
