@@ -2407,6 +2407,28 @@ fn workspace_packages_resolve_with_custom_conditions_from_a_workspace_tsconfig_b
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn a_package_outside_the_workspace_finds_the_root_link_before_an_install_as_after_it() {
+    // examples/own is not one of the root's workspaces, has a lockfile of its
+    // own and declares `@w/lib` with a version range. Once the root is
+    // installed, Node finds the root's link from below it, so a fresh clone
+    // answers the workspace package too, as for a package of the workspace.
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/workspaces-fresh/outside");
+    let targets = |dir: &std::path::Path| (targets_of(dir, "examples/own/src/a.ts"), targets_of(dir, "packages/app/src/a.ts"));
+    let linked = resolved(&[("@w/lib", "packages/lib/index.ts")]);
+    assert_eq!(targets(&fixture), (linked.clone(), linked.clone()));
+    let dir = std::env::temp_dir().join(format!("detangle-outside-root-install-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    copy_dir(&fixture, &dir);
+    std::fs::create_dir_all(dir.join("node_modules/@w")).unwrap();
+    std::os::unix::fs::symlink("../../packages/lib", dir.join("node_modules/@w/lib")).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    let installed = targets(&dir);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(installed, (linked.clone(), linked));
+}
+
 #[test]
 fn pnpm_links_a_workspace_package_only_where_it_is_declared() {
     // pnpm links a workspace package into the node_modules of the packages
