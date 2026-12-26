@@ -3032,6 +3032,39 @@ fn custom_conditions_apply_to_the_files_a_program_reaches() {
     }
 }
 
+/// A `declare module` answers an import in every file of a program that has
+/// the declaration: also in a file the tsconfig above it doesn't name and a
+/// named file imports (a JavaScript helper beside a test, with `allowJs`),
+/// and in the declaring file itself, whatever program has it. A file that
+/// nothing in the program imports gets none.
+#[test]
+fn a_declared_module_answers_in_a_file_the_program_reaches() {
+    let dir = std::env::temp_dir().join(format!("detangle-ambient-reached-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let write = |rel: &str, body: &str| {
+        let p = dir.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, body).unwrap();
+    };
+    write("package.json", r#"{ "name": "site", "dependencies": { "untyped": "1.0.0" } }"#);
+    write("tsconfig.json", r#"{ "compilerOptions": { "allowJs": true }, "include": ["test/**/*.test.ts", "types"] }"#);
+    write("types/global.d.ts", "declare module 'server-only' {}\ndeclare module 'untyped' {}\n");
+    write("test/lib/utils.test.ts", "import { PI } from './utils';\nexport const p = PI;\n");
+    write("test/lib/utils.js", "import 'server-only';\nimport 'untyped';\nexport const PI = 3;\n");
+    write("test/lib/alone.js", "import 'server-only';\n");
+    write("misc/own.d.ts", "declare module 'virtual:own' {\n  export type T = number;\n}\ndeclare module 'virtual:user' {\n  export type U = import('virtual:own').T;\n  export type V = import('virtual:other').T;\n}\n");
+    let out = Command::new(env!("CARGO_BIN_EXE_detangle")).args(["check", "-f", "json"]).current_dir(&dir).env("NO_COLOR", "1").output().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let mut hits: Vec<(String, String)> =
+        v.as_array().unwrap().iter().filter(|x| x["rule"] == "not-to-unresolvable").map(|x| (x["from"].as_str().unwrap().to_string(), x["to"].as_str().unwrap().to_string())).collect();
+    hits.sort();
+    let s = |from: &str, to: &str| (from.to_string(), to.to_string());
+    // And a package that an install brings, not installed yet, stays
+    // reported in the reached file though the project declares its types.
+    assert_eq!(hits, [s("misc/own.d.ts", "virtual:other"), s("test/lib/alone.js", "server-only"), s("test/lib/utils.js", "untyped")]);
+}
+
 /// TypeScript has every file a tsconfig names, whatever git ignores. A
 /// declaration file that a framework writes and the project's .gitignore
 /// lists (env.d.ts, with `/// <reference types="framework/client" />`) still

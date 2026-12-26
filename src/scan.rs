@@ -1386,6 +1386,16 @@ impl Resolvers {
         found
     }
 
+    /// The programs of the tsconfigs above `file` that have it without
+    /// naming it, because a file they name imports it; a JavaScript file
+    /// only with `allowJs`.
+    fn programs_reaching(&self, reached: &Reached, file: &Path) -> Vec<Arc<TsProgram>> {
+        let js = is_javascript(file);
+        let dirs = file.ancestors().skip(1).take_while(|d| d.starts_with(&self.root));
+        let programs = dirs.flat_map(|dir| self.programs_in(dir).iter().cloned().collect::<Vec<_>>());
+        programs.filter(|p| (p.roots.allow_js || !js) && !p.roots.contains(file) && reached.by(self, p, file)).collect()
+    }
+
     /// The programs of `tsconfigs`, the project's, that set
     /// `customConditions`, with those conditions.
     fn conditioning(&self, tsconfigs: &[PathBuf]) -> Conditions {
@@ -3077,14 +3087,28 @@ impl Ambient {
     /// ones resolved through a declaration that is gone or out of view.
     fn answers(&self, resolver: &Resolvers, reached: &Reached, f: &ScannedFile) -> Answers {
         let mut answers = vec![];
-        let mut programs = None;
+        let (mut programs, mut holding) = (None, None);
         for (j, imp) in f.imports.iter().enumerate() {
             // A relative or absolute specifier names a file, which is there or isn't.
             if !imp.flags.ambient && (imp.target != Target::Unresolved || !is_bare(&imp.specifier)) {
                 continue;
             }
+            // In no program that names it, the file's own declaration still
+            // answers: whatever program has the file has that.
             let programs = programs.get_or_insert_with(|| resolver.programs_of(&f.path));
-            let found = if programs.is_empty() { None } else { self.lookup(resolver, reached, programs, &f.path, &imp.specifier) };
+            let found = self.lookup(resolver, reached, programs, &f.path, &imp.specifier);
+            // Then the programs above that have the file without naming it,
+            // for a name the project declares: only then are they walked.
+            // Not for a package an install brings: that one stays reported
+            // until it is installed.
+            let found = found.or_else(|| {
+                self.of(&imp.specifier).next()?;
+                if resolver.workspaces.declares(&f.path, package_name(&imp.specifier)) {
+                    return None;
+                }
+                let holding = holding.get_or_insert_with(|| resolver.programs_reaching(reached, &f.path));
+                self.lookup(resolver, reached, holding, &f.path, &imp.specifier)
+            });
             if found.is_some() != imp.flags.ambient || found.as_ref().is_some_and(|t| *t != imp.target) {
                 answers.push((j, found));
             }
