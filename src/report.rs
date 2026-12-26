@@ -46,9 +46,37 @@ pub fn plural(n: usize, word: &str) -> String {
     format!("{n} {word}{}", if n == 1 { "" } else { "s" })
 }
 
+/// What a first run is missing, in one line, or `None`: dependencies that
+/// aren't installed, build output that isn't built, or both. The imports
+/// stay reported; this says the one thing to do about them.
+pub fn not_installed_note(g: &Graph) -> Option<String> {
+    let notes: Vec<String> = [install_note(g), not_built_note(g)].into_iter().flatten().collect();
+    (!notes.is_empty()).then(|| notes.join(". Also, "))
+}
+
+/// Why imports of the project's own build output don't resolve, when it
+/// hasn't been built (`dist/` after a fresh clone), or `None`.
+pub fn not_built_note(g: &Graph) -> Option<String> {
+    let missing = g.not_built();
+    if missing.is_empty() {
+        return None;
+    }
+    let imports: usize = missing.iter().map(|(_, n)| n).sum();
+    let mut names: Vec<&str> = missing.iter().map(|(name, _)| name.as_str()).take(5).collect();
+    if missing.len() > 5 {
+        names.push("…");
+    }
+    Some(format!(
+        "{} {} at build output that isn't there ({}): build the project and run again",
+        plural(imports, "import"),
+        if imports == 1 { "points" } else { "point" },
+        names.join(", "),
+    ))
+}
+
 /// Why imports of declared packages don't resolve, when the packages aren't
 /// installed (a CI checkout before `npm ci`), or `None`.
-pub fn not_installed_note(g: &Graph) -> Option<String> {
+fn install_note(g: &Graph) -> Option<String> {
     let missing = g.not_installed();
     if missing.is_empty() {
         return None;

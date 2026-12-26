@@ -375,6 +375,43 @@ impl Graph {
         out
     }
 
+    /// Unresolvable imports that point at build output that hasn't been
+    /// built, by what is missing (`dist/`, `packages/ui/lib/`, or a single
+    /// file), with the number of such imports, most first. They are:
+    ///
+    /// * a relative import into a directory that is absent and git-ignored
+    ///   (`../libesm/index.js`), or of an absent file that a `.gitignore`
+    ///   names (a pattern for every file of a kind, like `*.js`, doesn't
+    ///   count);
+    /// * a relative import into an absent directory that an entry point of
+    ///   the package it is in (`main`, `module`, `types`, `exports`) is in
+    ///   too;
+    /// * an import by name of the package the file is in (which needs
+    ///   `exports`, as in Node), or of another package of the project
+    ///   (linked in `node_modules`, or a workspace package), whose entry
+    ///   point for that import is absent.
+    ///
+    /// What is missing inside a test, fixture, template or example folder
+    /// doesn't count: a fixture's own `.next/` is not this project's build
+    /// output. They stay unresolvable imports: this only says why.
+    pub fn not_built(&self) -> Vec<(String, usize)> {
+        let mut found = std::collections::BTreeMap::new();
+        let mut look: Option<Unbuilt> = None;
+        for e in &self.edges {
+            if self.modules[e.to].kind != ModuleKind::Unresolved {
+                continue;
+            }
+            let look = look.get_or_insert_with(|| Unbuilt::new(&self.root));
+            let file = look.root.join(&self.modules[e.from].id);
+            if let Some(missing) = look.output(&file, &e.specifier) {
+                *found.entry(missing).or_insert(0) += 1;
+            }
+        }
+        let mut found: Vec<(String, usize)> = found.into_iter().collect();
+        found.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        found
+    }
+
     /// The group graph (empty until `assign_groups`).
     pub fn groups(&self) -> &Graph {
         static EMPTY: std::sync::OnceLock<Graph> = std::sync::OnceLock::new();
@@ -897,6 +934,243 @@ impl PackageDeps {
             .map(|(_, kind)| kind)
             .chain(self.bundled.contains(name).then_some("npm-bundled"))
             .collect()
+    }
+}
+
+/// Finds what an unresolvable import is missing, when that is build output
+/// (see `Graph::not_built`).
+struct Unbuilt {
+    root: PathBuf,
+    /// The outermost directory whose `.gitignore` applies: the repository's
+    /// (the root, when it is in no repository).
+    top: PathBuf,
+    ignores: HashMap<PathBuf, Option<ignore::gitignore::Gitignore>>,
+    packages: HashMap<PathBuf, Option<serde_json::Value>>,
+    /// (directory, package) → the package's directory, when it is one of the
+    /// project's own.
+    own: HashMap<(PathBuf, String), Option<PathBuf>>,
+    workspaces: crate::workspaces::Workspaces,
+    /// Folders whose missing files are not this project's build output:
+    /// what a fixture, a template or an example would generate for itself
+    /// (`test/fixtures/app/.next/`).
+    elsewhere: Option<regex::Regex>,
+}
+
+impl Unbuilt {
+    /// What a relative import can name without its extension.
+    const EXTENSIONS: [&'static str; 9] = ["", ".ts", ".tsx", ".d.ts", ".js", ".jsx", ".mjs", ".cjs", ".json"];
+
+    fn new(root: &Path) -> Self {
+        let root = dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let top = root.ancestors().find(|d| d.join(".git").exists()).unwrap_or(&root).to_path_buf();
+        let elsewhere = regex::Regex::new(r"(^|/)(__)?(tests?|testing|e2e|fixtures?|mocks?|examples?|stories|templates?)(__)?/").ok();
+        Unbuilt { root, top, ignores: HashMap::default(), packages: HashMap::default(), own: HashMap::default(), workspaces: Default::default(), elsewhere }
+    }
+
+    /// `rel` from `base`, without touching the disk; `None` outside the root.
+    fn join(&self, base: &Path, rel: &str) -> Option<PathBuf> {
+        let mut path = base.to_path_buf();
+        for part in rel.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    path.pop();
+                }
+                part => path.push(part),
+            }
+        }
+        (path.starts_with(&self.root) && path != self.root).then_some(path)
+    }
+
+    /// The first part of `path` (under the root) that doesn't exist, and
+    /// whether it is a directory on the way to `path`.
+    fn absent(&self, path: &Path) -> Option<(PathBuf, bool)> {
+        let rel = path.strip_prefix(&self.root).ok()?;
+        let parts = rel.components().count();
+        let mut at = self.root.clone();
+        for (i, part) in rel.components().enumerate() {
+            at.push(part);
+            if at.symlink_metadata().is_err() {
+                return Some((at, i + 1 < parts));
+            }
+        }
+        None
+    }
+
+    fn show(&self, path: &Path, dir: bool) -> String {
+        let rel = path.strip_prefix(&self.root).unwrap_or(path).to_string_lossy().replace('\\', "/");
+        if dir { format!("{rel}/") } else { rel }
+    }
+
+    /// Whether a `.gitignore` at or above `path` ignores it (or a directory
+    /// it is in). With `named`, only by a pattern that names it: `*.js` and
+    /// the like say nothing about one file.
+    fn ignored(&mut self, path: &Path, dir: bool, named: bool) -> bool {
+        let Some(parent) = path.parent() else { return false };
+        for d in parent.ancestors().take_while(|d| d.starts_with(&self.top)) {
+            let rules = self.ignores.entry(d.to_path_buf()).or_insert_with(|| {
+                let file = d.join(".gitignore");
+                file.is_file().then(|| ignore::gitignore::Gitignore::new(file).0)
+            });
+            match rules.as_ref().map(|r| r.matched_path_or_any_parents(path, dir)) {
+                Some(ignore::Match::Ignore(glob)) => {
+                    let last = glob.original().trim_end_matches('/').rsplit('/').next().unwrap_or("");
+                    return !(named && last.starts_with('*'));
+                }
+                Some(ignore::Match::Whitelist(_)) => return false,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn package(&mut self, dir: &Path) -> Option<&serde_json::Value> {
+        self.packages
+            .entry(dir.to_path_buf())
+            .or_insert_with(|| serde_json::from_slice(&std::fs::read(dir.join("package.json")).ok()?).ok())
+            .as_ref()
+    }
+
+    /// The directory of package `pkg` as imported from `file`, when it is
+    /// the package the file is in, or one of the project's own that an
+    /// install links.
+    fn own_package(&mut self, file: &Path, pkg: &str) -> Option<PathBuf> {
+        let from = file.parent()?.to_path_buf();
+        if let Some(known) = self.own.get(&(from.clone(), pkg.to_string())) {
+            return known.clone();
+        }
+        let mut found = None;
+        let mut installed = false;
+        let root = self.root.clone();
+        for d in from.ancestors().take_while(|d| d.starts_with(&root)) {
+            if self.package(d).and_then(|p| p["name"].as_str()) == Some(pkg) {
+                found = Some(d.to_path_buf());
+                break;
+            }
+            let link = d.join("node_modules").join(pkg);
+            if link.symlink_metadata().is_ok() {
+                // A link to a folder of the project; anything else is an installed package.
+                installed = true;
+                found = dunce::canonicalize(&link)
+                    .ok()
+                    .filter(|real| real.starts_with(&self.root) && !real.components().any(|c| c.as_os_str() == "node_modules"));
+                break;
+            }
+        }
+        if found.is_none() && !installed {
+            found = self.workspaces.linked(file, pkg);
+        }
+        self.own.insert((from, pkg.to_string()), found.clone());
+        found
+    }
+
+    /// The files a package.json names as entry points, relative to it: for
+    /// the package itself (`Some("")`), for a subpath, or all of them
+    /// (`None`; a pattern's are cut at the `*`).
+    fn entries(package: &serde_json::Value, subpath: Option<&str>) -> Vec<String> {
+        fn leaves(v: &serde_json::Value, out: &mut Vec<String>) {
+            match v {
+                serde_json::Value::String(s) => out.push(s.clone()),
+                serde_json::Value::Array(a) => a.iter().for_each(|v| leaves(v, out)),
+                serde_json::Value::Object(o) => o.values().for_each(|v| leaves(v, out)),
+                _ => {}
+            }
+        }
+        let mut out = vec![];
+        let exports = &package["exports"];
+        let by_subpath = exports.as_object().filter(|o| o.keys().any(|k| k.starts_with('.')));
+        if subpath.is_none_or(str::is_empty) {
+            for field in ["main", "module", "types", "typings"] {
+                leaves(&package[field], &mut out);
+            }
+        }
+        match (subpath, by_subpath) {
+            (None, _) => {
+                leaves(exports, &mut out);
+                out.iter_mut().for_each(|s| s.truncate(s.find('*').unwrap_or(s.len())));
+            }
+            (Some(""), None) => leaves(exports, &mut out),
+            (Some(""), Some(keys)) => leaves(&keys["."], &mut out),
+            (Some(_), None) => {}
+            (Some(sub), Some(keys)) => {
+                let sub = format!("./{sub}");
+                if let Some(v) = keys.get(&sub) {
+                    leaves(v, &mut out);
+                } else {
+                    for (key, v) in keys {
+                        let Some((before, after)) = key.split_once('*') else { continue };
+                        if let Some(star) = sub.strip_prefix(before).and_then(|s| s.strip_suffix(after)) {
+                            let mut targets = vec![];
+                            leaves(v, &mut targets);
+                            out.extend(targets.iter().map(|t| t.replace('*', star)));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// What the import `spec` in `file` is missing, when that is build output.
+    fn output(&mut self, file: &Path, spec: &str) -> Option<String> {
+        let missing = self.missing(file, spec)?;
+        (!self.elsewhere.as_ref().is_some_and(|e| e.is_match(&missing))).then_some(missing)
+    }
+
+    fn missing(&mut self, file: &Path, spec: &str) -> Option<String> {
+        let from = file.parent()?;
+        if spec.starts_with('.') {
+            let target = self.join(from, spec)?;
+            return self.missing_file(&target);
+        }
+        if !crate::scan::is_bare(spec) || spec.starts_with('#') || crate::scan::is_builtin(spec) {
+            return None;
+        }
+        let pkg = crate::scan::package_name(spec);
+        let subpath = spec[pkg.len()..].trim_start_matches('/');
+        let home = self.own_package(file, pkg)?;
+        let package = self.package(&home)?;
+        let exports = !package["exports"].is_null();
+        // A package finds itself by name only through `exports`, as in Node.
+        if file.starts_with(&home) && !exports {
+            return None;
+        }
+        if !exports && !subpath.is_empty() {
+            // No `exports`: the subpath is a file of the package.
+            let target = self.join(&home, subpath)?;
+            return self.missing_file(&target);
+        }
+        let entries = Self::entries(package, Some(subpath));
+        entries.iter().filter_map(|e| self.join(&home, e)).find_map(|e| self.absent(&e)).map(|(gone, dir)| self.show(&gone, dir))
+    }
+
+    /// What `target`, a path an import names, is missing, when that is
+    /// build output.
+    fn missing_file(&mut self, target: &Path) -> Option<String> {
+        let (absent, dir) = self.absent(target)?;
+        let named: Vec<PathBuf> = if dir {
+            vec![]
+        } else {
+            Self::EXTENSIONS.iter().map(|ext| PathBuf::from(format!("{}{ext}", target.display()))).collect()
+        };
+        if dir && self.ignored(&absent, true, false) {
+            return Some(self.show(&absent, true));
+        }
+        if let Some(file) = named.iter().find(|f| self.ignored(f, false, true)) {
+            return Some(self.show(file, false));
+        }
+        // An entry point of the package it is in.
+        let home = absent.ancestors().skip(1).take_while(|d| d.starts_with(&self.root)).find(|d| d.join("package.json").is_file())?.to_path_buf();
+        let entries = Self::entries(self.package(&home)?, None);
+        for entry in entries.iter().filter_map(|e| self.join(&home, e)) {
+            match self.absent(&entry) {
+                Some((gone, true)) if dir && gone == absent => return Some(self.show(&absent, true)),
+                Some((_, false)) if named.contains(&entry) => return Some(self.show(&entry, false)),
+                _ => {}
+            }
+        }
+        None
     }
 }
 

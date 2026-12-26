@@ -1164,6 +1164,64 @@ fn says_when_declared_packages_are_not_installed() {
 }
 
 #[test]
+fn says_when_imports_point_at_build_output_that_is_not_built() {
+    // A fresh clone, installed but not built. Tests import the git-ignored
+    // output folder, an example imports the package by name (its `exports`
+    // point into a folder that isn't there), the bin script imports that folder, and
+    // a source file imports a generated file that .gitignore names. They
+    // stay errors; `check` says the one thing to do, once.
+    let dir = std::env::temp_dir().join(format!("detangle-not-built-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for d in ["src", "test", "examples", "bin", "node_modules/left-pad"] {
+        std::fs::create_dir_all(dir.join(d)).unwrap();
+    }
+    std::fs::write(dir.join("package.json"), r#"{"name":"diffy","main":"./libcjs/index.js","exports":"./libcjs/index.js","dependencies":{"dayjs":"1"}}"#).unwrap();
+    std::fs::write(dir.join(".gitignore"), "node_modules\nlibesm/\nsrc/typegen.d.ts\n*.gen.js\n").unwrap();
+    std::fs::write(dir.join("test/a.js"), "import '../libesm/a.js';\nimport '../libesm/patch/b.js';\n").unwrap();
+    std::fs::write(dir.join("examples/e.js"), "import 'diffy';\n").unwrap();
+    std::fs::write(dir.join("bin/cli.js"), "import '../libcjs/cli.js';\n").unwrap();
+    std::fs::write(dir.join("src/types.ts"), "import './typegen';\n").unwrap();
+    // Not build output: a file that isn't there, a file only `*.gen.js`
+    // covers, and a package that isn't installed.
+    // Nor is what a fixture would generate for itself (also git-ignored).
+    std::fs::write(dir.join("src/x.js"), "import './gone.js';\nimport './y.gen.js';\nimport 'dayjs';\nimport '../test/fixtures/app/libesm/out.js';\n").unwrap();
+    std::fs::create_dir_all(dir.join("test/fixtures/app")).unwrap();
+    let run = |format: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_detangle")).args(["check", "-f", format]).current_dir(&dir).env("NO_COLOR", "1").output().unwrap();
+        (String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap(), out.status.code().unwrap())
+    };
+    let note = "5 imports point at build output that isn't there (libcjs/, libesm/, src/typegen.d.ts): build the project and run again";
+    let (_, err, code) = run("text");
+    assert!(err.contains(&format!("note: {note}\n")), "{err}");
+    assert_eq!(code, 1, "the imports are still errors");
+    let (out, _, _) = run("github");
+    assert!(out.lines().any(|l| l == format!("::warning title=detangle::{note}")), "{out}");
+    let (out, _, _) = run("markdown");
+    assert!(out.contains(&format!("> {note}\n")), "{out}");
+    let (out, err, code) = run("json");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert!(err.contains(note) && code == 1, "{err}");
+    assert_eq!(v.as_array().unwrap().iter().filter(|x| x["rule"] == "not-to-unresolvable").count(), 9, "{v:#}");
+
+    // Nothing installed either: each import is in one of the two notes.
+    std::fs::remove_dir_all(dir.join("node_modules")).unwrap();
+    let (_, err, _) = run("text");
+    let both = format!("note: 1 import of 1 declared package doesn't resolve because it isn't installed (dayjs); install dependencies (for example `npm ci`) before `detangle check`. Also, {note}\n");
+    assert!(err.contains(&both), "{err}");
+
+    // Built: no note, and the four that were never build output remain.
+    for (file, body) in [("libesm/a.js", ""), ("libesm/patch/b.js", ""), ("libcjs/index.js", ""), ("libcjs/cli.js", ""), ("src/typegen.d.ts", "export {};\n")] {
+        std::fs::create_dir_all(dir.join(file).parent().unwrap()).unwrap();
+        std::fs::write(dir.join(file), body).unwrap();
+    }
+    let (out, err, _) = run("json");
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(!err.contains("build output"), "{err}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v.as_array().unwrap().iter().filter(|x| x["rule"] == "not-to-unresolvable").count(), 4, "{v:#}");
+}
+
+#[test]
 fn tsconfig_with_a_missing_extends_keeps_its_own_paths() {
     // `extends` names a package that isn't installed: TypeScript reports it
     // and still applies the file's own `paths` and `baseUrl`. So does detangle.
