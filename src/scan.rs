@@ -2263,13 +2263,17 @@ fn referencing_conditions(resolver: &Resolvers, program: &TsProgram, flags: Impo
 
 /// The source file behind the first `exports` entry of the package at
 /// `package` that `spec` names under `conditions` and that is unbuilt
-/// output of a project `program` references (`referenced_source`).
+/// output of a project `program` references (`referenced_source`). For a
+/// package without `exports`, behind what TypeScript reads for the import
+/// (`unexported_declarations`).
 fn referenced_entry(resolver: &Resolvers, spec: &str, conditions: &[String], package: &Path, program: &TsProgram) -> Option<Target> {
-    let map = &*resolver.exports_of(package)?;
     let name = package_name(spec);
     let subpath = format!(".{}", &spec[name.len()..]);
-    for entry in &entries_of(map, &subpath, conditions) {
-        let Some(declaration) = declaration_of(&crate::workspaces::normalize(&package.join(entry))) else { continue };
+    let declarations: Vec<PathBuf> = match resolver.exports_of(package) {
+        Some(map) => entries_of(&map, &subpath, conditions).iter().filter_map(|entry| declaration_of(&crate::workspaces::normalize(&package.join(entry)))).collect(),
+        None => unexported_declarations(package, &subpath),
+    };
+    for declaration in &declarations {
         for project in resolver.referenced(program) {
             let Some((sources, output)) = resolver.output_of(project) else { continue };
             let source = declaration.strip_prefix(output).ok().and_then(|rest| source_of(&sources.join(rest)));
@@ -2280,6 +2284,32 @@ fn referenced_entry(resolver: &Resolvers, spec: &str, conditions: &[String], pac
         }
     }
     None
+}
+
+/// The declaration files TypeScript looks for where an import names
+/// `subpath` (`.`, `./dist/util`) of the package without `exports` at
+/// `package`: for the package itself what `typings`, `types` or else `main`
+/// names (`index` with none of them), for a subpath the file of that name.
+/// A declaration file is itself, a JavaScript file has one beside it, and
+/// a name without an extension is `name.d.ts` or `name/index.d.ts`.
+fn unexported_declarations(package: &Path, subpath: &str) -> Vec<PathBuf> {
+    let entry = match subpath.strip_prefix("./") {
+        Some(file) => file.to_string(),
+        None => {
+            let json = std::fs::read(package.join("package.json")).ok().and_then(|text| serde_json::from_slice::<serde_json::Value>(&text).ok());
+            let field = |name: &str| json.as_ref()?.get(name)?.as_str().map(str::to_string);
+            ["typings", "types", "main"].iter().find_map(|name| field(name)).unwrap_or_else(|| "index".to_string())
+        }
+    };
+    let path = crate::workspaces::normalize(&package.join(entry));
+    if !path.starts_with(package) {
+        return vec![];
+    }
+    match (declaration_of(&path), path.to_str()) {
+        (Some(declaration), _) => vec![declaration],
+        (None, Some(name)) => vec![PathBuf::from(format!("{name}.d.ts")), path.join("index.d.ts")],
+        (None, None) => vec![],
+    }
 }
 
 /// What `redirected` needs of the project besides a file: the programs
@@ -2319,9 +2349,9 @@ impl Redirects<'_> {
     }
 }
 
-/// The imports of `f` that failed and name a package of the project's own
-/// with `exports`: each by position, with the package's directory. They are
-/// the ones a program's `references` can take to a source file.
+/// The imports of `f` that failed and name a package of the project's own:
+/// each by position, with the package's directory. They are the ones a
+/// program's `references` can take to a source file.
 fn redirectable(resolver: &Resolvers, f: &ScannedFile) -> Vec<(usize, PathBuf)> {
     let mut found = vec![];
     let (js, Some(dir)) = (is_javascript(&f.path), f.path.parent()) else { return found };
@@ -2333,7 +2363,7 @@ fn redirectable(resolver: &Resolvers, f: &ScannedFile) -> Vec<(usize, PathBuf)> 
         }
         let pkg = package_name(spec);
         let at = packages.iter().position(|(name, _)| *name == pkg).unwrap_or_else(|| {
-            let own = own_package(resolver, &f.path, pkg, &resolver.node_modules_from(dir)).filter(|package| resolver.exports_of(package).is_some());
+            let own = own_package(resolver, &f.path, pkg, &resolver.node_modules_from(dir));
             packages.push((pkg, own));
             packages.len() - 1
         });

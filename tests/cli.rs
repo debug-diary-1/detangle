@@ -3173,6 +3173,40 @@ fn a_program_takes_its_references_to_every_file_it_reaches() {
     }
 }
 
+/// A package without `exports` is redirected the same way, from what
+/// TypeScript reads for it: `types` (or `main`) for the package, the file
+/// of that name for a subpath. `reach` references `mainly`, whose `types`
+/// is `dist/index.d.ts`; `noref` references nothing. TypeScript 5.9's
+/// answers, fresh and linked.
+#[test]
+fn a_referenced_package_without_exports_resolves_to_its_source() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/workspace-exports");
+    const FILES: [&str; 2] = ["packages/reach/src/m.ts", "packages/noref/src/m.ts"];
+    let targets = |dir: &std::path::Path| FILES.map(|f| targets_of(dir, f));
+    let want = [
+        resolved(&[
+            ("@x/mainly", "packages/mainly/src/index.ts"),
+            ("@x/mainly/dist/one", "packages/mainly/src/one.ts"),
+            ("@x/mainly/dist/two.js", "packages/mainly/src/two.ts"),
+            ("@x/mainly/dist/part", "packages/mainly/src/part/index.ts"),
+            ("@x/mainly/dist/gone", "unresolvable"),
+        ]),
+        resolved(&[("@x/mainly", "unresolvable"), ("@x/mainly/dist/one", "unresolvable")]),
+    ];
+    assert_eq!(targets(&fixture), want);
+    #[cfg(unix)]
+    {
+        let dir = std::env::temp_dir().join(format!("detangle-workspace-mainly-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        copy_dir(&fixture, &dir);
+        std::fs::create_dir_all(dir.join("node_modules/@x")).unwrap();
+        std::os::unix::fs::symlink("../../packages/mainly", dir.join("node_modules/@x/mainly")).unwrap();
+        let linked = targets(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(linked, want);
+    }
+}
+
 /// A workspace package with `exports` resolves through them and nothing
 /// else, as it does for Node and the compiler: a subpath it doesn't export
 /// and an entry that isn't built are unresolvable, also where a file of that
@@ -3271,6 +3305,6 @@ fn a_workspace_package_with_exports_resolves_only_through_them() {
     // package doesn't have.
     let out = Command::new(env!("CARGO_BIN_EXE_detangle")).args(["check", "-f", "json"]).current_dir(&fixture).output().unwrap();
     let err = String::from_utf8(out.stderr).unwrap();
-    let note = "note: 15 imports point at build output that isn't there (packages/core/dist/, packages/deep/dist/, packages/typed/dist/, packages/typed/types/): build the project and run again\n";
+    let note = "note: 18 imports point at build output that isn't there (packages/core/dist/, packages/mainly/dist/, packages/deep/dist/, packages/typed/dist/, packages/typed/types/): build the project and run again\n";
     assert!(err.contains(note), "{err}");
 }
