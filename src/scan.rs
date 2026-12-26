@@ -1909,21 +1909,72 @@ fn source_of(output: &Path) -> Option<PathBuf> {
     sources.iter().map(|ext| PathBuf::from(format!("{stem}{ext}"))).find(|p| p.is_file())
 }
 
+/// The first file there is among those that the `exports` of the project's
+/// own package at `package` name for `spec` under `conditions`, in the order
+/// `exports` has them. TypeScript goes on to the next matching condition
+/// when one names a file that isn't there, however many do: past `types`
+/// and `require` at build output to an `import` at the source. A name with
+/// a TypeScript or JavaScript extension is also the files TypeScript takes
+/// for it (`./src/index.js` is `src/index.ts`).
+///
+/// A pattern's target that doesn't use the `*` (`"./icons/*"` with
+/// `"types": ["./icons/*.d.ts", "./icon.d.ts"]`) is one file for every name,
+/// and TypeScript takes it for a name that nothing stands behind. Here it
+/// counts for a name that some target with the `*` has a file for, under
+/// any condition (the icon's `.svg`): a misspelt name stays unresolved.
+fn exported_file(package: &Path, spec: &str, conditions: &[String]) -> Option<PathBuf> {
+    let json: serde_json::Value = serde_json::from_slice(&std::fs::read(package.join("package.json")).ok()?).ok()?;
+    let map = json.get("exports").filter(|exports| !exports.is_null())?;
+    let subpath = format!(".{}", &spec[package_name(spec).len()..]);
+    let file = |entry: &str| {
+        let path = crate::workspaces::normalize(&package.join(entry));
+        let names = crate::tsconfig_fallback::substituted(path.to_str()?);
+        let mut files = names.iter().map(PathBuf::from).chain(names.is_empty().then(|| path.clone()));
+        files.find(|file| file.starts_with(package) && file.is_file())
+    };
+    let named = OnceLock::new();
+    let named = || *named.get_or_init(|| targets_of(map, &subpath, None).iter().any(|(entry, fixed)| !fixed && file(entry).is_some()));
+    targets_of(map, &subpath, Some(conditions)).iter().find_map(|(entry, fixed)| file(entry).filter(|_| !fixed || named()))
+}
+
+/// The directory of the project's own package that an import of `pkg` in
+/// `from` is of: where its link in `node_modules` leads, a directory under
+/// the root and outside `node_modules`; with nothing there for the name,
+/// where an install would link it. A link that points at nothing is neither.
+fn own_package(resolver: &Resolvers, from: &Path, pkg: &str) -> Option<PathBuf> {
+    let links = || from.ancestors().skip(1).map(|d| d.join("node_modules").join(pkg));
+    match links().find(|p| p.is_dir()) {
+        Some(linked) => {
+            let real = dunce::canonicalize(&linked).ok()?;
+            (real.starts_with(&resolver.root) && !real.components().any(|c| c.as_os_str() == "node_modules")).then_some(real)
+        }
+        None if links().any(|p| p.symlink_metadata().is_ok()) => None,
+        None => resolver.workspaces.linked(from, pkg),
+    }
+}
+
 /// The files that a package.json `exports` or `imports` map names for
 /// `subpath` (`.`, `./feature`, `#internal`) under `conditions`, in the
 /// map's order: each a path in the package (`./lib/index.js`).
 fn entries_of(map: &serde_json::Value, subpath: &str, conditions: &[String]) -> Vec<String> {
+    targets_of(map, subpath, Some(conditions)).into_iter().map(|(path, _)| path).collect()
+}
+
+/// `entries_of`, under every condition when `conditions` is `None`, each
+/// with whether it is a pattern's target that doesn't use the `*`: one file
+/// for every name the pattern matches.
+fn targets_of(map: &serde_json::Value, subpath: &str, conditions: Option<&[String]>) -> Vec<(String, bool)> {
     use serde_json::Value;
-    fn collect(target: &Value, star: Option<&str>, conditions: &[String], out: &mut Vec<String>) {
+    fn collect(target: &Value, star: Option<&str>, conditions: Option<&[String]>, out: &mut Vec<(String, bool)>) {
         match target {
             Value::String(path) if path.starts_with("./") => out.push(match star {
-                Some(star) => path.replace('*', star),
-                None => path.clone(),
+                Some(star) => (path.replace('*', star), !path.contains('*')),
+                None => (path.clone(), false),
             }),
             Value::Array(targets) => targets.iter().for_each(|t| collect(t, star, conditions, out)),
             Value::Object(by_condition) => {
                 for (condition, target) in by_condition {
-                    if condition == "default" || conditions.contains(condition) {
+                    if condition == "default" || conditions.is_none_or(|c| c.contains(condition)) {
                         collect(target, star, conditions, out);
                     }
                 }
@@ -1957,12 +2008,14 @@ fn entries_of(map: &serde_json::Value, subpath: &str, conditions: &[String]) -> 
 }
 
 /// A workspace package of this project (linked into node_modules, its real
-/// directory under the root and outside node_modules) whose `exports` and
-/// `main` point at build output that doesn't exist yet, as in a fresh clone
-/// of a monorepo: the import resolves into the package's sources, the way
-/// TypeScript's `node` module resolution does, by resolving the package's own
-/// path (no `exports`; `main`, then an index file) or the subpath in it.
-/// Installed packages are never resolved this way.
+/// directory under the root and outside node_modules) that has no `exports`
+/// and whose `main` points at build output that doesn't exist yet, as in a
+/// fresh clone of a monorepo: the import resolves as Node resolves it, to
+/// the package's index file, or to the subpath as a file in it. A package
+/// with `exports` resolves through them only: an entry that isn't built and
+/// a subpath that isn't exported stay unresolved here, whatever file of
+/// that name lies in the package. Installed packages are never resolved
+/// this way.
 ///
 /// Before an install there is no link at all: the import then resolves as it
 /// would through the link the project's package manager makes.
@@ -1978,6 +2031,11 @@ fn resolve_unbuilt_workspace(resolver: &Resolvers, from: &Path, spec: &str, fall
     let real = dunce::canonicalize(&linked).ok()?;
     if !real.starts_with(&resolver.root) || real.components().any(|c| c.as_os_str() == "node_modules") {
         return None;
+    }
+    if has_exports(&real) {
+        let variant = resolver.variant(from);
+        let file = exported_file(&real, spec, &variant.as_ref().map_or(&resolver.main, |v| &v.main).options().condition_names)?;
+        return Some(if resolver.preserve_symlinks { Target::Npm(pkg.to_string()) } else { Target::Local(file) });
     }
     // With preserve_symlinks the link is kept, as it is for a built package.
     let base = if resolver.preserve_symlinks { linked } else { real };
@@ -2001,7 +2059,8 @@ fn source_request(base: &Path, sub: &str) -> String {
 /// is installed): resolved as through the link an install would make. An
 /// import from the package's own directory resolves through its `exports`
 /// like one through the link (a package can import itself by name), with the
-/// importer's conditions; then the sources, as for a linked package. The
+/// importer's conditions, and through those only; a package without
+/// `exports` as a linked one, by its index file or the subpath in it. The
 /// conditions include the `customConditions` of a tsconfig that failed to
 /// load (`fallback`) and governs the importer: its `extends` names a
 /// workspace package, which an install links too.
@@ -2027,18 +2086,22 @@ fn resolve_unlinked(resolver: &Resolvers, from: &Path, spec: &str, variant: Opti
     };
     let (main, without) = variant.map_or((&resolver.main, &resolver.without_condition), |v| (&v.main, &v.without_condition));
     let through_exports = std::iter::once(main).chain(without).find_map(|r| r.resolve(&dir, spec).ok());
-    let res = match through_exports {
-        Some(res) => res,
+    let found = match through_exports {
+        Some(res) => Some(res.into_path_buf()),
+        None => exported_file(&dir, spec, &main.options().condition_names),
+    };
+    let res = match found {
+        Some(path) => path,
         None if own => return None,
-        // A package found past a nearer link to a directory that isn't
-        // there is what its `exports` name, when it has them. Without them
-        // an ES module under Node's resolution imports a file of it by its
-        // full name only: no directory, no added extension.
-        None if further_up && (has_exports(&dir) || (spec.len() > pkg.len() && is_es_module(from) && node_resolution(resolver, from))) => return None,
-        None => resolver.plain.resolve_file(from, &source_request(&dir, spec[pkg.len()..].trim_start_matches('/'))).ok()?,
+        // A package with `exports` is what they name. One without, found
+        // past a nearer link to a directory that isn't there: an ES module
+        // under Node's resolution imports a file of it by its full name
+        // only, no directory, no added extension.
+        None if has_exports(&dir) || (further_up && spec.len() > pkg.len() && is_es_module(from) && node_resolution(resolver, from)) => return None,
+        None => resolver.plain.resolve_file(from, &source_request(&dir, spec[pkg.len()..].trim_start_matches('/'))).ok()?.into_path_buf(),
     };
     // With preserve_symlinks the import would stay at the link: an npm package.
-    Some(if resolver.preserve_symlinks && !own { Target::Npm(pkg.to_string()) } else { classify(res.path(), spec) })
+    Some(if resolver.preserve_symlinks && !own { Target::Npm(pkg.to_string()) } else { classify(&res, spec) })
 }
 
 /// The failed imports of `f`, by position, that resolve with the
@@ -2070,10 +2133,15 @@ fn resolve_conditioned(resolver: &Resolvers, from: &Path, spec: &str, variant: &
         return Some(classify(res.path(), spec));
     }
     let pkg = package_name(spec);
-    // Installed or linked: what is there decides, a link that points at nothing too.
-    let installed = from.ancestors().skip(1).any(|d| d.join("node_modules").join(pkg).symlink_metadata().is_ok());
-    if spec.starts_with('#') || installed {
+    if spec.starts_with('#') {
         return None;
+    }
+    // Installed or linked: what is there decides, a link that points at
+    // nothing too. A linked package of the project's own is its `exports`
+    // entry that is there, as before an install.
+    if from.ancestors().skip(1).any(|d| d.join("node_modules").join(pkg).symlink_metadata().is_ok()) {
+        let file = exported_file(&own_package(resolver, from, pkg)?, spec, &variant.main.options().condition_names)?;
+        return Some(if resolver.preserve_symlinks { Target::Npm(pkg.to_string()) } else { Target::Local(file) });
     }
     resolve_unlinked(resolver, from, spec, Some(variant))
 }
@@ -2110,7 +2178,7 @@ fn node_resolution(resolver: &Resolvers, file: &Path) -> bool {
 /// Whether the package.json in `dir` has `exports`.
 fn has_exports(dir: &Path) -> bool {
     let json = std::fs::read(dir.join("package.json")).ok().and_then(|text| serde_json::from_slice::<serde_json::Value>(&text).ok());
-    json.is_some_and(|package| package.get("exports").is_some())
+    json.is_some_and(|package| package.get("exports").is_some_and(|exports| !exports.is_null()))
 }
 
 /// What a declaration file of an installed package brings into view.
@@ -3512,14 +3580,16 @@ export const f = (x) => [module.require("./g"), process.getBuiltinModule("fs"), 
         assert_matches_disk_plus(&s, &t, &[]);
     }
 
-    /// A workspace package whose `exports` and `main` point at build output
-    /// that doesn't exist yet (a fresh clone, as Excalidraw's examples
-    /// import `@excalidraw/excalidraw`) resolves into its sources, the way
-    /// TypeScript's `node` module resolution does. An installed package with
-    /// the same broken `exports` stays unresolved.
+    /// A workspace package linked into node_modules whose entry points are
+    /// build output that doesn't exist yet (a fresh clone, installed, not
+    /// built). With `exports` it resolves through them only, as for Node
+    /// and the compiler: the entry that isn't built and a subpath are
+    /// unresolved, whatever file of that name lies in its folder. Without
+    /// `exports` it is its index file, and a subpath is a file in it. An
+    /// installed package with the same broken entry stays unresolved.
     #[cfg(unix)]
     #[test]
-    fn unbuilt_workspace_packages_resolve_to_their_sources() {
+    fn unbuilt_workspace_packages_follow_their_exports() {
         let unbuilt = r#"{ "name": "@x/lib", "main": "./dist/index.js", "exports": { ".": "./dist/index.js", "./*": { "types": "./dist/types/*.d.ts" } } }"#;
         let t = Tmp::new(
             "unbuilt",
@@ -3528,15 +3598,23 @@ export const f = (x) => [module.require("./g"), process.getBuiltinModule("fs"), 
                 ("packages/lib/package.json", unbuilt),
                 ("packages/lib/index.ts", "export const lib = 1;"),
                 ("packages/lib/types.ts", "export type T = 1;"),
+                ("packages/plain/package.json", r#"{ "name": "@x/plain", "main": "./dist/index.js" }"#),
+                ("packages/plain/index.ts", "export const plain = 1;"),
+                ("packages/plain/types.ts", "export type T = 1;"),
                 // A sibling file named like the package directory mustn't win.
-                ("packages/lib.ts", "export const sibling = 1;"),
+                ("packages/plain.ts", "export const sibling = 1;"),
                 ("examples/app/package.json", r#"{ "name": "app" }"#),
-                ("examples/app/src/a.ts", "import '@x/lib'; import type { T } from '@x/lib/types'; import '@x/broken'; import '@x/lib/missing';"),
+                (
+                    "examples/app/src/a.ts",
+                    "import '@x/lib'; import type { T } from '@x/lib/types'; import '@x/plain'; import type { T } from '@x/plain/types'; import '@x/broken'; import '@x/plain/missing';",
+                ),
                 ("node_modules/@x/broken/package.json", &unbuilt.replace("@x/lib", "@x/broken")),
                 ("node_modules/@x/broken/index.js", ""),
             ],
         );
-        std::os::unix::fs::symlink("../../packages/lib", t.path("node_modules/@x/lib")).unwrap();
+        for name in ["lib", "plain"] {
+            std::os::unix::fs::symlink(format!("../../packages/{name}"), t.path(&format!("node_modules/@x/{name}"))).unwrap();
+        }
         let targets = |s: &Session| -> Vec<(String, String)> {
             let a = s.files().iter().find(|f| f.path.ends_with("src/a.ts")).unwrap();
             a.imports
@@ -3550,21 +3628,23 @@ export const f = (x) => [module.require("./g"), process.getBuiltinModule("fs"), 
                 })
                 .collect()
         };
-        let want = |lib: &str, types: &str| {
+        let want = |plain: &str, types: &str| {
             vec![
-                ("@x/lib".to_string(), lib.to_string()),
-                ("@x/lib/types".to_string(), types.to_string()),
+                ("@x/lib".to_string(), "Unresolved".to_string()),
+                ("@x/lib/types".to_string(), "Unresolved".to_string()),
+                ("@x/plain".to_string(), plain.to_string()),
+                ("@x/plain/types".to_string(), types.to_string()),
                 ("@x/broken".to_string(), "Unresolved".to_string()),
-                ("@x/lib/missing".to_string(), "Unresolved".to_string()),
+                ("@x/plain/missing".to_string(), "Unresolved".to_string()),
             ]
         };
-        assert_eq!(targets(&t.session()), want("local packages/lib/index.ts", "local packages/lib/types.ts"));
+        assert_eq!(targets(&t.session()), want("local packages/plain/index.ts", "local packages/plain/types.ts"));
         // With preserve_symlinks, the link is kept, as for a built package:
         // the import is of an npm package, not a local file.
         let mut opts = Options::default();
         opts.resolve.preserve_symlinks = true;
         let s = Session::new(&t.0, &t.0, &opts).unwrap();
-        assert_eq!(targets(&s), want("Npm(\"@x/lib\")", "Npm(\"@x/lib\")"));
+        assert_eq!(targets(&s), want("Npm(\"@x/plain\")", "Npm(\"@x/plain\")"));
     }
 
     #[test]

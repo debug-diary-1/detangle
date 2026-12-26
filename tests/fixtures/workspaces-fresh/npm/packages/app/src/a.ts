@@ -3,6 +3,7 @@ import '@w/lib/feature';
 import '@w/lib/cond';
 import 'plain';
 import 'plain/extra';
+import '@w/main-only';
 import '@w/unbuilt';
 import '@w/lib/missing';
 import 'plain/missing';

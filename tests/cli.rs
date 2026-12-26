@@ -2350,8 +2350,8 @@ fn workspace_packages_resolve_before_an_install() {
     // A fresh clone of an npm workspace: nothing is linked into node_modules
     // yet. Imports of the workspace's own packages resolve as they would
     // through the links `npm install` makes: `exports` (with the importer's
-    // tsconfig customConditions), `main`, subpaths, and the sources of a
-    // package whose entry points are build output.
+    // tsconfig customConditions), and without them `main`, subpaths, and the
+    // index file of a package whose `main` is build output.
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/workspaces-fresh/npm");
     assert_eq!(
         targets_of(&dir, "packages/app/src/a.ts"),
@@ -2361,8 +2361,11 @@ fn workspace_packages_resolve_before_an_install() {
             ("@w/lib/cond", "packages/lib/src/cond.ts"),
             ("plain", "packages/plain/lib/main.js"),
             ("plain/extra", "packages/plain/extra.js"),
-            ("@w/unbuilt", "packages/unbuilt/index.ts"),
-            // Still reported: a subpath that isn't there, and a package that isn't.
+            ("@w/main-only", "packages/main-only/index.ts"),
+            // Still reported: `exports` that name build output (whatever
+            // lies beside them), a subpath that isn't there, and a package
+            // that isn't.
+            ("@w/unbuilt", "unresolvable"),
             ("@w/lib/missing", "unresolvable"),
             ("plain/missing", "unresolvable"),
             ("@w/gone", "unresolvable"),
@@ -2371,7 +2374,7 @@ fn workspace_packages_resolve_before_an_install() {
     let (out, code) = detangle(&["check", "tests/fixtures/workspaces-fresh/npm", "-f", "json"]);
     let v: serde_json::Value = serde_json::from_str(&out).unwrap();
     let unresolvable: Vec<&str> = v.as_array().unwrap().iter().filter(|x| x["rule"] == "not-to-unresolvable").map(|x| x["to"].as_str().unwrap()).collect();
-    assert_eq!((unresolvable, code), (vec!["@w/gone", "@w/lib/missing", "plain/missing"], 1), "{out}");
+    assert_eq!((unresolvable, code), (vec!["@w/gone", "@w/lib/missing", "@w/unbuilt", "plain/missing"], 1), "{out}");
 }
 
 #[test]
@@ -2382,9 +2385,10 @@ fn workspace_packages_resolve_with_custom_conditions_from_a_workspace_tsconfig_b
     // still pick the `exports` entries they pick once the project is installed.
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/workspaces-fresh/conditions-extends");
     let want = resolved(&[("@w/lib", "packages/lib/src/index.ts"), ("@w/lib/sub", "packages/lib/src/sub.ts")]);
-    // A file outside the tsconfig's `include` gets no conditions from it: the
-    // package's sources, and no subpath whose only other entry is build output.
-    let want_outside = resolved(&[("@w/lib", "packages/lib/index.js"), ("@w/lib/sub", "unresolvable")]);
+    // A file outside the tsconfig's `include` gets no conditions from it:
+    // the other entries are build output, and the index.js beside the
+    // package.json is no entry of a package with `exports`.
+    let want_outside = resolved(&[("@w/lib", "unresolvable"), ("@w/lib/sub", "unresolvable")]);
     let targets = |dir: &std::path::Path| (targets_of(dir, "packages/app/src/a.ts"), targets_of(dir, "packages/app/scripts/b.ts"));
     assert_eq!(targets(&fixture), (want.clone(), want_outside.clone()));
     // The same as with the links an install makes.
@@ -3127,4 +3131,85 @@ fn paths_targets_follow_a_workspace_link_before_an_install() {
         s("packages/app/src/main.ts", "other"),
     ];
     assert_eq!(unresolvable(fixture), expected);
+}
+
+/// A workspace package with `exports` resolves through them and nothing
+/// else, as it does for Node and the compiler: a subpath it doesn't export
+/// and an entry that isn't built are unresolvable, also where a file of that
+/// name lies in the package's folder (a stub that re-exports `dist/`, a
+/// folder, a deep source file). As TypeScript does, every entry the
+/// conditions match is tried in turn for a file that is there. The same on
+/// a fresh clone and once the packages are linked.
+#[test]
+fn a_workspace_package_with_exports_resolves_only_through_them() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/workspace-exports");
+    const FILES: [&str; 8] = [
+        "packages/app/src/a.ts",
+        "packages/app/src/a.spec.ts",
+        "packages/app/test/t.ts",
+        "packages/far/src/f.ts",
+        "packages/far/src/dynamic.ts",
+        "packages/cjs/src/c.ts",
+        "packages/noref/src/n.ts",
+        "packages/off/src/o.ts",
+    ];
+    let targets = |dir: &std::path::Path| FILES.map(|f| targets_of(dir, f));
+    let want = [
+        resolved(&[
+            // Entries that aren't built, and one that is there.
+            ("@x/core", "unresolvable"),
+            ("@x/core/no-react", "unresolvable"),
+            ("@x/core/plain-js", "unresolvable"),
+            ("@x/core/built", "packages/core/built.js"),
+            ("@x/typed", "unresolvable"),
+            // A folder and files that `exports` don't name.
+            ("@x/core/esm", "unresolvable"),
+            ("@x/core/left-out", "unresolvable"),
+            ("@x/core/folder", "unresolvable"),
+            ("@x/core/deep/constants", "unresolvable"),
+            ("@x/core/src/index", "unresolvable"),
+            ("@x/typed/js", "unresolvable"),
+            // Without `exports`: `main`, a file of the package, its index.
+            ("plain", "packages/plain/lib/main.js"),
+            ("plain/extra", "packages/plain/extra.js"),
+            ("unbuilt-main", "packages/unbuilt-main/index.ts"),
+        ]),
+        resolved(&[("@x/core", "unresolvable"), ("@x/core/built", "packages/core/built.js")]),
+        resolved(&[("@x/core/no-react", "unresolvable")]),
+        resolved(&[("@x/core", "unresolvable"), ("@x/core/no-react", "unresolvable"), ("@x/core/by-kind", "unresolvable")]),
+        resolved(&[("@x/core/by-kind", "unresolvable")]),
+        resolved(&[("@x/core", "unresolvable"), ("@x/core/no-react", "unresolvable")]),
+        // The entries are build output, until one that is there (`types`
+        // and `require` aren't, `import` is a source file). Nor is the
+        // entry of a condition the import doesn't match.
+        resolved(&[
+            ("@x/core", "unresolvable"),
+            ("@x/core/no-react", "unresolvable"),
+            ("@x/core/next-entry", "packages/core/src/next-entry.ts"),
+            ("@x/core/aliased", "unresolvable"),
+            // `"types": ["./icons/*.d.ts", "./icon.d.ts"]`: the one file for
+            // every icon, for a name that has its `.svg`. The compiler takes
+            // it for any name; one without the `.svg` stays reported.
+            ("@x/core/icons/Add", "packages/core/icon.d.ts"),
+            ("@x/core/icons/Gone", "unresolvable"),
+        ]),
+        resolved(&[("@x/core", "unresolvable")]),
+    ];
+    assert_eq!(targets(&fixture), want);
+    #[cfg(unix)]
+    {
+        let dir = std::env::temp_dir().join(format!("detangle-workspace-exports-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        copy_dir(&fixture, &dir);
+        std::fs::create_dir_all(dir.join("node_modules/@x")).unwrap();
+        for name in ["core", "typed"] {
+            std::os::unix::fs::symlink(format!("../../packages/{name}"), dir.join("node_modules/@x").join(name)).unwrap();
+        }
+        for name in ["plain", "unbuilt-main"] {
+            std::os::unix::fs::symlink(format!("../packages/{name}"), dir.join("node_modules").join(name)).unwrap();
+        }
+        let linked = targets(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(linked, want);
+    }
 }

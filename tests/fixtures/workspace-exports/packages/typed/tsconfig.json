@@ -1,0 +1,1 @@
+{ "compilerOptions": { "composite": true, "rootDir": "src", "outDir": "dist", "declarationDir": "types" }, "include": ["src"] }
