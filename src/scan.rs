@@ -1749,27 +1749,27 @@ impl DirMemo {
             return None;
         }
         let names = resolver.node_names(tsconfig.path())?;
-        if !is_es_module(from) || !resolver.workspaces.declares(from, package_name(spec)) {
+        let pkg = package_name(spec);
+        if !is_es_module(from) || !resolver.workspaces.declares(from, pkg) {
             return None;
         }
         if let Some(t) = self.in_full.get(spec) {
             return t.clone();
         }
-        let plain = resolver.plain.resolve_file(from, spec);
-        // Whether a name of the tsconfig's gives `found`, and in full; a
-        // `found` that none gives came another way, and stands.
-        let named = || {
-            names.candidates(spec, false).iter().find_map(|c| {
-                let name = c.to_string_lossy();
-                let in_full = named_in_full(&name, found);
-                (in_full || resolver.plain.resolve_file(from, &name).is_ok_and(|res| res.path() == found)).then_some(in_full)
-            })
-        };
-        let t = match plain {
-            Ok(res) if res.path() == found => None,
-            _ if named() != Some(false) => None,
-            Ok(res) => Some(classify(res.path(), spec)),
-            Err(_) => Some(Target::Unresolved),
+        let candidates = names.candidates(spec, false);
+        let in_full = |c: &PathBuf| named_in_full(&c.to_string_lossy(), found);
+        // A `found` that no name of the tsconfig's gives came another way,
+        // and stands; so does one that an install links there.
+        let made = || candidates.iter().any(|c| resolver.plain.resolve_file(from, &c.to_string_lossy()).is_ok_and(|res| res.path() == found));
+        let t = if candidates.iter().any(in_full) || !made() {
+            None
+        } else {
+            match resolver.plain.resolve_file(from, spec) {
+                Ok(res) if res.path() == found => None,
+                Ok(res) => Some(classify(res.path(), spec)),
+                Err(_) if resolver.workspaces.linked(from, pkg).is_some() => None,
+                Err(_) => Some(Target::Unresolved),
+            }
         };
         self.in_full.insert(spec.to_string(), t.clone());
         t

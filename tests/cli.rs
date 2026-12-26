@@ -2787,6 +2787,17 @@ fn an_es_module_under_node_resolution_names_a_base_url_file_in_full() {
     assert_eq!(installed, package);
 }
 
+#[test]
+fn a_file_that_a_later_name_gives_in_full_or_an_install_links_stands() {
+    // Under the same tsconfig, `twice` has two names in `paths`: a folder,
+    // which an ES module doesn't open, then the folder's file in full, which
+    // it takes. `linked` is a workspace package that `paths` name by its
+    // folder: an install links it, and its `exports` give the same file, so
+    // it isn't a declared package that is missing.
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tsconfig-declared-package");
+    assert_eq!(targets_of(&fixture, "src/more.ts"), resolved(&[("twice", "lib/twice/index.ts"), ("linked", "packages/linked/src/index.ts")]));
+}
+
 #[cfg(unix)]
 #[test]
 fn a_dangling_workspace_link_stays_unresolvable() {

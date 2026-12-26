@@ -1,1 +1,1 @@
-{ "name": "declared-package", "private": true, "type": "module", "dependencies": { "vite": "^7.0.0", "tiny": "^1.0.0" } }
+{ "name": "declared-package", "private": true, "type": "module", "workspaces": ["packages/*"], "dependencies": { "vite": "^7.0.0", "tiny": "^1.0.0", "twice": "^1.0.0", "linked": "^1.0.0" } }
