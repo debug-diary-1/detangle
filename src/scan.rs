@@ -1371,7 +1371,7 @@ impl Resolvers {
     /// `options.tsconfig`, which is the one tsconfig for every file.
     fn projects_above(&self, file: &Path) -> Arc<Vec<Arc<Project>>> {
         match (&self.manual_tsconfig, file.parent()) {
-            (None, Some(dir)) => self.projects.above(dir, &self.root, &|tsconfig: &Path, name: &str| self.workspaces.linked(tsconfig, name)),
+            (None, Some(dir)) => self.projects.above(dir, &self.root, &|tsconfig: &Path, name: &str| self.workspaces.linked(tsconfig, name), &|dir: &Path| self.disk.listed(dir).tsconfigs.clone()),
             _ => Arc::default(),
         }
     }

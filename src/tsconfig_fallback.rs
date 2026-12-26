@@ -934,20 +934,15 @@ impl Projects {
     /// Every `tsconfig*.json` in `dir` and in each directory above it up to
     /// `root`, nearest first (in a directory, `tsconfig.json` and then by
     /// name), each followed by the projects it `references`. `linked` finds a
-    /// workspace package for a tsconfig, for a base that isn't installed.
-    pub fn above(&self, dir: &Path, root: &Path, linked: &dyn Fn(&Path, &str) -> Option<PathBuf>) -> std::sync::Arc<Vec<std::sync::Arc<Project>>> {
+    /// workspace package for a tsconfig, for a base that isn't installed,
+    /// and `listed` the `tsconfig*.json` of a directory.
+    pub fn above(&self, dir: &Path, root: &Path, linked: &dyn Fn(&Path, &str) -> Option<PathBuf>, listed: &dyn Fn(&Path) -> Vec<PathBuf>) -> std::sync::Arc<Vec<std::sync::Arc<Project>>> {
         if let Some(found) = self.by_dir.lock().unwrap().get(dir) {
             return found.clone();
         }
-        let mut here: Vec<PathBuf> = std::fs::read_dir(dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("tsconfig") && n.ends_with(".json")))
-            .collect();
+        let mut here = listed(dir);
         here.sort_by_key(|p| (p.file_name().is_none_or(|n| n != "tsconfig.json"), p.clone()));
-        let above = dir.parent().filter(|p| p.starts_with(root)).map(|parent| self.above(parent, root, linked));
+        let above = dir.parent().filter(|p| p.starts_with(root)).map(|parent| self.above(parent, root, linked, listed));
         let out = match above {
             // Most directories have no tsconfig of their own: the ones
             // above it are theirs as they are, and one list serves all.
@@ -1017,7 +1012,11 @@ mod tests {
             std::fs::write(dir.join(name).join("tsconfig.json"), format!(r#"{{ "include": ["src"], "references": [{}] }}"#, refs.join(", "))).unwrap();
         }
         let projects = Projects::default();
-        let found = projects.above(&dir.join("a"), &dir, &|_: &Path, _: &str| None);
+        let listed = |dir: &Path| {
+            let entries = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path());
+            entries.filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("tsconfig") && n.ends_with(".json"))).collect()
+        };
+        let found = projects.above(&dir.join("a"), &dir, &|_: &Path, _: &str| None, &listed);
         let mut names: Vec<String> = found.iter().map(|p| p.tsconfig.strip_prefix(&dir).unwrap().to_string_lossy().replace('\\', "/")).collect();
         names.sort();
         std::fs::remove_dir_all(&dir).unwrap();
