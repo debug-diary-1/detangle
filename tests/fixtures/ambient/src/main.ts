@@ -13,7 +13,8 @@ import "./missing.svg";
 // A declared scheme in front of a relative path names a file: the one that
 // is there resolves through the declaration, the one that isn't is reported.
 import css from "virtual:./plain.js";
+import noExt from "virtual:./plain";
 import gone from "virtual:./gone.css";
 
 export type Main = { api: typeof api };
-export const all = [home, page, other, registerSW, info, typo, augmented, hidden, logo, css, gone];
+export const all = [home, page, other, registerSW, info, typo, augmented, hidden, logo, css, noExt, gone];

@@ -2570,7 +2570,7 @@ fn ambient_module_declarations_resolve_imports() {
     let (unresolvable, _, _) = ambient_run(&dir, true);
     assert_eq!(
         unresolvable,
-        ["./missing.svg", "assets/missing.svg", "augmented", "host-api", "host-api", "host-apy", "virtual-hidden:x", "virtual:./gone.css", "virtual:./plain.js", "virtual:other", "virtual:pages/a", "virtual:pwa-info", "virtual:pwa-register", "~icons/mdi/home"]
+        ["./missing.svg", "assets/missing.svg", "augmented", "host-api", "host-api", "host-apy", "virtual-hidden:x", "virtual:./gone.css", "virtual:./plain", "virtual:./plain.js", "virtual:other", "virtual:pages/a", "virtual:pwa-info", "virtual:pwa-register", "~icons/mdi/home"]
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }

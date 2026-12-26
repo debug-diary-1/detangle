@@ -2253,8 +2253,14 @@ impl Ambient {
     /// comes first so that what a program reaches is only worked out when
     /// the answer hangs on it.
     fn lookup(&self, resolver: &Resolvers, reached: &Reached, programs: &[Arc<TsProgram>], from: &Path, spec: &str) -> Option<Target> {
-        if !self.exact.contains_key(spec) && names_missing_file(from, spec) {
-            return None;
+        // A scheme in front of a relative path names a file, which a bundler
+        // fails on when it is missing: as written, or as a relative import
+        // finds it (an added extension, a directory's index).
+        if let Some(path) = scheme_path(spec).filter(|_| !self.exact.contains_key(spec)) {
+            let there = from.parent().is_some_and(|dir| dir.join(path).exists()) || resolver.plain.resolve_file(from, path).is_ok();
+            if !there {
+                return None;
+            }
         }
         let named = |d: &&Declared| d.by == from || programs.iter().any(|p| p.roots.contains(&d.by));
         let found = self.of(spec).find(named);
@@ -2284,15 +2290,14 @@ impl Ambient {
     }
 }
 
-/// Whether `spec` is a scheme in front of a relative path (`url:./logo.png`,
-/// `bundle-text:../a.css?x`) to a file that isn't there. A pattern
+/// The relative path behind a scheme (`./logo.png` of `url:./logo.png`,
+/// `../a.css` of `bundle-text:../a.css?x`), which names one file. A pattern
 /// declaration (`declare module "url:*"`) says what such an import gives,
-/// not that the file exists: a bundler fails on the missing file.
-fn names_missing_file(from: &Path, spec: &str) -> bool {
-    let Some(at) = spec.find(":./").or_else(|| spec.find(":../")) else { return false };
-    let path = spec[at + 1..].split(['?', '#']).next().unwrap_or_default();
-    // A glob (`url:../pages/**/*.png`) names no one file.
-    !path.contains(['*', '{']) && from.parent().is_some_and(|dir| !dir.join(path).exists())
+/// not that the file exists. `None` for a glob, which names no one file.
+fn scheme_path(spec: &str) -> Option<&str> {
+    let at = spec.find(":./").or_else(|| spec.find(":../"))?;
+    let path = spec[at + 1..].split(['?', '#']).next()?;
+    (!path.contains(['*', '{'])).then_some(path)
 }
 
 /// Whether TypeScript reads the file an import of this kind names. It
@@ -3307,15 +3312,13 @@ export const f = (x) => [module.require("./g"), process.getBuiltinModule("fs"), 
     /// deleted, and with a package installed.
     #[test]
     fn a_scheme_in_front_of_a_relative_path_names_a_file() {
-        let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ambient/src/main.ts");
-        assert!(names_missing_file(&from, "url:./gone.css"));
-        assert!(names_missing_file(&from, "bundle-text:../gone.css?inline"));
-        assert!(!names_missing_file(&from, "url:./plain.js"));
-        assert!(!names_missing_file(&from, "url:./plain.js?raw"));
+        assert_eq!(scheme_path("url:./gone.css"), Some("./gone.css"));
+        assert_eq!(scheme_path("bundle-text:../a.css?inline"), Some("../a.css"));
+        assert_eq!(scheme_path("web-worker:./worker"), Some("./worker"));
         // No one file: a glob, a name that isn't a path, a plain relative import.
-        assert!(!names_missing_file(&from, "url:../pages/**/*.{png,jpg}"));
-        assert!(!names_missing_file(&from, "virtual:pages/a"));
-        assert!(!names_missing_file(&from, "./gone.css"));
+        assert_eq!(scheme_path("url:../pages/**/*.{png,jpg}"), None);
+        assert_eq!(scheme_path("virtual:pages/a"), None);
+        assert_eq!(scheme_path("./gone.css"), None);
     }
 
     #[test]
