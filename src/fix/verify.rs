@@ -35,18 +35,29 @@ pub struct Outcome {
     pub ms: u64,
 }
 
+/// The command as the platform's shell runs it.
+#[cfg(windows)]
+fn shell(command: &str) -> Command {
+    use std::os::windows::process::CommandExt;
+    // The command goes to cmd as written: quoted the way Rust quotes an
+    // argument, cmd would pass `\"` on to the program. With /S, cmd drops
+    // the outer pair of quotes and runs what is between them.
+    let mut c = Command::new("cmd");
+    c.raw_arg("/S").raw_arg("/C").raw_arg(format!("\"{command}\""));
+    c
+}
+
+#[cfg(not(windows))]
+fn shell(command: &str) -> Command {
+    let mut c = Command::new("sh");
+    c.args(["-c", command]);
+    c
+}
+
 impl Check {
     pub fn run(&mut self, root: &Path) -> Result<Outcome> {
         let t = Instant::now();
-        let mut cmd = if cfg!(windows) {
-            let mut c = Command::new("cmd");
-            c.args(["/C", &self.command]);
-            c
-        } else {
-            let mut c = Command::new("sh");
-            c.args(["-c", &self.command]);
-            c
-        };
+        let mut cmd = shell(&self.command);
         // CI=true makes test runners run once instead of watching.
         let out = cmd
             .current_dir(root)
