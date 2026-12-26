@@ -391,9 +391,35 @@ fn end_on_closed_pipe() {
     }
 }
 
+/// Whether a panic message is `println!` failing because the reader of a
+/// pipe went away. Windows has no SIGPIPE: the write fails with "the pipe
+/// is being closed" (232) or "the pipe has been ended" (109).
+#[cfg_attr(unix, allow(dead_code))]
+fn is_closed_pipe(panic_message: &str) -> bool {
+    panic_message.starts_with("failed printing to stdout") && (panic_message.contains("(os error 232)") || panic_message.contains("(os error 109)"))
+}
+
+/// Where there is no SIGPIPE, `println!` panics when the reader of a pipe
+/// has gone (`detangle check | more`, then `q`). End quietly there too;
+/// every other panic is reported as before.
+#[cfg_attr(unix, allow(dead_code))]
+fn end_quietly_on_closed_pipe_panic() {
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let payload = info.payload();
+        let message = payload.downcast_ref::<String>().map(String::as_str).or_else(|| payload.downcast_ref::<&str>().copied());
+        if message.is_some_and(is_closed_pipe) {
+            std::process::exit(0);
+        }
+        report(info);
+    }));
+}
+
 fn main() -> ExitCode {
     #[cfg(unix)]
     end_on_closed_pipe();
+    #[cfg(not(unix))]
+    end_quietly_on_closed_pipe_panic();
     let t = std::time::Instant::now();
     let code = main_inner();
     timing("total", t);
@@ -832,4 +858,19 @@ fn run() -> Result<ExitCode> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_closed_pipe;
+
+    #[test]
+    fn only_a_closed_pipe_ends_quietly() {
+        // What `println!` panics with on Windows when the reader has gone.
+        assert!(is_closed_pipe("failed printing to stdout: The pipe is being closed. (os error 232)"));
+        assert!(is_closed_pipe("failed printing to stdout: The pipe has been ended. (os error 109)"));
+        // A full disk under a redirect, and panics that aren't about output.
+        assert!(!is_closed_pipe("failed printing to stdout: There is not enough space on the disk. (os error 112)"));
+        assert!(!is_closed_pipe("index out of bounds: the len is 0 but the index is 0 (os error 232)"));
+    }
 }
