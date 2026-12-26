@@ -2762,3 +2762,38 @@ fn pnpm_links_a_package_that_depends_on_itself() {
     let s = |from: &str, to: &str| (from.to_string(), to.to_string());
     assert_eq!(unresolvable("tests/fixtures/workspaces-fresh/pnpm-self"), [s("test/a.test.ts", "selfpkg")]);
 }
+
+#[test]
+fn a_package_imports_itself_by_name_through_its_exports() {
+    // Node's self-reference: in a file of a package that has a `name` and
+    // `exports`, the package's own name resolves through those `exports`.
+    // pnpm links no package into itself, and here the tsconfig extends a
+    // workspace package that isn't installed, so its `customConditions` come
+    // from the tsconfig that failed to load.
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/workspaces-fresh/self-reference");
+    let targets = |dir: &std::path::Path| {
+        ["packages/lib/test/self.test.ts", "packages/lib/test/nested/n.test.ts", "packages/plain/test/self.test.ts"].map(|f| targets_of(dir, f))
+    };
+    let want = [
+        resolved(&[("@w/lib", "packages/lib/src/index.ts"), ("@w/lib/sub", "packages/lib/src/sub.ts"), ("@w/lib/src/internal", "unresolvable")]),
+        // Still reported: a file under a nearer package.json, and a package without `exports`.
+        resolved(&[("@w/lib", "unresolvable")]),
+        resolved(&[("plain", "unresolvable")]),
+    ];
+    assert_eq!(targets(&fixture), want);
+    // The same once the tsconfig's base is linked and the tsconfig loads.
+    #[cfg(unix)]
+    {
+        let dir = std::env::temp_dir().join(format!("detangle-self-reference-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        copy_dir(&fixture, &dir);
+        for name in ["lib", "plain"] {
+            let scope = dir.join("packages").join(name).join("node_modules/@w");
+            std::fs::create_dir_all(&scope).unwrap();
+            std::os::unix::fs::symlink("../../../tsconfig", scope.join("tsconfig")).unwrap();
+        }
+        let linked = targets(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(linked, want);
+    }
+}

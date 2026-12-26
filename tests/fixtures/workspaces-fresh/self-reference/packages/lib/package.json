@@ -1,0 +1,9 @@
+{
+  "name": "@w/lib",
+  "version": "1.0.0",
+  "exports": {
+    ".": { "source": "./src/index.ts", "default": "./build/index.js" },
+    "./sub": { "source": "./src/sub.ts", "default": "./build/sub.js" }
+  },
+  "devDependencies": { "@w/tsconfig": "workspace:*" }
+}

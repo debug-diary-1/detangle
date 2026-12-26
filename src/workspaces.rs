@@ -28,6 +28,9 @@ pub struct Workspaces {
     above: RwLock<HashMap<PathBuf, Arc<Vec<Arc<Root>>>>>,
     /// Whether a directory is a workspace root, and its links if so.
     roots: RwLock<HashMap<PathBuf, Option<Arc<Root>>>>,
+    /// The package a directory's files can import by its own name: the name
+    /// and directory of the nearest package.json, if it has `exports`.
+    own: RwLock<HashMap<PathBuf, Option<(String, PathBuf)>>>,
 }
 
 /// By the directory whose `node_modules` holds the link: package name → the
@@ -58,6 +61,23 @@ impl Workspaces {
             // Node looks in each ancestor's node_modules, nearest first.
             .find_map(|r| dir.ancestors().take_while(|d| d.starts_with(&r.dir)).find_map(|d| r.links.get(d)?.get(pkg)))
             .cloned()
+    }
+
+    /// The directory of the package `from` is a file of, when `pkg` is that
+    /// package's own name and it has `exports`: Node's self-reference, which
+    /// takes the nearest package.json and no other.
+    pub fn own(&self, from: &Path, pkg: &str) -> Option<PathBuf> {
+        let dir = from.parent()?;
+        let cached = self.own.read().unwrap().get(dir).cloned();
+        let nearest = cached.unwrap_or_else(|| {
+            let found = dir.ancestors().find(|d| d.join("package.json").is_file()).and_then(|d| {
+                let json = read_json(&d.join("package.json"))?;
+                json.get("exports").filter(|e| !e.is_null())?;
+                Some((json.get("name")?.as_str()?.to_string(), d.to_path_buf()))
+            });
+            self.own.write().unwrap().entry(dir.to_path_buf()).or_insert(found).clone()
+        });
+        nearest.filter(|(name, _)| name == pkg).map(|(_, dir)| dir)
     }
 
     fn root(&self, dir: &Path) -> Option<Arc<Root>> {

@@ -1611,9 +1611,16 @@ fn source_request(base: &Path, sub: &str) -> String {
 /// conditions include the `customConditions` of a tsconfig that failed to
 /// load (`fallback`) and governs the importer: its `extends` names a
 /// workspace package, which an install links too.
+///
+/// A package that no install links into itself still imports itself by name
+/// when it has `exports` (Node's self-reference): through those only, never
+/// into its sources.
 fn resolve_unlinked_workspace(resolver: &Resolvers, from: &Path, spec: &str, fallback: Option<&Fallback>) -> Option<Target> {
     let pkg = package_name(spec);
-    let dir = resolver.workspaces.linked(from, pkg)?;
+    let (dir, own) = match resolver.workspaces.linked(from, pkg) {
+        Some(dir) => (dir, false),
+        None => (resolver.workspaces.own(from, pkg)?, true),
+    };
     let variant = match fallback {
         Some(f) if resolver.use_custom_conditions && f.governs(from) => resolver.variant_of(&f.tsconfig),
         _ => resolver.variant(from),
@@ -1622,10 +1629,11 @@ fn resolve_unlinked_workspace(resolver: &Resolvers, from: &Path, spec: &str, fal
     let through_exports = std::iter::once(main).chain(without).find_map(|r| r.resolve(&dir, spec).ok());
     let res = match through_exports {
         Some(res) => res,
+        None if own => return None,
         None => resolver.plain.resolve_file(from, &source_request(&dir, spec[pkg.len()..].trim_start_matches('/'))).ok()?,
     };
     // With preserve_symlinks the import would stay at the link: an npm package.
-    Some(if resolver.preserve_symlinks { Target::Npm(pkg.to_string()) } else { classify(res.path(), spec) })
+    Some(if resolver.preserve_symlinks && !own { Target::Npm(pkg.to_string()) } else { classify(res.path(), spec) })
 }
 
 /// What a declaration file of an installed package brings into view.
