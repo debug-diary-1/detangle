@@ -153,6 +153,19 @@ fn a_list_of_exports_targets_stays_nodes_in_javascript_that_no_tsconfig_takes_in
     assert_eq!(targets_of(&dir, "scripts/run.js"), resolved(&[("@w/icons/icons/Add", "unresolvable"), ("arr/x", "unresolvable")]));
 }
 
+/// Node's own modules include the ones it keeps under an underscore name
+/// (`_http_common`, `_stream_readable`) and `inspector/promises`:
+/// `require("_http_common")` loads in Node, so it isn't reported. A name
+/// Node doesn't have still is.
+#[test]
+fn nodes_underscore_modules_are_builtin() {
+    let dir = affected_project("underscore-builtins", &[("package.json", "{ \"name\": \"u\" }"), ("a.js", "require('_http_common');\nrequire('_stream_readable');\nrequire('inspector/promises');\nrequire('_http_uncommon');\n")]);
+    let found = targets_of(&dir, "a.js");
+    std::fs::remove_dir_all(&dir).unwrap();
+    let pair = |spec: &str, to: &str| (spec.to_string(), to.to_string());
+    assert_eq!(found, [pair("_http_common", "_http_common"), pair("_stream_readable", "_stream_readable"), pair("inspector/promises", "inspector/promises"), pair("_http_uncommon", "unresolvable")]);
+}
+
 #[test]
 fn why_prints_shortest_chain() {
     let (out, code) = detangle(&["why", "src/index.ts", "helper.test.ts", "-C", FIXTURE]);
