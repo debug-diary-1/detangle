@@ -26,6 +26,7 @@ detangle graph --collapse '^packages/[^/]+/' -f mermaid             # one node p
 detangle graph --from 'src/main\.ts$' --max-depth 2                 # what the entry imports, 2 steps deep
 detangle graph -f d2 > deps.d2; detangle graph -f csv > matrix.csv    # D2 diagram, adjacency matrix
 detangle init                   # write a starter detangle.toml
+detangle init --infer           # the starter, plus rules for the layers the code already follows
 ```
 
 The project root is the nearest ancestor containing `detangle.toml`, or else `package.json`. Pointing detangle at a subdirectory scans only that subdirectory, and paths are still reported relative to the root.
@@ -301,6 +302,38 @@ At folder scope, a module edge `a → b` makes every folder containing `a` but n
 | `module` | `path`, `path_not`, `number_of_dependents_less_than`, `number_of_dependents_more_than` (with `from` restricting which dependents count) |
 
 Dependency types: `local`, `npm`, `npm-dev`, `npm-peer`, `npm-optional`, `npm-undeclared`, `npm-bundled`, `core`, `unresolvable`, `type-only`, `dynamic`, `require`, `reexport`, `resource`, `amd`, `triple-slash`, `jsdoc`, `exotic-require`, `process-get-builtin-module`, `import` (a plain `import`/`export`), `aliased` (a tsconfig-paths, `#imports` or workspace import of a local file), `deprecated` (the installed package is marked deprecated). A package declared in several `package.json` sections has all of the matching types, for example `npm` and `npm-dev`. npm packages can also be matched as `node_modules/<name>/`.
+
+### Starting from the layers the code already has
+
+`detangle init --infer` writes the starter `detangle.toml` and adds rules that the project's imports already follow, so that the next import that breaks the existing structure is reported. `detangle init --infer --dry-run` prints the file instead of writing it. Without `--infer`, `init` writes the starter file as before.
+
+It looks at sibling folders, the children of one directory (`src/*`, `packages/*`, `src/features/*`), and at the imports between them:
+
+- **Peers.** The folders import other code but (almost) never each other, like feature folders or apps. One rule with a capture group keeps them apart, and applies to folders added later.
+- **Layers.** The folders import each other in one direction. Folders that import each other both ways count as one unit. A folder's layer is the longest chain of imports below it, and each boundary between layers is one rule: the lower side must not import the upper side. A folder that could sit on either side of a boundary, or that no chain of imports ties to the other side, is left out of that rule. Within the two sides the rule covers every pair, including a lower and an upper folder that don't import each other today.
+
+```toml
+# src/: layers, lowest first; a folder imports only from the layers listed before its own.
+#   1. utils
+#   2. hooks
+#   3. components, pages
+
+[[forbidden]]
+name = "inferred-layers-src-1"
+severity = "error"
+comment = "In src/, the lower layer (utils) doesn't import the upper one (components, hooks, pages): 0 of the 214 imports between them go upward."
+from = { path = '^src/utils/' }
+to = { path = '^src/(?:components|hooks|pages)/' }
+```
+
+What it decides, and what it leaves to you:
+
+- The rules are ordinary `[[forbidden]]` rules named `inferred-…`, with the count they rest on in the comment. They describe what the imports do today, which is not always what was intended: delete the ones that describe an accident.
+- A rule needs evidence: at least 20 imports across a layer boundary, or 30 imports leaving a set of at least three peers. Directories with less are listed under "Not decided" at the end of the file, and so are folders that import each other in a cycle.
+- A rule that under 2% of the imports it is about already break is still written. Those imports go to `.detangle-baseline.json`, which the file sets as `options.baseline`, so only new ones fail (one entry per rule and import). A rule broken more often is not written. The tolerance can misread a small shared folder among large peers as a peer: check any peers rule that comes with baseline entries.
+- At most six directories get rules (the ones with the most imports behind them) and at most three boundaries each; the rest are named in the file.
+- Only resolved imports between the project's own files count. An import that can't be resolved is left out, except an import of one of the project's own workspace packages, which counts as an import of that package's folder (in a fresh clone these are unresolved only because nothing is installed or built). The file says how many of each there were. Run it after installing dependencies for the most complete picture: an import that only resolves once dependencies are installed can break a rule inferred before, and is not in the baseline.
+- It reads the project with the built-in options, from the project root, and doesn't look at folder names, tags or existing configs. If the project already has rules for another tool, `detangle migrate` converts those instead.
 
 ## Node.js API
 
