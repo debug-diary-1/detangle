@@ -1,0 +1,1 @@
+{ "name": "ambient-program", "private": true, "workspaces": ["packages/*", "site", "other"] }

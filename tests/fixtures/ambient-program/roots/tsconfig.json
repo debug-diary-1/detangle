@@ -1,0 +1,1 @@
+{ "compilerOptions": { "typeRoots": ["./typings"] }, "include": ["src"] }

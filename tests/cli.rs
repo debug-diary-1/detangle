@@ -2574,3 +2574,67 @@ fn ambient_module_declarations_resolve_imports() {
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// A declaration counts when TypeScript has its file in the importing file's
+/// program, however it got there: through the imports and `/// <reference>`
+/// directives of the files the tsconfig names, through `compilerOptions.types`
+/// and `typeRoots`, into a workspace package that isn't installed, and in a
+/// project that a solution tsconfig references.
+#[test]
+fn ambient_declarations_follow_the_program() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ambient-program");
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_detangle")).args(args).current_dir(&dir).env("NO_COLOR", "1").output().unwrap();
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    let check = run(&["check", "-f", "json"]);
+    let mut unresolvable: Vec<(&str, &str)> = check
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|x| x["rule"] == "not-to-unresolvable")
+        .map(|x| (x["from"].as_str().unwrap(), x["to"].as_str().unwrap()))
+        .collect();
+    unresolvable.sort();
+    // Still reported: a file the tsconfig doesn't name, a program that
+    // reaches neither package, a misspelt name, a referenced project that
+    // doesn't have the declaring file, and a tsconfig without the `types`.
+    assert_eq!(
+        unresolvable,
+        [
+            ("fixtures/cases/1/output.js", "components"),
+            ("other/src/page.ts", "@x/Link"),
+            ("site/src/page.ts", "@x/Lonk"),
+            ("solution/lib/main.ts", "virtual:app-env"),
+            ("untyped/src/main.ts", "virtual:pwa-register"),
+        ]
+    );
+    let graph = run(&["graph", "-f", "json", "--externals"]);
+    let mut ambient: Vec<(&str, &str, &str)> = vec![];
+    for m in graph["modules"].as_array().unwrap() {
+        for d in m["dependencies"].as_array().unwrap() {
+            if d["types"].as_array().unwrap().iter().any(|t| t == "ambient") {
+                ambient.push((m["id"].as_str().unwrap(), d["specifier"].as_str().unwrap(), d["module"].as_str().unwrap()));
+            }
+        }
+    }
+    ambient.sort();
+    assert_eq!(
+        ambient,
+        [
+            // `files` names index.ts, whose `/// <reference types="./modules" />` loads it.
+            ("fixtures/cases/1/input.js", "components", "fixtures/modules.d.ts"),
+            // `typeRoots`: each package folder in it.
+            ("roots/src/main.ts", "host-api", "roots/typings/host/index.d.ts"),
+            // config.ts imports @x/plugin, whose types file references @x/aliases.
+            ("site/src/page.ts", "@x/Link", "packages/aliases/src/index.d.ts"),
+            // `include` is `${configDir}/src` in a base; tsconfig.json is a solution file.
+            ("solid/src/server.ts", "virtual:solid-handler", "solid/src/virtual.d.ts"),
+            // The project a solution tsconfig references, in another directory.
+            ("solution/app/main.ts", "virtual:app-env", "solution/app/env.d.ts"),
+            // `compilerOptions.types`: a workspace package and an installed one.
+            ("typed/src/main.ts", "@x/Link", "packages/aliases/src/index.d.ts"),
+            ("typed/src/main.ts", "virtual:pwa-register", "pwa-plugin"),
+        ]
+    );
+}

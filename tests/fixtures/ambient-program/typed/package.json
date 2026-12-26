@@ -1,0 +1,1 @@
+{ "name": "typed", "private": true, "devDependencies": { "pwa-plugin": "1.0.0", "@x/aliases": "1.0.0" } }

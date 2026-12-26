@@ -1,0 +1,1 @@
+{ "compilerOptions": { "types": ["pwa-plugin/client", "@x/aliases"] }, "include": ["src"] }

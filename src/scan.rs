@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::SystemTime;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -25,7 +25,7 @@ use serde::Serialize;
 
 use crate::aliases::{Aliases, Rewrite};
 use crate::config::Options;
-use crate::tsconfig_fallback::{Fallback, Roots};
+use crate::tsconfig_fallback::{Extras, Fallback, Roots};
 use crate::sfc;
 
 pub const SOURCE_EXTS: &[&str] =
@@ -411,8 +411,6 @@ pub struct Session {
     /// Position of each file, by path; built on the first `update` (one-shot
     /// commands never need it).
     index: HashMap<PathBuf, usize>,
-    /// The modules declared by `declare module "name"`, as last applied.
-    ambient: Ambient,
     pub work: Work,
 }
 
@@ -453,7 +451,6 @@ impl Session {
             resolver,
             files,
             index: HashMap::new(),
-            ambient: Ambient::default(),
             work: Work::default(),
         };
         s.apply_ambient(None);
@@ -502,20 +499,34 @@ impl Session {
     }
 
     /// Resolves imports that nothing else resolved through the project's
-    /// `declare module` declarations. `fresh` are the files just resolved
-    /// again; when the declarations themselves changed (or `fresh` is
-    /// `None`) every file is gone through, and the result says so.
+    /// `declare module` declarations, and puts back the ones resolved
+    /// through a declaration that is gone or out of view. `fresh` are the
+    /// files just resolved again; the result says whether an import of any
+    /// other file changed (a declaration came or went, or a file that brings
+    /// one into a program did).
     fn apply_ambient(&mut self, fresh: Option<&[usize]>) -> bool {
         let ambient = Ambient::collect(&self.files, &self.resolver);
-        let changed = ambient != self.ambient;
-        self.ambient = ambient;
-        let a = &self.ambient;
+        let reached = Reached::new(&self.files);
         let r = &self.resolver;
-        match fresh {
-            Some(fresh) if !changed => fresh.iter().for_each(|&i| a.apply(r, &mut self.files[i])),
-            _ => self.files.par_iter_mut().for_each(|f| a.apply(r, f)),
+        // Read first: what a program holds follows from every file's imports.
+        let answers: Vec<(usize, Answers)> = self
+            .files
+            .par_iter()
+            .enumerate()
+            .filter_map(|(i, f)| {
+                let a = ambient.answers(r, &reached, f);
+                (!a.is_empty()).then_some((i, a))
+            })
+            .collect();
+        let elsewhere = answers.iter().any(|(i, _)| fresh.is_none_or(|fresh| !fresh.contains(i)));
+        for (i, answers) in answers {
+            for (j, target) in answers {
+                let imp = &mut self.files[i].imports[j];
+                imp.flags.ambient = target.is_some();
+                imp.target = target.unwrap_or(Target::Unresolved);
+            }
         }
-        changed
+        elsewhere
     }
 
     /// Brings the scan up to date after the given paths changed. Config
@@ -826,8 +837,29 @@ struct Resolvers {
     /// Declaration files of installed packages that the project references,
     /// by path: the modules each declares and the files it references.
     declarations: Mutex<HashMap<PathBuf, Arc<Declarations>>>,
-    /// The TypeScript programs of the tsconfigs in a directory.
-    programs: Mutex<HashMap<PathBuf, Arc<Vec<Roots>>>>,
+    /// The TypeScript programs to look for a file in at a directory.
+    programs: Mutex<HashMap<PathBuf, Arc<Vec<Arc<TsProgram>>>>>,
+}
+
+/// A tsconfig as the TypeScript program it describes.
+struct TsProgram {
+    tsconfig: PathBuf,
+    /// The files it names.
+    roots: Roots,
+    /// Its `types`, `typeRoots` and `references`.
+    extras: Extras,
+    /// What `types` and `typeRoots` bring in, once looked up.
+    types: OnceLock<Types>,
+}
+
+/// What a program's `compilerOptions.types` and `typeRoots` bring into it.
+#[derive(Default)]
+struct Types {
+    /// Files of the project: of a workspace package, or in a `typeRoots`
+    /// directory.
+    local: Vec<PathBuf>,
+    /// The modules that declaration files of installed packages declare.
+    declared: Ambient,
 }
 
 /// A tsconfig that loads but doesn't list a file under it.
@@ -937,35 +969,97 @@ impl Resolvers {
         crate::tsconfig_fallback::notes(&self.root, map.values().flatten().map(|f| &**f))
     }
 
-    /// Whether TypeScript has `b` in the program of `a`: of the tsconfigs
-    /// (any `tsconfig*.json`) in the nearest directory above `a` where one
-    /// names `a`, one names `b` too. A tsconfig further up doesn't count: a
-    /// base config that others extend names every file below it.
-    fn in_one_program(&self, a: &Path, b: &Path) -> bool {
-        if a == b {
-            return true;
+    /// The TypeScript programs to look for a file in at `dir`: the tsconfigs
+    /// (any `tsconfig*.json`) in it, and the projects they reference (a
+    /// solution tsconfig names no file itself).
+    fn programs_in(&self, dir: &Path) -> Arc<Vec<Arc<TsProgram>>> {
+        if let Some(programs) = self.programs.lock().unwrap().get(dir) {
+            return programs.clone();
         }
-        for dir in a.ancestors().skip(1).take_while(|d| d.starts_with(&self.root)) {
-            let cached = self.programs.lock().unwrap().get(dir).cloned();
-            let programs = cached.unwrap_or_else(|| {
-                let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .map(|e| e.path())
-                    .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("tsconfig") && n.ends_with(".json")))
-                    .collect();
-                found.sort();
-                let programs = Arc::new(found.iter().map(|p| Roots::load(p, &|_| None)).collect::<Vec<_>>());
-                self.programs.lock().unwrap().insert(dir.to_path_buf(), programs.clone());
-                programs
-            });
-            let mut with_a = programs.iter().filter(|p| p.contains(a)).peekable();
-            if with_a.peek().is_some() {
-                return with_a.any(|p| p.contains(b));
+        let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("tsconfig") && n.ends_with(".json")))
+            .collect();
+        found.sort();
+        let mut programs = vec![];
+        while programs.len() < found.len().min(64) {
+            let tsconfig = found[programs.len()].clone();
+            // A base config in a workspace package, as for `paths`.
+            let workspace = |name: &str| self.workspaces.linked(&tsconfig, name);
+            let (roots, extras) = (Roots::load(&tsconfig, &workspace), Extras::load(&tsconfig, &workspace));
+            for r in &extras.references {
+                if !found.contains(r) && r.is_file() {
+                    found.push(r.clone());
+                }
+            }
+            programs.push(Arc::new(TsProgram { tsconfig, roots, extras, types: OnceLock::new() }));
+        }
+        self.programs.lock().unwrap().entry(dir.to_path_buf()).or_insert(Arc::new(programs)).clone()
+    }
+
+    /// The programs TypeScript has `file` in as a file its tsconfig names:
+    /// those of the nearest directory above it where one does. A tsconfig
+    /// further up doesn't count: a base config that others extend names
+    /// every file below it.
+    fn programs_of(&self, file: &Path) -> Vec<Arc<TsProgram>> {
+        for dir in file.ancestors().skip(1).take_while(|d| d.starts_with(&self.root)) {
+            let with: Vec<Arc<TsProgram>> = self.programs_in(dir).iter().filter(|p| p.roots.contains(file)).cloned().collect();
+            if !with.is_empty() {
+                return with;
             }
         }
-        false
+        vec![]
+    }
+
+    /// What the program's `compilerOptions.types` bring into it, each name
+    /// looked up as TypeScript does (a `typeRoots` directory, `@types`, then
+    /// the package itself, which can be a workspace package that isn't
+    /// installed); without `types`, every package folder in its `typeRoots`.
+    /// The packages TypeScript adds by itself from `node_modules/@types`
+    /// aren't looked at.
+    fn types_of<'p>(&self, program: &'p TsProgram) -> &'p Types {
+        program.types.get_or_init(|| {
+            let (mut types, mut seen) = (Types::default(), vec![]);
+            let from = &program.tsconfig;
+            let mut entry = |spec: &str| match resolve(self, from, spec, None) {
+                Some(Target::Local(p)) => {
+                    types.local.push(p);
+                    true
+                }
+                Some(Target::Npm(_)) => {
+                    let before = seen.len();
+                    types.declared.add_package_file(self, from, from, spec, &mut seen);
+                    seen.len() > before
+                }
+                _ => false,
+            };
+            let roots = program.extras.type_roots.as_deref().unwrap_or_default();
+            match &program.extras.types {
+                Some(names) => {
+                    for name in names {
+                        let at_types = match name.strip_prefix('@') {
+                            Some(scoped) => format!("@types/{}", scoped.replacen('/', "__", 1)),
+                            None => format!("@types/{name}"),
+                        };
+                        let in_roots = roots.iter().map(|r| source_request(&r.join(name), ""));
+                        let _ = in_roots.chain([at_types, name.clone()]).any(|spec| entry(&spec));
+                    }
+                }
+                None => {
+                    let folders = roots.iter().flat_map(|r| std::fs::read_dir(r).into_iter().flatten().flatten());
+                    let mut folders: Vec<PathBuf> = folders.map(|e| e.path()).filter(|p| p.is_dir()).take(256).collect();
+                    folders.sort();
+                    for folder in folders {
+                        entry(&source_request(&folder, ""));
+                    }
+                }
+            }
+            types.declared.sort();
+            types
+        })
     }
 
     fn resolve_file(&self, from: &Path, spec: &str) -> Result<Resolution, ResolveError> {
@@ -1466,10 +1560,11 @@ struct Declarations {
 /// resolves an import to when nothing else does. A declaration counts when
 /// it's in a scanned file, or in a declaration file of an installed package
 /// that a scanned file reaches through `/// <reference types|path>`
-/// directives, and when TypeScript would have that scanned file in the
-/// importing file's program: the tsconfig that names the importing file in
-/// its `files` and `include` names that file too.
-#[derive(Default, PartialEq)]
+/// directives, and when TypeScript has that scanned file in the importing
+/// file's program: a tsconfig that names the importing file in its `files`
+/// and `include` names that file too, or reaches it from the files it names
+/// (`Reached`). A program's `compilerOptions.types` add their own (`Types`).
+#[derive(Default)]
 struct Ambient {
     exact: HashMap<Arc<str>, Vec<Declared>>,
     /// `prefix*suffix` declarations with a prefix (`virtual:*`), longest
@@ -1479,9 +1574,12 @@ struct Ambient {
     patterns: Vec<(Arc<str>, usize, Declared)>,
 }
 
+/// What a file's imports resolve to through declarations, by position:
+/// `None` puts an import back to unresolved.
+type Answers = Vec<(usize, Option<Target>)>;
+
 /// Where a module is declared: what an import of it resolves to, and the
 /// scanned file that declares it or references the package that does.
-#[derive(Clone, PartialEq)]
 struct Declared {
     target: Target,
     by: PathBuf,
@@ -1504,8 +1602,12 @@ impl Ambient {
                 a.add_package_file(resolver, &f.path, &f.path, &imp.specifier, &mut seen);
             }
         }
-        a.patterns.sort_by_key(|(_, star, _)| std::cmp::Reverse(*star));
+        a.sort();
         a
+    }
+
+    fn sort(&mut self) {
+        self.patterns.sort_by_key(|(_, star, _)| std::cmp::Reverse(*star));
     }
 
     fn add(&mut self, name: &Arc<str>, d: Declared) {
@@ -1551,33 +1653,122 @@ impl Ambient {
         }
     }
 
-    fn lookup(&self, resolver: &Resolvers, from: &Path, spec: &str) -> Option<&Target> {
+    /// The declarations of `spec`: exact names, then patterns.
+    fn of<'a>(&'a self, spec: &'a str) -> impl Iterator<Item = &'a Declared> {
         let exact = self.exact.get(spec).into_iter().flatten();
         let patterns = self
             .patterns
             .iter()
-            .filter(|(p, star, _)| spec.len() >= p.len() - 1 && spec.starts_with(&p[..*star]) && spec.ends_with(&p[star + 1..]))
+            .filter(move |(p, star, _)| spec.len() >= p.len() - 1 && spec.starts_with(&p[..*star]) && spec.ends_with(&p[star + 1..]))
             .map(|(_, _, d)| d);
-        exact.chain(patterns).find(|d| resolver.in_one_program(from, &d.by)).map(|d| &d.target)
+        exact.chain(patterns)
     }
 
-    /// Resolves the imports of `f` that nothing else resolved, and puts
-    /// back the ones resolved through a declaration that is gone.
-    fn apply(&self, resolver: &Resolvers, f: &mut ScannedFile) {
-        for imp in &mut f.imports {
-            if imp.flags.ambient {
-                imp.flags.ambient = false;
-                imp.target = Target::Unresolved;
-            }
+    /// What `spec` in `from`, a file of `programs`, resolves to: the first
+    /// declaration in a file that one of the programs names, else the first
+    /// in a file that one reaches, else one that a program's `types` bring
+    /// in. TypeScript merges the declarations of one name; a named file
+    /// comes first so that what a program reaches is only worked out when
+    /// the answer hangs on it.
+    fn lookup(&self, resolver: &Resolvers, reached: &Reached, programs: &[Arc<TsProgram>], from: &Path, spec: &str) -> Option<Target> {
+        let named = |d: &&Declared| d.by == from || programs.iter().any(|p| p.roots.contains(&d.by));
+        let found = self.of(spec).find(named);
+        let found = found.or_else(|| self.of(spec).find(|d| programs.iter().any(|p| reached.by(resolver, p, &d.by))));
+        let found = found.or_else(|| programs.iter().find_map(|p| resolver.types_of(p).declared.of(spec).next()));
+        found.map(|d| d.target.clone())
+    }
+
+    /// The imports of `f`, by position, that the declarations answer
+    /// otherwise than `f` has them: the ones nothing else resolved, and the
+    /// ones resolved through a declaration that is gone or out of view.
+    fn answers(&self, resolver: &Resolvers, reached: &Reached, f: &ScannedFile) -> Answers {
+        let mut answers = vec![];
+        let mut programs = None;
+        for (j, imp) in f.imports.iter().enumerate() {
             // A relative or absolute specifier names a file, which is there or isn't.
-            if imp.target == Target::Unresolved
-                && is_bare(&imp.specifier)
-                && let Some(t) = self.lookup(resolver, &f.path, &imp.specifier)
-            {
-                imp.target = t.clone();
-                imp.flags.ambient = true;
+            if !imp.flags.ambient && (imp.target != Target::Unresolved || !is_bare(&imp.specifier)) {
+                continue;
+            }
+            let programs = programs.get_or_insert_with(|| resolver.programs_of(&f.path));
+            let found = if programs.is_empty() { None } else { self.lookup(resolver, reached, programs, &f.path, &imp.specifier) };
+            if found.is_some() != imp.flags.ambient || found.as_ref().is_some_and(|t| *t != imp.target) {
+                answers.push((j, found));
             }
         }
+        answers
+    }
+}
+
+/// The files each TypeScript program holds beyond the ones its tsconfig
+/// names: what those reach through imports and `/// <reference>` directives,
+/// as far as they are scanned files, starting also from the project's own
+/// files that `compilerOptions.types` and `typeRoots` name. Worked out for a
+/// program when a declaration outside its named files is asked about.
+struct Reached<'a> {
+    files: &'a [ScannedFile],
+    index: OnceLock<HashMap<&'a Path, usize>>,
+    /// By tsconfig: for each scanned file, whether the program has it.
+    programs: Mutex<HashMap<PathBuf, Arc<OnceLock<Vec<bool>>>>>,
+}
+
+fn is_javascript(p: &Path) -> bool {
+    p.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e, "js" | "jsx" | "mjs" | "cjs"))
+}
+
+impl<'a> Reached<'a> {
+    fn new(files: &'a [ScannedFile]) -> Self {
+        Reached { files, index: OnceLock::new(), programs: Mutex::default() }
+    }
+
+    fn position(&self, path: &Path) -> Option<usize> {
+        self.index.get_or_init(|| self.files.iter().enumerate().map(|(i, f)| (f.path.as_path(), i)).collect()).get(path).copied()
+    }
+
+    /// Whether `program` has the scanned file `path`.
+    fn by(&self, resolver: &Resolvers, program: &TsProgram, path: &Path) -> bool {
+        let Some(i) = self.position(path) else { return false };
+        let cell = {
+            let mut programs = self.programs.lock().unwrap();
+            match programs.get(&program.tsconfig) {
+                Some(cell) => cell.clone(),
+                None => programs.entry(program.tsconfig.clone()).or_default().clone(),
+            }
+        };
+        cell.get_or_init(|| self.walk(resolver, program))[i]
+    }
+
+    fn walk(&self, resolver: &Resolvers, program: &TsProgram) -> Vec<bool> {
+        let mut inside = vec![false; self.files.len()];
+        // The files are in `Path` order: the ones under a directory are together.
+        let named = program.roots.under.iter().flat_map(|dir| {
+            let first = self.files.partition_point(|f| f.path.as_path() < dir.as_path());
+            let under = self.files[first..].iter().take_while(move |f| f.path.starts_with(dir));
+            under.enumerate().filter(|(_, f)| program.roots.contains(&f.path)).map(move |(i, _)| first + i)
+        });
+        let typed = resolver.types_of(program).local.iter().filter_map(|p| self.position(p));
+        let mut queue: Vec<usize> = named.chain(typed).collect();
+        queue.iter().for_each(|&i| inside[i] = true);
+        while let Some(i) = queue.pop() {
+            let f = &self.files[i];
+            let js = is_javascript(&f.path);
+            for imp in &f.imports {
+                let fl = imp.flags;
+                // TypeScript follows `require` in JavaScript only, and none
+                // of the other kinds; an ambient import adds no file.
+                if fl.ambient || fl.amd || fl.resource || fl.builtin_call || fl.exotic != 0 || (fl.require && !js) {
+                    continue;
+                }
+                if let Target::Local(p) = &imp.target
+                    && let Some(j) = self.position(p)
+                    && !inside[j]
+                    && (program.roots.allow_js || !is_javascript(p))
+                {
+                    inside[j] = true;
+                    queue.push(j);
+                }
+            }
+        }
+        inside
     }
 }
 

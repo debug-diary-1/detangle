@@ -333,16 +333,19 @@ pub fn notes<'a>(root: &Path, fallbacks: impl Iterator<Item = &'a Fallback>) -> 
 /// imports aren't known here.
 pub struct Roots {
     /// `allowJs` or `checkJs`: without one, JavaScript files aren't in it.
-    allow_js: bool,
+    pub allow_js: bool,
     files: Vec<String>,
     include: Option<globset::GlobSet>,
     exclude: Option<globset::GlobSet>,
+    /// The directories (or files) that `files` and `include` name before
+    /// any wildcard: every root file is under one.
+    pub under: Vec<PathBuf>,
 }
 
 /// `files`, `include` and `exclude`, as absolute patterns with forward
 /// slashes: each is the tsconfig's own, else that of the first base that
 /// sets it (`workspace` finds a base that isn't installed), and is relative
-/// to the tsconfig that sets it.
+/// to the tsconfig that sets it, or with `${configDir}` to the one loaded.
 #[derive(Default)]
 struct Lists {
     allow_js: Option<bool>,
@@ -368,10 +371,14 @@ fn absolute(dir: &Path, rel: &str) -> String {
     parts.join("/")
 }
 
-fn lists(path: &Path, depth: usize, workspace: Workspace) -> Lists {
+fn lists(path: &Path, config_dir: &Path, depth: usize, workspace: Workspace) -> Lists {
     let Some(json) = read(path) else { return Lists::default() };
     let dir = path.parent().unwrap_or(Path::new("."));
-    let own = |key: &str| json.get(key).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(|p| absolute(dir, p)).collect::<Vec<_>>());
+    let place = |p: &str| match p.strip_prefix(CONFIG_DIR) {
+        Some(rest) => absolute(config_dir, rest.trim_start_matches(['/', '\\'])),
+        None => absolute(dir, p),
+    };
+    let own = |key: &str| json.get(key).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(place).collect::<Vec<_>>());
     let co = json.get("compilerOptions");
     let flag = |key: &str| co.and_then(|c| c.get(key)).and_then(Value::as_bool);
     // `checkJs` implies `allowJs` unless that is set too.
@@ -382,7 +389,7 @@ fn lists(path: &Path, depth: usize, workspace: Workspace) -> Lists {
             if l.allow_js.is_some() && l.files.is_some() && l.include.is_some() && l.exclude.is_some() {
                 break;
             }
-            let inherited = lists(&base, depth + 1, workspace);
+            let inherited = lists(&base, config_dir, depth + 1, workspace);
             l.allow_js = l.allow_js.or(inherited.allow_js);
             l.files = l.files.or(inherited.files);
             l.include = l.include.or(inherited.include);
@@ -395,9 +402,11 @@ fn lists(path: &Path, depth: usize, workspace: Workspace) -> Lists {
 impl Roots {
     pub fn load(tsconfig: &Path, workspace: Workspace) -> Roots {
         let dir = tsconfig.parent().unwrap_or(Path::new("."));
-        let l = lists(tsconfig, 0, workspace);
+        let l = lists(tsconfig, dir, 0, workspace);
         // TypeScript: with neither `files` nor `include`, everything under the tsconfig.
         let include = l.include.or_else(|| l.files.is_none().then(|| vec![absolute(dir, "**/*")]));
+        let literal = |p: &String| PathBuf::from(p.split('/').take_while(|c| !c.contains(['*', '?', '[', ']', '{', '}', '\\'])).collect::<Vec<_>>().join("/"));
+        let under = l.files.iter().chain(&include).flatten().map(literal).collect();
         let set = |patterns: Option<Vec<String>>| {
             let mut b = globset::GlobSetBuilder::new();
             for p in patterns? {
@@ -410,7 +419,7 @@ impl Roots {
             }
             b.build().ok()
         };
-        Roots { allow_js: l.allow_js.unwrap_or(false), files: l.files.unwrap_or_default().iter().map(|f| f.replace("\\[", "[").replace("\\]", "]")).collect(), include: set(include), exclude: set(l.exclude) }
+        Roots { allow_js: l.allow_js.unwrap_or(false), files: l.files.unwrap_or_default().iter().map(|f| f.replace("\\[", "[").replace("\\]", "]")).collect(), include: set(include), exclude: set(l.exclude), under }
     }
 
     /// Whether `file` is one of the program's root files.
@@ -421,6 +430,57 @@ impl Roots {
         }
         self.files.contains(&f)
             || (self.include.as_ref().is_some_and(|g| g.is_match(&f)) && !self.exclude.as_ref().is_some_and(|g| g.is_match(&f)))
+    }
+}
+
+/// What a tsconfig puts in its program besides the files it names.
+#[derive(Default)]
+pub struct Extras {
+    /// `compilerOptions.types`: the tsconfig's own, else the first base's.
+    pub types: Option<Vec<String>>,
+    /// `compilerOptions.typeRoots`, absolute, likewise.
+    pub type_roots: Option<Vec<PathBuf>>,
+    /// The tsconfigs of its own `references` (never inherited).
+    pub references: Vec<PathBuf>,
+}
+
+impl Extras {
+    pub fn load(tsconfig: &Path, workspace: Workspace) -> Extras {
+        fn go(path: &Path, config_dir: &Path, depth: usize, workspace: Workspace, out: &mut Extras) {
+            let Some(json) = read(path) else { return };
+            let dir = path.parent().unwrap_or(Path::new("."));
+            let own = |key: &str| {
+                let list = json.get("compilerOptions")?.get(key)?.as_array()?;
+                Some(list.iter().filter_map(|t| t.as_str().map(String::from)).collect::<Vec<_>>())
+            };
+            out.types = out.types.take().or_else(|| own("types"));
+            out.type_roots = out.type_roots.take().or_else(|| {
+                let place = |r: String| match r.strip_prefix(CONFIG_DIR) {
+                    Some(rest) => config_dir.join(rest.trim_start_matches(['/', '\\'])),
+                    None => dir.join(r),
+                };
+                Some(own("typeRoots")?.into_iter().map(place).collect())
+            });
+            if depth == 0 {
+                let references = json.get("references").and_then(Value::as_array).into_iter().flatten();
+                out.references = references
+                    .filter_map(|r| r.get("path")?.as_str())
+                    .map(|p| PathBuf::from(absolute(dir, p).replace("\\[", "[").replace("\\]", "]")))
+                    .map(|p| if p.is_dir() { p.join("tsconfig.json") } else { p })
+                    .collect();
+            }
+            if depth < 8 {
+                for base in bases(&json, dir, workspace) {
+                    if out.types.is_some() && out.type_roots.is_some() {
+                        break;
+                    }
+                    go(&base, config_dir, depth + 1, workspace, out);
+                }
+            }
+        }
+        let mut out = Extras::default();
+        go(tsconfig, tsconfig.parent().unwrap_or(Path::new(".")), 0, workspace, &mut out);
+        out
     }
 }
 
