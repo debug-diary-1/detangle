@@ -14,6 +14,9 @@ to check that a resolver change does not make them worse.
   packages that are not installed are counted in their own column and are not errors of detangle.
   *Installed*: the project's own package manager has run with lifecycle scripts off, so nothing is built.
 - **False error.** An import detangle reports as `not-to-unresolvable` that the reference resolves.
+  `falseErrorsNode10IgnoresExports` counts, inside the false errors, those where the importing program's module
+  resolution is `node10`, the package has `exports`, and the reference took a file in the package that `exports` do
+  not lead to: detangle follows `exports` there by decision, so one run gives the figure with and without them.
 - **Different file.** Both resolve, to different files. Read these before accepting a change: the compiler
   often picks a package's type declarations where detangle picks the file that runs, which is right for a
   dependency graph; anything else is a bug.

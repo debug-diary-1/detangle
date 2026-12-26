@@ -164,9 +164,16 @@ const res = {
   falseErrors: [], disagreements: [], detangleOnly: [], trueErrors: [], bothUnresolvedNoProgram: [], declaredNotInstalled: [], notLinkedByInstall: [], unjudged: [], agreeSample: [], agreeRedirectSource: [],
 };
 const c = { importsTotal: edges.size, rawEdges, detangleUnresolvedEdges: unresEdges, checkNotToUnresolvable: checkUnres,
-  agree: 0, agreeAmbient: 0, agreeRedirectSource: 0, agreeLinkedPackage: 0, agreeDetangleDtsOracleSource: 0, agreeTsImporterNodeOracle: 0, detangleOnlyNoProgram: 0, disagree: 0, falseErrors: 0, detangleOnly: 0, trueErrors: 0, trueErrorsSideEffectOnly: 0, bothUnresolvedNoProgram: 0,
+  agree: 0, agreeAmbient: 0, agreeRedirectSource: 0, agreeLinkedPackage: 0, agreeDetangleDtsOracleSource: 0, agreeTsImporterNodeOracle: 0, detangleOnlyNoProgram: 0, disagree: 0, falseErrors: 0, falseErrorsNode10IgnoresExports: 0, detangleOnly: 0, trueErrors: 0, trueErrorsSideEffectOnly: 0, bothUnresolvedNoProgram: 0,
   declaredNotInstalled: 0, declaredNotInstalledDetUnresolved: 0, declaredNotInstalledButAmbient: 0, declaredNotLinked: 0, notLinkedByInstall: 0, unjudged: 0, unjudgedDetUnresolved: 0, oracleOnly: 0 };
 const bump = (o, k) => { o[k] = (o[k] || 0) + 1; };
+// A false error. Those where a node10 program took a file the package's `exports` do not lead to are counted a second
+// time, inside the false errors: detangle follows `exports` there by decision, and both readings come from one run.
+function falseError(item, e, o) {
+  c.falseErrors++; item.class = falseErrorClass(e, o); item.via = o.via; bump(res.falseErrorClasses, item.class);
+  if (o.node10IgnoresExports) { c.falseErrorsNode10IgnoresExports++; item.node10IgnoresExports = true; }
+  res.falseErrors.push(item);
+}
 const agreeAll = [];
 for (const [k, e] of edges) {
   let o = oracle.get(k);
@@ -230,10 +237,10 @@ for (const [k, e] of edges) {
     } else if (overlay) {
       c.notLinkedByInstall++; item.reason = 'workspace package not linked for this file by the package manager'; res.notLinkedByInstall.push(item);
     } else {
-      c.falseErrors++; item.class = falseErrorClass(e, o); item.via = o.via; bump(res.falseErrorClasses, item.class); res.falseErrors.push(item);
+      falseError(item, e, o);
     }
   } else if (e.det === 'unresolved' && oRes) {
-    c.falseErrors++; item.class = falseErrorClass(e, o); item.via = o.via; bump(res.falseErrorClasses, item.class); res.falseErrors.push(item);
+    falseError(item, e, o);
   } else if (e.det !== 'unresolved' && !oRes) {
     c.detangleOnly++; if (o.oracle !== 'ts') c.detangleOnlyNoProgram++; res.detangleOnly.push(item);
   } else {
@@ -253,4 +260,4 @@ if (unresEdges !== checkUnres) res.warning = `graph has ${unresEdges} unresolvab
 const outFile = path.join(resDir, `${project}.${tier}.${label}.json`);
 fs.writeFileSync(outFile, JSON.stringify(res, null, 1));
 const fe = Object.entries(res.falseErrorClasses).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${k}=${v}`).join(',') || '-';
-console.log(`${project} [${tier}, ${label}] imports=${c.importsTotal} agree=${c.agree}(+${c.agreeAmbient} ambient, +${c.agreeRedirectSource} redirect source) disagree=${c.disagree} FALSE_ERRORS=${c.falseErrors} {${fe}} detangle-only=${c.detangleOnly} true-errors=${c.trueErrors} both-unresolved-no-program=${c.bothUnresolvedNoProgram} declared-not-installed=${c.declaredNotInstalled} not-linked-by-install=${c.notLinkedByInstall} unjudged=${c.unjudged} (of which detangle-unresolved ${c.unjudgedDetUnresolved}) oracle-only=${c.oracleOnly} | check exit=${chk.code} not-to-unresolvable=${checkUnres}${res.warning ? ' WARNING ' + res.warning : ''} -> ${outFile}`);
+console.log(`${project} [${tier}, ${label}] imports=${c.importsTotal} agree=${c.agree}(+${c.agreeAmbient} ambient, +${c.agreeRedirectSource} redirect source) disagree=${c.disagree} FALSE_ERRORS=${c.falseErrors} (node10 ignoring exports ${c.falseErrorsNode10IgnoresExports}) {${fe}} detangle-only=${c.detangleOnly} true-errors=${c.trueErrors} both-unresolved-no-program=${c.bothUnresolvedNoProgram} declared-not-installed=${c.declaredNotInstalled} not-linked-by-install=${c.notLinkedByInstall} unjudged=${c.unjudged} (of which detangle-unresolved ${c.unjudgedDetUnresolved}) oracle-only=${c.oracleOnly} | check exit=${chk.code} not-to-unresolvable=${checkUnres}${res.warning ? ' WARNING ' + res.warning : ''} -> ${outFile}`);

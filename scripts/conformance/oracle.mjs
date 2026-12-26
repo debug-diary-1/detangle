@@ -3,6 +3,8 @@
 // What does TypeScript (as a full program per tsconfig), and failing that Node, say about every import specifier?
 // Output: JSON lines {file, specifier, oracle, status, target, tsconfig, kind, via, reason, ...}
 //   redirectSource: the import resolves to output of a referenced project, and the program reads this source file for it
+//   node10IgnoresExports: the program's module resolution is node10, the package has `exports`, and they do not lead to
+//     the file the program took
 //   oracle: ts | node | noconfig (TS bundler resolution with no tsconfig, for files in no program) | disk | none
 //   status: file | package | ambient | builtin | unresolved | unjudged
 import ts from 'typescript';
@@ -10,7 +12,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire, isBuiltin } from 'node:module';
 import {
-  parseArgs, guardHeldOut, listFiles, workspacePackages, pkgNameOf, specKind, SRC_RE,
+  parseArgs, guardHeldOut, listFiles, workspacePackages, pkgNameOf, specKind, SRC_RE, readJson,
   nearestPkgDir, declaredWhere, installedAbove,
 } from './lib.mjs';
 
@@ -56,6 +58,7 @@ function overlay(host) {
   return host;
 }
 
+const resolveHost = overlay({ ...ts.sys });
 const realCache = new Map();
 function real(p) {
   let r = realCache.get(p);
@@ -94,6 +97,31 @@ function redirectSource(program, fileName) {
   }
   const src = real(sf.fileName);
   return src.startsWith(root + '/') ? rel(src) : null;
+}
+// Does the package `spec` names, found above the file `resolved`, have `exports`?
+const exportsCache = new Map();
+function packageHasExports(resolved, spec) {
+  const pkg = pkgNameOf(spec);
+  for (let d = path.dirname(resolved); d.startsWith(root); d = path.dirname(d)) {
+    let v = exportsCache.get(d);
+    if (v === undefined) { const j = readJson(path.join(d, 'package.json')); v = j ? { name: j.name, exports: j.exports != null } : null; exportsCache.set(d, v); }
+    if (v && v.name === pkg) return v.exports;
+    if (d === root) break;
+  }
+  return false;
+}
+// A node10 program does not read `exports`. True when the file it took for `spec` is one the package's `exports` do not
+// lead to: the same import resolved with the program's options under a resolution that reads `exports`, as an
+// `import` and as a `require`, comes to another file or to none.
+function ignoresExports(spec, containingFile, options, resolved) {
+  if (!packageHasExports(resolved, spec)) return false;
+  const alt = { ...options, moduleResolution: ts.ModuleResolutionKind.Bundler };
+  for (const mode of [ts.ModuleKind.ESNext, ts.ModuleKind.CommonJS]) {
+    let rm;
+    try { rm = ts.resolveModuleName(spec, containingFile, alt, resolveHost, undefined, undefined, mode).resolvedModule; } catch { rm = undefined; }
+    if (rm && real(mapPath(rm.resolvedFileName)) === resolved) return false;
+  }
+  return true;
 }
 function pathsMatch(options, spec) {
   for (const k of Object.keys(options.paths || {})) {
@@ -170,6 +198,8 @@ for (let qi = 0; qi < queue.length; qi++) {
   nPrograms++;
   const options = program.getCompilerOptions();
   const hasReferences = (program.getResolvedProjectReferences() || []).length > 0;
+  // the resolution in effect: unset, it follows `module`
+  const resolution = ts.ModuleResolutionKind[ts.getEmitModuleResolutionKind(options)];
   let nSpec = 0, nFiles = 0;
   for (const sf of program.getSourceFiles()) {
     const fn = real(sf.fileName);
@@ -196,6 +226,7 @@ for (let qi = 0; qi < queue.length; qi++) {
         row.via = row.kind === 'relative' ? 'relative' : pm && row.status === 'file' ? 'paths' : row.status === 'package' ? 'node_modules'
           : ws.byName.has(pkgNameOf(spec)) ? 'workspace' : options.baseUrl ? 'baseUrl' : 'other';
         if (row.status === 'file' && hasReferences) { const src = redirectSource(program, rm.resolvedFileName); if (src) row.redirectSource = src; }
+        if (row.status === 'file' && resolution === 'Node10' && row.kind === 'bare' && !pm && !row.redirectSource && ignoresExports(spec, sf.fileName, options, real(mapPath(rm.resolvedFileName)))) row.node10IgnoresExports = true;
       } else {
         let sym;
         try { checker = checker || program.getTypeChecker(); sym = checker.getSymbolAtLocation(node); } catch { sym = undefined; }
@@ -210,7 +241,7 @@ for (let qi = 0; qi < queue.length; qi++) {
       offer(row);
     }
   }
-  configInfo.push({ tsconfig: cfgRel, files: nFiles, specifiers: nSpec, ms: Date.now() - tp, errors: cfgErrors });
+  configInfo.push({ tsconfig: cfgRel, resolution, files: nFiles, specifiers: nSpec, ms: Date.now() - tp, errors: cfgErrors });
   if (dirty) log(`config errors in ${cfgRel}: ${cfgErrors.slice(0, 2).join(' | ')}`);
   program = null; checker = null;
   if (sfCache.size > 60000) sfCache.clear();
@@ -220,7 +251,7 @@ log(`${nPrograms} programs, ${skipped.length} tsconfigs skipped, ${inProgram.siz
 
 // ---- 2. files in no program: Node's resolution, then TS bundler resolution with no tsconfig ---------------------------
 const noCfgOptions = { moduleResolution: ts.ModuleResolutionKind.Bundler, module: ts.ModuleKind.ESNext, allowJs: true, resolveJsonModule: true, customConditions: ['import', 'node'] };
-const noCfgHost = overlay({ ...ts.sys });
+const noCfgHost = resolveHost;
 const noCfgCache = ts.createModuleResolutionCache(root, x => x, noCfgOptions);
 let nFallbackFiles = 0, nRequireRows = 0;
 for (const f of files) {
