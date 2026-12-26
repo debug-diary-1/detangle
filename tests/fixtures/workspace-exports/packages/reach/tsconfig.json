@@ -1,0 +1,5 @@
+{
+  "compilerOptions": { "module": "node16", "moduleResolution": "node16", "rootDir": "src", "outDir": "dist" },
+  "include": ["src"],
+  "references": [{ "path": "../mid" }, { "path": "../deep" }, { "path": "../leaf" }, { "path": "../core" }]
+}

@@ -3133,6 +3133,46 @@ fn paths_targets_follow_a_workspace_link_before_an_install() {
     assert_eq!(unresolvable(fixture), expected);
 }
 
+/// TypeScript takes the source of a referenced project's unbuilt output in
+/// every file a program with `references` holds: the ones its tsconfig
+/// names and the ones those import, whatever tsconfig is nearest to them.
+/// `reach` references `mid`, `deep`, `leaf` and `core`; `mid` and `deep`
+/// reference nothing. So `mid`'s import of `@x/deep` is the source because
+/// `reach` imports `mid`, and `deep`'s import of `@x/leaf` because `mid`'s
+/// resolved. A file `reach` doesn't come to, and a package it doesn't
+/// reference, stay unresolvable. The same on a fresh clone and once the
+/// packages are linked.
+#[test]
+fn a_program_takes_its_references_to_every_file_it_reaches() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/workspace-exports");
+    const FILES: [&str; 5] = ["packages/reach/src/r.ts", "packages/mid/src/index.ts", "packages/mid/src/inner.ts", "packages/mid/src/alone.ts", "packages/deep/src/index.ts"];
+    let targets = |dir: &std::path::Path| FILES.map(|f| targets_of(dir, f));
+    let want = [
+        resolved(&[("@x/mid", "packages/mid/src/index.ts")]),
+        // The entries are those of the file's own tsconfig: `mid` is an ES
+        // module under `bundler`, and the `import` entry of `by-kind` is no
+        // output of `core`'s project.
+        resolved(&[("@x/deep", "packages/deep/src/index.ts"), ("@x/core/by-kind", "unresolvable"), ("./inner", "packages/mid/src/inner.ts")]),
+        resolved(&[("@x/leaf", "packages/leaf/src/index.ts")]),
+        resolved(&[("@x/deep", "unresolvable")]),
+        resolved(&[("@x/leaf", "packages/leaf/src/index.ts"), ("@x/typed", "unresolvable")]),
+    ];
+    assert_eq!(targets(&fixture), want);
+    #[cfg(unix)]
+    {
+        let dir = std::env::temp_dir().join(format!("detangle-workspace-reach-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        copy_dir(&fixture, &dir);
+        std::fs::create_dir_all(dir.join("node_modules/@x")).unwrap();
+        for name in ["core", "typed", "mid", "deep", "leaf"] {
+            std::os::unix::fs::symlink(format!("../../packages/{name}"), dir.join("node_modules/@x").join(name)).unwrap();
+        }
+        let linked = targets(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(linked, want);
+    }
+}
+
 /// A workspace package with `exports` resolves through them and nothing
 /// else, as it does for Node and the compiler: a subpath it doesn't export
 /// and an entry that isn't built are unresolvable, also where a file of that
@@ -3231,6 +3271,6 @@ fn a_workspace_package_with_exports_resolves_only_through_them() {
     // package doesn't have.
     let out = Command::new(env!("CARGO_BIN_EXE_detangle")).args(["check", "-f", "json"]).current_dir(&fixture).output().unwrap();
     let err = String::from_utf8(out.stderr).unwrap();
-    let note = "note: 12 imports point at build output that isn't there (packages/core/dist/, packages/typed/dist/): build the project and run again\n";
+    let note = "note: 15 imports point at build output that isn't there (packages/core/dist/, packages/deep/dist/, packages/typed/dist/, packages/typed/types/): build the project and run again\n";
     assert!(err.contains(note), "{err}");
 }

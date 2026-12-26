@@ -420,6 +420,8 @@ pub struct Session {
     /// The imports that `apply_conditions` resolved last, by file and by
     /// position in the file.
     conditioned: Vec<(usize, Vec<(usize, Target)>)>,
+    /// The imports that `apply_references` resolved last, likewise.
+    redirected: Vec<(usize, Vec<(usize, Target)>)>,
     pub work: Work,
 }
 
@@ -463,6 +465,7 @@ impl Session {
             tsconfigs: sorted(tsconfigs.into_inner().unwrap()),
             index: HashMap::new(),
             conditioned: vec![],
+            redirected: vec![],
             work: Work::default(),
         };
         s.apply_programs(None);
@@ -519,17 +522,24 @@ impl Session {
     fn apply_programs(&mut self, fresh: Option<&[usize]>) -> bool {
         // The conditions come after the `paths`, as in TypeScript: what
         // they resolved last time is put back first, for the `paths` to try.
-        let before = self.take_conditioned(fresh);
+        let redirected = std::mem::take(&mut self.redirected);
+        let (before, redirected) = (self.take_conditioned(fresh), self.put_back(fresh, redirected));
         let named = self.apply_paths(fresh);
         let conditioned = self.apply_conditions(fresh, before);
-        self.apply_ambient(fresh) || named || conditioned
+        let referenced = self.apply_references(fresh, redirected);
+        self.apply_ambient(fresh) || named || conditioned || referenced
     }
 
     /// Puts back the imports that `apply_conditions` resolved last, and
     /// gives them.
     fn take_conditioned(&mut self, fresh: Option<&[usize]>) -> Vec<(usize, Vec<(usize, Target)>)> {
-        let is_fresh = |i: usize| fresh.is_none_or(|fresh| fresh.contains(&i));
         let before = std::mem::take(&mut self.conditioned);
+        self.put_back(fresh, before)
+    }
+
+    /// Makes the imports of `before` unresolved again, and gives them back.
+    fn put_back(&mut self, fresh: Option<&[usize]>, before: Vec<(usize, Vec<(usize, Target)>)>) -> Vec<(usize, Vec<(usize, Target)>)> {
+        let is_fresh = |i: usize| fresh.is_none_or(|fresh| fresh.contains(&i));
         // A file resolved again has them unresolved already.
         for (i, answers) in before.iter().filter(|(i, _)| !is_fresh(*i)) {
             for (j, _) in answers {
@@ -567,6 +577,70 @@ impl Session {
         }
         let elsewhere = |list: &[(usize, Vec<(usize, Target)>)]| list.iter().filter(|(i, _)| !is_fresh(*i)).cloned().collect::<Vec<_>>();
         elsewhere(&before) != elsewhere(&self.conditioned)
+    }
+
+    /// Resolves the imports of workspace packages that failed because the
+    /// `exports` entry is unbuilt output of a project that a program
+    /// holding the file lists under `references`: to the source file, as
+    /// TypeScript does (`redirected`). A program holds the files its
+    /// tsconfig names and the files those import, so what one import
+    /// resolves to here can bring a file into a program: it goes round
+    /// until nothing more resolves. `before` are the ones resolved so last
+    /// time, put back already.
+    fn apply_references(&mut self, fresh: Option<&[usize]>, before: Vec<(usize, Vec<(usize, Target)>)>) -> bool {
+        let is_fresh = |i: usize| fresh.is_none_or(|fresh| fresh.contains(&i));
+        let r = &self.resolver;
+        let programs = if r.manual_tsconfig.is_none() { r.redirecting(&self.tsconfigs) } else { vec![] };
+        if !programs.is_empty() {
+            let redirects = Redirects { programs: &programs, into: Mutex::default(), targets: Mutex::default() };
+            let pending = |(i, f): (usize, &ScannedFile)| Some((i, redirectable(r, f))).filter(|(_, imports)| !imports.is_empty());
+            let mut pending: Vec<(usize, Vec<(usize, PathBuf)>)> = self.files.par_iter().enumerate().filter_map(pending).collect();
+            // What each program holds, kept from one round to the next
+            // while nothing it holds came to import a file it doesn't.
+            let mut held = HashMap::new();
+            while !pending.is_empty() {
+                // Read first: what a program holds follows from every file's imports.
+                let reached = Reached { programs: Mutex::new(held), ..Reached::new(&self.files) };
+                reached.link();
+                // The programs that could take one of the imports somewhere.
+                let packages: HashSet<&Path> = pending.iter().flat_map(|(_, imports)| imports).map(|(_, package)| package.as_path()).collect();
+                let wanted: HashSet<usize> = packages.iter().flat_map(|package| redirects.writing(r, package).to_vec()).collect();
+                let inside: Vec<_> = programs.par_iter().enumerate().map(|(at, program)| wanted.contains(&at).then(|| reached.held(r, program))).collect();
+                let holds = |at: usize, i: usize| inside[at].as_ref().and_then(|inside| inside.get()).is_some_and(|inside| inside[i]);
+                let found: Vec<(usize, Vec<(usize, Target)>)> = pending
+                    .par_iter()
+                    .filter_map(|(i, imports)| Some((*i, redirected(r, &redirects, &self.files[*i], imports, |at| holds(at, *i)))).filter(|(_, answers)| !answers.is_empty()))
+                    .collect();
+                let local = |target: &Target| if let Target::Local(path) = target { reached.position(path) } else { None };
+                let edges: Vec<(usize, usize)> = found.iter().flat_map(|(i, answers)| answers.iter().filter_map(|(_, target)| Some((*i, local(target)?)))).collect();
+                drop(inside);
+                held = reached.programs.into_inner().unwrap();
+                let walked = held.len();
+                held.retain(|_, inside| inside.get().is_some_and(|inside| !edges.iter().any(|&(from, to)| inside[from] && !inside[to])));
+                // More resolves only where a program came to hold more.
+                let grew = held.len() < walked;
+                for (i, answers) in &found {
+                    for (j, target) in answers {
+                        let imp = &mut self.files[*i].imports[*j];
+                        (imp.target, imp.flags.ambient) = (target.clone(), false);
+                    }
+                    if let Some((_, imports)) = pending.iter_mut().find(|(at, _)| at == i) {
+                        imports.retain(|(j, _)| !answers.iter().any(|(answered, _)| answered == j));
+                    }
+                }
+                pending.retain(|(_, imports)| !imports.is_empty());
+                self.redirected.extend(found);
+                if !grew {
+                    break;
+                }
+            }
+            // One list for a file, in order: to compare with the last time.
+            self.redirected.sort_by_key(|(i, _)| *i);
+            self.redirected.dedup_by(|later, first| later.0 == first.0 && { first.1.append(&mut later.1); true });
+            self.redirected.iter_mut().for_each(|(_, answers)| answers.sort_by_key(|(j, _)| *j));
+        }
+        let elsewhere = |list: &[(usize, Vec<(usize, Target)>)]| list.iter().filter(|(i, _)| !is_fresh(*i)).cloned().collect::<Vec<_>>();
+        elsewhere(&before) != elsewhere(&self.redirected)
     }
 
     /// Resolves imports that nothing else resolved through the project's
@@ -1178,6 +1252,30 @@ impl Resolvers {
     /// Where `program` writes its output, read once.
     fn emit_of<'p>(&self, program: &'p TsProgram) -> &'p Emit {
         program.emit.get_or_init(|| Emit::load(&program.tsconfig, &|name: &str| self.workspaces.linked(&program.tsconfig, name)))
+    }
+
+    /// Where a referenced project's declarations map to its sources: the
+    /// directory its sources are taken from (`rootDir`; with `composite` and
+    /// no `rootDir`, the tsconfig's own) and the one its declarations go to
+    /// (`declarationDir`, else `outDir`, else beside the sources). `None`
+    /// with neither `rootDir` nor `composite`: TypeScript then takes the
+    /// directory the project's files have in common, which isn't worked out.
+    fn output_of<'p>(&self, project: &'p TsProgram) -> Option<(&'p Path, &'p Path)> {
+        let emit = self.emit_of(project);
+        let sources = match (&emit.root_dir, emit.composite) {
+            (Some(dir), _) => dir.as_path(),
+            (None, Some(true)) => project.tsconfig.parent()?,
+            _ => return None,
+        };
+        Some((sources, emit.declaration_dir.as_deref().or(emit.out_dir.as_deref()).unwrap_or(sources)))
+    }
+
+    /// The programs of `tsconfigs` that take the source of a referenced
+    /// project: with `references`, and without
+    /// `disableSourceOfProjectReferenceRedirect`.
+    fn redirecting(&self, tsconfigs: &[PathBuf]) -> Vec<Arc<TsProgram>> {
+        let program = |tsconfig: &PathBuf| self.programs_in(tsconfig.parent()?).iter().find(|p| p.tsconfig == *tsconfig).cloned();
+        tsconfigs.iter().filter_map(program).filter(|p| !p.extras.references.is_empty() && self.emit_of(p).no_source_redirect != Some(true)).collect()
     }
 
     /// The projects that `program` lists under `references` and the ones
@@ -2150,34 +2248,125 @@ fn own_package(resolver: &Resolvers, from: &Path, pkg: &str, node_modules: &[Pat
 /// program whose module resolution doesn't read `exports` gets the entries
 /// the resolver's own conditions match.
 fn referenced_source(resolver: &Resolvers, spec: &str, flags: ImportFlags, es_module: bool, package: &Path, programs: &[Arc<TsProgram>]) -> Option<Target> {
+    programs.iter().find_map(|program| referenced_entry(resolver, spec, &referencing_conditions(resolver, program, flags, es_module), package, program))
+}
+
+/// The conditions `program` reads the `exports` of a package with, for an
+/// import of that kind in a CommonJS file or an ES module.
+fn referencing_conditions(resolver: &Resolvers, program: &TsProgram, flags: ImportFlags, es_module: bool) -> Vec<String> {
+    let variant = resolver.conditions_of(&program.tsconfig);
+    let conditions = &variant.as_ref().map_or(&resolver.main, |v| &v.main).options().condition_names;
+    let required = |node: bool| flags.require || (node && !es_module && !flags.dynamic);
+    let other = resolver.emit_of(program).node_exports().map(|node| if required(node) { "import" } else { "require" });
+    conditions.iter().filter(|c| Some(c.as_str()) != other).cloned().collect()
+}
+
+/// The source file behind the first `exports` entry of the package at
+/// `package` that `spec` names under `conditions` and that is unbuilt
+/// output of a project `program` references (`referenced_source`).
+fn referenced_entry(resolver: &Resolvers, spec: &str, conditions: &[String], package: &Path, program: &TsProgram) -> Option<Target> {
     let map = &*resolver.exports_of(package)?;
     let name = package_name(spec);
     let subpath = format!(".{}", &spec[name.len()..]);
-    for program in programs {
-        let variant = resolver.conditions_of(&program.tsconfig);
-        let conditions = &variant.as_ref().map_or(&resolver.main, |v| &v.main).options().condition_names;
-        let required = |node: bool| flags.require || (node && !es_module && !flags.dynamic);
-        let other = resolver.emit_of(program).node_exports().map(|node| if required(node) { "import" } else { "require" });
-        let conditions: Vec<String> = conditions.iter().filter(|c| Some(c.as_str()) != other).cloned().collect();
-        for entry in &entries_of(map, &subpath, &conditions) {
-            let Some(declaration) = declaration_of(&crate::workspaces::normalize(&package.join(entry))) else { continue };
-            for project in resolver.referenced(program) {
-                let emit = resolver.emit_of(project);
-                let sources = match (&emit.root_dir, emit.composite, project.tsconfig.parent()) {
-                    (Some(dir), _, _) => dir.as_path(),
-                    (None, Some(true), Some(dir)) => dir,
-                    _ => continue,
-                };
-                let output = emit.declaration_dir.as_deref().or(emit.out_dir.as_deref()).unwrap_or(sources);
-                let source = declaration.strip_prefix(output).ok().and_then(|rest| source_of(&sources.join(rest)));
-                if let Some(source) = source.filter(|source| project.roots.contains(source)) {
-                    // With preserve_symlinks the import would stay at the link: an npm package.
-                    return Some(if resolver.preserve_symlinks { Target::Npm(name.to_string()) } else { Target::Local(source) });
-                }
+    for entry in &entries_of(map, &subpath, conditions) {
+        let Some(declaration) = declaration_of(&crate::workspaces::normalize(&package.join(entry))) else { continue };
+        for project in resolver.referenced(program) {
+            let Some((sources, output)) = resolver.output_of(project) else { continue };
+            let source = declaration.strip_prefix(output).ok().and_then(|rest| source_of(&sources.join(rest)));
+            if let Some(source) = source.filter(|source| project.roots.contains(source)) {
+                // With preserve_symlinks the import would stay at the link: an npm package.
+                return Some(if resolver.preserve_symlinks { Target::Npm(name.to_string()) } else { Target::Local(source) });
             }
         }
     }
     None
+}
+
+/// What `redirected` needs of the project besides a file: the programs
+/// that take the source of a referenced project, and what was worked out
+/// for the files so far.
+struct Redirects<'a> {
+    programs: &'a [Arc<TsProgram>],
+    /// Package directory → the programs with a referenced project that
+    /// writes its declarations there, by position.
+    into: Mutex<HashMap<PathBuf, Arc<Vec<usize>>>>,
+    /// What a program takes an import to, by `RedirectKey`.
+    targets: Mutex<HashMap<RedirectKey, Option<Target>>>,
+}
+
+/// An import of a package of the project's own as one program reads it:
+/// the package's directory, the import, the conditions, and the program's
+/// position.
+type RedirectKey = (PathBuf, String, Vec<String>, usize);
+
+impl Redirects<'_> {
+    /// The programs that have a referenced project with output in `package`.
+    fn writing(&self, resolver: &Resolvers, package: &Path) -> Arc<Vec<usize>> {
+        if let Some(known) = self.into.lock().unwrap().get(package) {
+            return known.clone();
+        }
+        let writes = |project: &Arc<TsProgram>| resolver.output_of(project).is_some_and(|(_, output)| output.starts_with(package) || package.starts_with(output));
+        let found: Vec<usize> = (0..self.programs.len()).filter(|&at| resolver.referenced(&self.programs[at]).iter().any(writes)).collect();
+        self.into.lock().unwrap().entry(package.to_path_buf()).or_insert(Arc::new(found)).clone()
+    }
+
+    fn target(&self, resolver: &Resolvers, key: RedirectKey) -> Option<Target> {
+        if let Some(known) = self.targets.lock().unwrap().get(&key) {
+            return known.clone();
+        }
+        let found = referenced_entry(resolver, &key.1, &key.2, &key.0, &self.programs[key.3]);
+        self.targets.lock().unwrap().entry(key).or_insert(found).clone()
+    }
+}
+
+/// The imports of `f` that failed and name a package of the project's own
+/// with `exports`: each by position, with the package's directory. They are
+/// the ones a program's `references` can take to a source file.
+fn redirectable(resolver: &Resolvers, f: &ScannedFile) -> Vec<(usize, PathBuf)> {
+    let mut found = vec![];
+    let (js, Some(dir)) = (is_javascript(&f.path), f.path.parent()) else { return found };
+    let mut packages: Vec<(&str, Option<PathBuf>)> = vec![];
+    for (j, imp) in f.imports.iter().enumerate() {
+        let spec = &*imp.specifier;
+        if !failed(imp) || !is_bare(spec) || spec.starts_with('#') || !followed(imp.flags, js) || resolver.is_builtin(spec) || resolver.aliases.rewrite(spec).is_some() {
+            continue;
+        }
+        let pkg = package_name(spec);
+        let at = packages.iter().position(|(name, _)| *name == pkg).unwrap_or_else(|| {
+            let own = own_package(resolver, &f.path, pkg, &resolver.node_modules_from(dir)).filter(|package| resolver.exports_of(package).is_some());
+            packages.push((pkg, own));
+            packages.len() - 1
+        });
+        found.extend(packages[at].1.clone().map(|package| (j, package)));
+    }
+    found
+}
+
+/// The imports of `f` among `pending` (`redirectable`) that a program with
+/// `references` takes to the source of a referenced project's unbuilt
+/// output, where the program holds `f` (`holds`, by the program's
+/// position): its tsconfig names the file, or a file it holds imports it.
+/// TypeScript reads such a file with the options of the referenced project
+/// that names it, and maps the output through the references of the
+/// program: so the conditions are those of the file's own tsconfigs (the
+/// program's, for a file none names).
+fn redirected(resolver: &Resolvers, redirects: &Redirects, f: &ScannedFile, pending: &[(usize, PathBuf)], holds: impl Fn(usize) -> bool) -> Vec<(usize, Target)> {
+    let mut answers = vec![];
+    let mut own = None;
+    let mut es_module = None;
+    for (j, package) in pending {
+        let imp = &f.imports[*j];
+        let programs = redirects.writing(resolver, package);
+        let found = programs.iter().filter(|&&at| holds(at)).find_map(|&at| {
+            let own = own.get_or_insert_with(|| resolver.programs_of(&f.path));
+            let options = if own.is_empty() { std::slice::from_ref(&redirects.programs[at]) } else { &own[..] };
+            let node = options.iter().any(|p| resolver.emit_of(p).node_exports() == Some(true));
+            let es_module = node && *es_module.get_or_insert_with(|| is_es_module(&f.path));
+            options.iter().find_map(|p| redirects.target(resolver, (package.clone(), imp.specifier.to_string(), referencing_conditions(resolver, p, imp.flags, es_module), at)))
+        });
+        answers.extend(found.map(|target| (*j, target)));
+    }
+    answers
 }
 
 /// The files that a package.json `exports` or `imports` map names for
@@ -2817,6 +3006,8 @@ struct Reached<'a> {
     dirs: OnceLock<Vec<&'a Path>>,
     /// By tsconfig: for each scanned file, whether the program has it.
     programs: Mutex<HashMap<PathBuf, Arc<OnceLock<Vec<bool>>>>>,
+    /// For each scanned file, the scanned files its imports resolved to.
+    edges: OnceLock<Vec<Vec<u32>>>,
 }
 
 fn is_javascript(p: &Path) -> bool {
@@ -2829,7 +3020,7 @@ fn is_declaration(p: &Path) -> bool {
 
 impl<'a> Reached<'a> {
     fn new(files: &'a [ScannedFile]) -> Self {
-        Reached { files, index: OnceLock::new(), dirs: OnceLock::new(), programs: Mutex::default() }
+        Reached { files, index: OnceLock::new(), dirs: OnceLock::new(), programs: Mutex::default(), edges: OnceLock::new() }
     }
 
     fn dirs(&self) -> &[&'a Path] {
@@ -2851,6 +3042,11 @@ impl<'a> Reached<'a> {
     /// Whether `program` has the scanned file `path`.
     fn by(&self, resolver: &Resolvers, program: &TsProgram, path: &Path) -> bool {
         let Some(i) = self.position(path) else { return false };
+        self.held(resolver, program).get().is_some_and(|inside| inside[i])
+    }
+
+    /// For each scanned file, whether `program` has it: worked out once.
+    fn held(&self, resolver: &Resolvers, program: &TsProgram) -> Arc<OnceLock<Vec<bool>>> {
         let cell = {
             let mut programs = self.programs.lock().unwrap();
             match programs.get(&program.tsconfig) {
@@ -2858,7 +3054,27 @@ impl<'a> Reached<'a> {
                 None => programs.entry(program.tsconfig.clone()).or_default().clone(),
             }
         };
-        cell.get_or_init(|| self.walk(resolver, program))[i]
+        cell.get_or_init(|| self.walk(resolver, program));
+        cell
+    }
+
+    /// The scanned files that the imports of `f` resolved to, for those of
+    /// the kinds TypeScript reads: an import goes where it resolved for its
+    /// file, and an ambient one adds no file.
+    fn imported(&self, f: &ScannedFile) -> Vec<u32> {
+        let js = is_javascript(&f.path);
+        let local = |imp: &Import| match &imp.target {
+            Target::Local(p) if followed(imp.flags, js) && !imp.flags.ambient => self.position(p).map(|j| j as u32),
+            _ => None,
+        };
+        f.imports.iter().filter_map(local).collect()
+    }
+
+    /// Works out what every file imports on all threads at once, where
+    /// many programs are about to be walked: otherwise the first walk does.
+    fn link(&self) {
+        let edges = self.files.par_iter().map(|f| self.imported(f)).collect();
+        let _ = self.edges.set(edges);
     }
 
     fn walk(&self, resolver: &Resolvers, program: &TsProgram) -> Vec<bool> {
@@ -2869,9 +3085,19 @@ impl<'a> Reached<'a> {
             under.enumerate().filter(|(_, f)| program.roots.contains(&f.path)).map(move |(i, _)| first + i)
         });
         let typed = resolver.types_of(program, self).local.iter().filter_map(|p| self.position(p));
-        // An import goes where it resolved for its file; an ambient one adds no file.
-        let target = |imp: &'a Import| (!imp.flags.ambient).then_some(&imp.target);
-        held(self.files, |p| self.position(p), named.chain(typed), target, |_, p| program.roots.allow_js || !is_javascript(p))
+        let edges = self.edges.get_or_init(|| self.files.iter().map(|f| self.imported(f)).collect());
+        let mut inside = vec![false; self.files.len()];
+        let mut queue: Vec<usize> = named.chain(typed).filter(|&i| !std::mem::replace(&mut inside[i], true)).collect();
+        while let Some(i) = queue.pop() {
+            for &j in &edges[i] {
+                let j = j as usize;
+                if !inside[j] && (program.roots.allow_js || !is_javascript(&self.files[j].path)) {
+                    inside[j] = true;
+                    queue.push(j);
+                }
+            }
+        }
+        inside
     }
 }
 
