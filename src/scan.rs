@@ -551,7 +551,8 @@ impl Session {
 
     /// Resolves the failed imports of files that a TypeScript program has
     /// without its tsconfig naming them (a named file imports them) with
-    /// that tsconfig's `customConditions`. `before` are the ones resolved
+    /// that tsconfig's `customConditions`. A tsconfig of the file's own
+    /// that names it doesn't keep another program from having it so. `before` are the ones resolved
     /// so last time, put back already (`take_conditioned`): a file that no
     /// such program reaches any more keeps none.
     fn apply_conditions(&mut self, fresh: Option<&[usize]>, before: Vec<(usize, Vec<(usize, Target)>)>) -> bool {
@@ -1355,19 +1356,21 @@ impl Resolvers {
         vec![]
     }
 
-    /// The `customConditions` of the programs that have `file`, a file no
-    /// tsconfig names, because a file they name imports it: the tsconfigs
-    /// in each directory above it, nearest first. A JavaScript file is only
+    /// The `customConditions` of the programs that have `file` without
+    /// naming it, because a file they name imports it: the tsconfigs in
+    /// each directory above it, nearest first. Also when a tsconfig of its
+    /// own names the file: TypeScript resolves its imports in every program
+    /// that holds it, each with its own options. A JavaScript file is only
     /// in a program with `allowJs`.
     fn conditions_reaching(&self, reached: &Reached, file: &Path) -> Vec<Arc<Variant>> {
         let mut found: Vec<Arc<Variant>> = vec![];
         let Some(dir) = file.parent() else { return found };
         let above = self.conditions_above(dir);
-        if above.is_empty() || !self.programs_of(file).is_empty() {
+        if above.is_empty() {
             return found;
         }
         let js = is_javascript(file);
-        for (program, v) in above.iter().filter(|(p, _)| p.roots.allow_js || !js) {
+        for (program, v) in above.iter().filter(|(p, _)| (p.roots.allow_js || !js) && !p.roots.contains(file)) {
             if !found.iter().any(|f| Arc::ptr_eq(f, v)) && reached.by(self, program, file) {
                 found.push(v.clone());
             }

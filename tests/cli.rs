@@ -2944,14 +2944,19 @@ fn custom_conditions_apply_to_the_files_a_program_reaches() {
             of("apps/studio/lib/extra.ts"),
             // `include` is `src`, which with `allowJs` names the JavaScript file.
             of("apps/named/src/x.js"),
+            // A file that a tsconfig of its own names, without the condition,
+            // and that main.ts imports: the studio's program has it too.
+            of("apps/studio/starter/src/button.ts"),
             // Still reported, as the package's other entry is build output:
             // a script nothing in the program imports, and a JavaScript file
             // imported in a program without `allowJs`.
             of("apps/studio/scripts/build.js"),
             of("apps/plain/src/page.js"),
+            // Beside it, a file only its own tsconfig has.
+            of("apps/studio/starter/src/alone.ts"),
         ]
     };
-    let want = [source, source, source, source, "unresolvable", "unresolvable"].map(String::from);
+    let want = [source, source, source, source, source, "unresolvable", "unresolvable", "unresolvable"].map(String::from);
     assert_eq!(targets(&fixture), want);
     // The same with the links an install makes.
     #[cfg(unix)]
