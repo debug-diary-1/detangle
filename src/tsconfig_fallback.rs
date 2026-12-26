@@ -426,11 +426,95 @@ pub struct Roots {
     /// `allowJs` or `checkJs`: without one, JavaScript files aren't in it.
     pub allow_js: bool,
     files: Vec<String>,
-    include: Option<globset::GlobSet>,
-    exclude: Option<globset::GlobSet>,
+    include: Option<Patterns>,
+    exclude: Option<Patterns>,
     /// The directories (or files) that `files` and `include` name before
     /// any wildcard: every root file is under one.
     pub under: Vec<PathBuf>,
+}
+
+/// The patterns of an `include` or an `exclude`. Most are of a few plain
+/// shapes, which say what they match without a compiled matcher: a project
+/// has a tsconfig in most packages, each is asked about every file near it,
+/// and compiling its patterns costs more than reading it.
+struct Patterns {
+    plain: Vec<Plain>,
+    /// The patterns of any other shape, if there are any.
+    other: Option<globset::GlobSet>,
+}
+
+/// A pattern that is a path up to its one wildcard: what it matches, as the
+/// glob it is written as does (a `*` stays within a path segment).
+#[derive(Debug, PartialEq)]
+enum Plain {
+    /// No wildcard: that very path.
+    Path(String),
+    /// `dir/**/*end` (`deep`) or `dir/*end`, then `/**/*` (`below`) for
+    /// everything under the directories it names. `dir` has the `/`.
+    Wild { dir: String, deep: bool, end: String, below: bool },
+}
+
+impl Plain {
+    /// What a glob reads as other than itself.
+    const SPECIAL: [char; 8] = ['*', '?', '[', ']', '{', '}', ',', '\\'];
+
+    fn new(pattern: &str) -> Option<Plain> {
+        let Some(wildcard) = pattern.find(Self::SPECIAL) else { return Some(Plain::Path(pattern.to_string())) };
+        let slash = pattern[..wildcard].rfind('/')?;
+        let (dir, rest) = (&pattern[..slash + 1], &pattern[slash..]);
+        let (rest, deep) = match rest.strip_prefix("/**/*") {
+            Some(rest) => (rest, true),
+            None => (rest.strip_prefix("/*")?, false),
+        };
+        let (end, below) = match rest.strip_suffix("/**/*") {
+            Some(end) => (end, true),
+            None => (rest, false),
+        };
+        let literal = !end.contains(Self::SPECIAL) && !end.contains('/');
+        literal.then(|| Plain::Wild { dir: dir.to_string(), deep, end: end.to_string(), below })
+    }
+
+    fn is_match(&self, path: &str) -> bool {
+        match self {
+            Plain::Path(p) => p == path,
+            Plain::Wild { dir, deep, end, below } => {
+                let Some(rest) = path.strip_prefix(dir.as_str()) else { return false };
+                match (deep, below) {
+                    (true, false) => rest.ends_with(end.as_str()),
+                    (false, false) => !rest.contains('/') && rest.ends_with(end.as_str()),
+                    // Below a directory whose name ends so: at any depth,
+                    (true, true) => rest.match_indices('/').any(|(at, _)| rest[..at].ends_with(end.as_str())),
+                    // or right in `dir`.
+                    (false, true) => rest.split_once('/').is_some_and(|(first, _)| first.ends_with(end.as_str())),
+                }
+            }
+        }
+    }
+}
+
+impl Patterns {
+    /// `None` when the ones of another shape can't be compiled together.
+    fn new(patterns: impl Iterator<Item = String>) -> Option<Patterns> {
+        let (mut plain, mut other, mut others) = (vec![], globset::GlobSetBuilder::new(), false);
+        for p in patterns {
+            match Plain::new(&p) {
+                Some(p) => plain.push(p),
+                // One that isn't a glob at all matches nothing.
+                None => {
+                    if let Ok(g) = globset::GlobBuilder::new(&p).literal_separator(true).build() {
+                        other.add(g);
+                        others = true;
+                    }
+                }
+            }
+        }
+        let other = if others { Some(other.build().ok()?) } else { None };
+        Some(Patterns { plain, other })
+    }
+
+    fn is_match(&self, path: &str) -> bool {
+        self.plain.iter().any(|p| p.is_match(path)) || self.other.as_ref().is_some_and(|g| g.is_match(path))
+    }
 }
 
 /// `files`, `include` and `exclude`, as absolute patterns with forward
@@ -509,18 +593,12 @@ impl Roots {
         under.sort();
         under.dedup_by(|below, dir| below.starts_with(dir));
         let set = |patterns: Option<Vec<String>>| {
-            let mut b = globset::GlobSetBuilder::new();
-            for p in patterns? {
+            Patterns::new(patterns?.into_iter().flat_map(|p| {
                 // A pattern is a file, or a directory with everything below it.
                 let files_only = wildcards && p.rsplit('/').next().is_some_and(|last| last.contains(['*', '?']));
                 let below = (!files_only).then(|| format!("{}/**/*", p.trim_end_matches('/')));
-                for g in std::iter::once(p.clone()).chain(below) {
-                    if let Ok(g) = globset::GlobBuilder::new(&g).literal_separator(true).build() {
-                        b.add(g);
-                    }
-                }
-            }
-            b.build().ok()
+                std::iter::once(p).chain(below)
+            }))
         };
         Roots { allow_js: l.allow_js.unwrap_or(false), files: l.files.unwrap_or_default().iter().map(|f| f.replace("\\[", "[").replace("\\]", "]")).collect(), include: set(include), exclude: set(l.exclude), under }
     }
@@ -538,7 +616,7 @@ impl Roots {
             return false;
         }
         self.files.iter().any(|named| **named == *f)
-            || (self.include.as_ref().is_some_and(|g| g.is_match(&*f)) && !self.exclude.as_ref().is_some_and(|g| g.is_match(&*f)))
+            || (self.include.as_ref().is_some_and(|g| g.is_match(&f)) && !self.exclude.as_ref().is_some_and(|g| g.is_match(&f)))
     }
 
     /// Whether a file in `dir` can be one of the program's root files: one
@@ -1019,6 +1097,46 @@ mod tests {
         let roots = Roots { allow_js: false, files: vec![], include: None, exclude: None, under: vec![PathBuf::from("/p/src"), PathBuf::from("/p/main.ts")] };
         assert!(roots.may_hold(Path::new("/p/src")) && roots.may_hold(Path::new("/p/src/a/b")) && roots.may_hold(Path::new("/p")));
         assert!(!roots.may_hold(Path::new("/p/lib")) && !roots.may_hold(Path::new("/")) && !roots.may_hold(Path::new("/p/srcs")));
+    }
+
+    /// A pattern of a plain shape matches what the glob it is written as
+    /// matches, and the usual patterns of a tsconfig are all of one.
+    #[test]
+    fn a_plain_pattern_matches_as_its_glob_does() {
+        let patterns = [
+            "/p/src", "/p/src/", "/p/src/main.ts", "/p", "/", "", "/p/a,b", "/p/s.c", "/p/src/**/*", "/p/**/*", "/**/*", "/p/src/*", "/*", "/p/src/**/*.ts",
+            "/p/**/*.d.ts", "/p/src/*.ts", "/p/*.config.js", "/p/src/**/*.ts/**/*", "/p/src/*.ts/**/*", "/p/src/**/*/**/*", "/p/src/*/**/*", "/p/**/*.tsx",
+            "/p/src/**/*x", "/p/src/*x/**/*", "/p/**/*c/**/*", "/p/+(x)/**/*", "/p/**", "/p/**/", "/p/src/**", "/p/s*c", "/p/s?c/*.ts", "/p/**/src/*", "/p/*/src",
+            "/p/*/*.ts", "/p/**/*.{ts,tsx}", "/p/[[]id[]]/**/*", "/p/src/**/**/*", "/p/src/***", "/p/src/*.t*", "/p/src/**/*.ts/x", "/p/src/**/*a/b/**/*",
+            "/p/src\\x/*", "/p/src/*/", "/p/src/**/*/", "p/src/**/*", "src", "*", "**/*", "*.ts", "/p/src/**/*é", "/p/été/*",
+        ];
+        let paths = [
+            "/p", "/p/", "/p/src", "/p/src/", "/p/src/main.ts", "/p/src/main.tsx", "/p/src/a/b/main.ts", "/p/src/a.ts/b", "/p/src/a.ts/b/c.ts", "/p/src/.ts", "/p/src/x",
+            "/p/src/ax/b", "/p/src/a/bx/c", "/p/src//x", "/p/srcs/a.ts", "/p/a.config.js", "/p/a/b.config.js", "/p/env.d.ts", "/p/a/env.d.ts", "/p/a,b", "/p/sxc",
+            "/p/sxc/a.ts", "/p/a/src", "/p/a/src/b", "/p/a/b/src/c", "/p/[id]/x", "/p/+(x)/y", "/p/src/a/b", "/p/src/a/b/c", "/q/src/a.ts", "/", "", "/x", "/x/y",
+            "p/src/a", "src", "a.ts", "a/b.ts", "/p/src/caf\u{e9}", "/p/\u{e9}t\u{e9}/a", "/p/src/a\nb.ts", "/p/src\\x/a", "/p/src/main.ts/", "/p/src/a/",
+        ];
+        let mut plain = 0;
+        for pattern in patterns {
+            let glob = globset::GlobBuilder::new(pattern).literal_separator(true).build().map(|g| g.compile_matcher());
+            let Some(p) = Plain::new(pattern) else { continue };
+            plain += 1;
+            let glob = glob.unwrap_or_else(|e| panic!("{pattern}: {e}"));
+            for path in paths {
+                assert_eq!(p.is_match(path), glob.is_match(path), "{pattern} on {path}");
+            }
+        }
+        assert_eq!(plain, 29);
+        assert_eq!(Plain::new("/p/src/**/*.ts/**/*"), Some(Plain::Wild { dir: "/p/src/".into(), deep: true, end: ".ts".into(), below: true }));
+        assert_eq!(Plain::new("/p/*"), Some(Plain::Wild { dir: "/p/".into(), deep: false, end: "".into(), below: false }));
+        // In a set they are tried with the patterns of every other shape.
+        let set = |patterns: &[&str]| Patterns::new(patterns.iter().map(|p| p.to_string())).unwrap();
+        let usual = set(&["/p/src", "/p/src/**/*", "/p/**/*.ts", "/p/**/*.ts/**/*", "/p/types/*.d.ts", "/p/**/*", "/p/**/*/**/*"]);
+        assert!(usual.other.is_none() && usual.is_match("/p/a/b.ts") && !usual.is_match("/q/a.ts"));
+        let mixed = set(&["/p/src", "/p/{a,b}/*.ts", "/p/[unclosed"]);
+        assert!(mixed.other.is_some() && mixed.plain.len() == 1);
+        assert!(mixed.is_match("/p/src") && mixed.is_match("/p/a/x.ts") && !mixed.is_match("/p/c/x.ts") && !mixed.is_match("/p/src/x.ts"));
+        assert!(!set(&[]).is_match("/p/src"));
     }
 
     #[test]
