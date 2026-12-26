@@ -602,6 +602,19 @@ pub struct Project {
     /// `extends`; just `""` when unset.
     suffixes: Vec<String>,
     references: Vec<PathBuf>,
+    /// The tsconfigs it extends, at any depth.
+    extends: Vec<PathBuf>,
+}
+
+/// Every tsconfig that the one at `path` extends, at any depth.
+fn extended(path: &Path, depth: usize, workspace: Workspace, out: &mut Vec<PathBuf>) {
+    let Some(json) = read(path).filter(|_| depth < 8) else { return };
+    for base in bases(&json, path.parent().unwrap_or(Path::new(".")), workspace) {
+        if !out.contains(&base) {
+            out.push(base.clone());
+            extended(&base, depth + 1, workspace, out);
+        }
+    }
 }
 
 /// `compilerOptions.moduleSuffixes` of the tsconfig, else of the first base
@@ -644,6 +657,8 @@ impl Project {
             .filter(|p| p.is_file())
             .collect();
         let named = lists(tsconfig, tsconfig.parent().unwrap_or(Path::new(".")), 0, workspace);
+        let mut extends = vec![];
+        extended(tsconfig, 0, workspace, &mut extends);
         Project {
             tsconfig: tsconfig.to_path_buf(),
             roots: Roots::read(tsconfig, workspace, true),
@@ -651,6 +666,7 @@ impl Project {
             options: Fallback::unlisted(tsconfig, workspace),
             suffixes: module_suffixes(tsconfig, 0, workspace).unwrap_or_else(|| vec![String::new()]),
             references,
+            extends,
         }
     }
 
@@ -667,17 +683,32 @@ impl Project {
     /// Whether `file` is one of its root files: a TypeScript or JavaScript
     /// file that its `files`, `include` and `exclude` name.
     pub fn governs(&self, file: &Path) -> bool {
-        let source = file.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e, "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs"));
-        source && self.project && self.roots.contains(file)
+        self.names(file, false)
     }
 
-    /// The files it names among `files`, which are in `Path` order, by position.
-    pub fn named<'a>(&'a self, files: &'a [&'a Path]) -> impl Iterator<Item = usize> + 'a {
+    /// `governs`, also for a tsconfig that isn't a project by its name or
+    /// its contents when it is `alone`: no tsconfig extends it, so it is no
+    /// set of options for others, and TypeScript's default applies, which is
+    /// every file below it.
+    fn names(&self, file: &Path, alone: bool) -> bool {
+        let source = file.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e, "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs"));
+        source && (self.project || alone) && self.roots.contains(file)
+    }
+
+    /// The files it names among `files`, which are in `Path` order, by
+    /// position; with `alone`, also as a tsconfig that names none itself and
+    /// that no tsconfig extends.
+    pub fn named<'a>(&'a self, files: &'a [&'a Path], alone: bool) -> impl Iterator<Item = usize> + 'a {
         self.roots.under.iter().flat_map(move |dir| {
             let first = files.partition_point(|f| *f < dir.as_path());
             let under = files[first..].iter().take_while(move |f| f.starts_with(dir));
-            under.enumerate().filter(|(_, f)| self.governs(f)).map(move |(i, _)| first + i)
+            under.enumerate().filter(move |(_, f)| self.names(f, alone)).map(move |(i, _)| first + i)
         })
+    }
+
+    /// The tsconfigs it extends, at any depth.
+    pub fn extends(&self) -> &[PathBuf] {
+        &self.extends
     }
 
     /// Whether JavaScript files are in its program: `allowJs` or `checkJs`.

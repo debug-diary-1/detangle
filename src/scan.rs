@@ -2329,6 +2329,9 @@ struct Programs<'a> {
     files: &'a [ScannedFile],
     paths: Vec<&'a Path>,
     index: HashMap<&'a Path, usize>,
+    /// The tsconfigs that another extends: with neither `files` nor
+    /// `include` such a one is options for the others, and names no file.
+    extended: HashSet<PathBuf>,
 }
 
 /// The tsconfigs with one set of options.
@@ -2404,7 +2407,8 @@ impl<'a> Programs<'a> {
             }
         }
         let paths: Vec<&Path> = files.iter().map(|f| f.path.as_path()).collect();
-        let programs = Programs { files, index: paths.iter().enumerate().map(|(i, p)| (*p, i)).collect(), paths };
+        let extended = all.iter().flat_map(|p| p.extends()).map(|base| crate::workspaces::normalize(base)).collect();
+        let programs = Programs { files, index: paths.iter().enumerate().map(|(i, p)| (*p, i)).collect(), paths, extended };
         let mut found: Vec<(usize, usize, &Target)> = groups.par_iter().flat_map_iter(|g| programs.walk(g)).collect();
         found.sort_by_key(|(i, j, _)| (*i, *j));
         found.dedup();
@@ -2472,12 +2476,13 @@ impl<'a> Programs<'a> {
     /// referenced project names is that project's, and isn't followed.
     fn walk<'g>(&'g self, group: &'g Group) -> Vec<(usize, usize, &'g Target)> {
         let allow_js = group.projects[0].allow_js();
-        let roots = group.projects.iter().flat_map(|p| p.named(&self.paths));
+        let named = |p: &'g Arc<Project>| p.named(&self.paths, !self.extended.contains(&crate::workspaces::normalize(&p.tsconfig)));
+        let roots = group.projects.iter().flat_map(named);
         let referenced: OnceLock<Vec<bool>> = OnceLock::new();
         let referenced = |j: usize| {
             referenced.get_or_init(|| {
                 let mut referenced = vec![false; self.files.len()];
-                group.referenced.iter().flat_map(|p| p.named(&self.paths)).for_each(|i| referenced[i] = true);
+                group.referenced.iter().flat_map(named).for_each(|i| referenced[i] = true);
                 referenced
             })[j]
         };

@@ -3071,13 +3071,17 @@ fn failed_imports_try_the_programs_that_hold_the_file() {
     assert_eq!(target("packages/kit/src/named.ts", "@acme/core"), "packages/core/src/index.ts");
     // "@acme/more/index" under `"@acme/more*": ["./packages/leaf/src*"]`.
     assert_eq!(target("packages/kit/src/a.ts", "@acme/more/index"), "packages/leaf/src/index.ts");
+    // A `tsconfig.app.json` with neither `files` nor `include` that no
+    // tsconfig extends is a project of everything in its folder.
+    assert_eq!(target("apps/site/src/page.ts", "~/util"), "apps/site/src/util.ts");
     // Still reported: an alias to a file that isn't there; "@acme/more",
     // where the `*` matches nothing and TypeScript leaves the target as
     // written; a file no program with the alias holds (nothing imports it,
     // only an alias of another tsconfig leads to it, only a component
     // imports it, it is JavaScript without `allowJs`, or a referenced
-    // project names it); and an alias that two programs holding the file
-    // take to different files.
+    // project names it); an alias that two programs holding the file take
+    // to different files; and a file under a tsconfig without `files` and
+    // `include` that others extend, which is their options and no project.
     let s = |from: &str, to: &str| (from.to_string(), to.to_string());
     let expected = [
         s("packages/kit/side/index.ts", "@acme/core"),
@@ -3088,6 +3092,7 @@ fn failed_imports_try_the_programs_that_hold_the_file() {
         s("packages/kit/src/split.ts", "@acme/split"),
         s("packages/kit/src/viaVue.ts", "@acme/core"),
         s("packages/ref/src/index.ts", "@acme/core"),
+        s("scripts/build.ts", "@acme/core"),
     ];
     assert_eq!(unresolvable(fixture), expected);
 }

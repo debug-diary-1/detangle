@@ -1,0 +1,5 @@
+{
+  // Neither `files` nor `include`, and no tsconfig extends it: a project of
+  // everything in its folder, which a framework is pointed at by name.
+  "compilerOptions": { "paths": { "~/*": ["./src/*"] } }
+}
