@@ -64,11 +64,18 @@ enum Base {
     Missing,
 }
 
+/// Whether `spec` is a name, which `paths`, `baseUrl` and `node_modules`
+/// are for: not a relative path and not a rooted one. `/src/a` is rooted on
+/// every platform; Windows calls a path absolute only with a drive.
+pub fn is_name(spec: &str) -> bool {
+    !(spec.starts_with(['.', '/']) || Path::new(spec).is_absolute())
+}
+
 fn base(dir: &Path, spec: &str, workspace: Workspace) -> Base {
     if let Some(found) = resolve_extends(dir, spec).filter(|p| p.is_file()) {
         return Base::Found(found);
     }
-    if spec.starts_with('.') || Path::new(spec).is_absolute() {
+    if !is_name(spec) {
         return Base::Missing;
     }
     let name = crate::scan::package_name(spec);
@@ -251,7 +258,7 @@ impl Fallback {
     /// which stand in for it, unless `strict`: TypeScript itself then leaves
     /// the target as written, `kit*`, which names no file.
     pub fn candidates(&self, spec: &str, strict: bool) -> Vec<PathBuf> {
-        if spec.starts_with('.') || Path::new(spec).is_absolute() {
+        if !is_name(spec) {
             return vec![];
         }
         let mut best: Option<(usize, &[String], &str)> = None;
@@ -884,6 +891,8 @@ mod tests {
         assert_eq!(names("@app/x", true), c("@app/x"));
         assert_eq!(c("lodash"), ["/p/src/lodash"]);
         assert!(c("./a").is_empty());
+        // A rooted path is no name either, on Windows as elsewhere.
+        assert!(c("/a").is_empty() && c("/p/src/a").is_empty());
     }
 
     #[test]

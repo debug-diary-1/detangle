@@ -178,7 +178,7 @@ pub(crate) fn resolve_extends(dir: &Path, spec: &str) -> Option<PathBuf> {
         let found = [p.clone(), json, p.join("tsconfig.json")].into_iter().find(|c| c.is_file())?;
         Some(dunce::canonicalize(&found).unwrap_or(found))
     };
-    if spec.starts_with('.') || Path::new(spec).is_absolute() {
+    if !crate::tsconfig_fallback::is_name(spec) {
         // A missing base is still polled: creating it changes the config.
         return Some(file(dir.join(spec)).unwrap_or_else(|| dir.join(spec)));
     }
@@ -210,6 +210,15 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// A rooted base is a path on every platform, polled though it is
+    /// missing: never a package to look for in node_modules.
+    #[test]
+    fn a_rooted_base_is_a_path() {
+        let rooted = resolve_extends(Path::new("/p/app"), "/p/missing/base.json");
+        assert_eq!(rooted, Some(PathBuf::from("/p/missing/base.json")));
+        assert_eq!(resolve_extends(Path::new("/p/app"), "missing-package/base.json"), None);
     }
 
     #[test]

@@ -3110,7 +3110,7 @@ struct Group<'a> {
 
 /// An import that a tsconfig's `paths` and `baseUrl` are for: not relative.
 fn by_name(imp: &Import) -> bool {
-    !imp.specifier.starts_with('.') && !Path::new(&*imp.specifier).is_absolute()
+    crate::tsconfig_fallback::is_name(&imp.specifier)
 }
 
 /// An import for a program to try: not relative, and nothing else resolved
