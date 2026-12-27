@@ -175,6 +175,16 @@ impl Journal {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
+        if resumed.is_none() {
+            // Whatever is there has no header a run could continue from (one
+            // cut short, say): the new journal starts clean. Removed rather
+            // than cut to nothing, which a file open for appending refuses
+            // on Windows.
+            match std::fs::remove_file(path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e).with_context(|| format!("removing {}", path.display())),
+                _ => {}
+            }
+        }
         let mut options = std::fs::OpenOptions::new();
         options.create(true).append(true).truncate(false);
         // It holds source: for the owner only.
@@ -199,12 +209,7 @@ impl Journal {
                     j.file.write_all(b"\n")?;
                 }
             }
-            None => {
-                // Whatever is there has no header a run could continue from
-                // (one cut short, say): the new journal starts clean.
-                j.file.set_len(0)?;
-                j.append(&Event::Header(header.clone()))?
-            }
+            None => j.append(&Event::Header(header.clone()))?,
         }
         Ok(j)
     }
