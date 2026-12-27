@@ -304,6 +304,7 @@ fn affected_project(name: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
     std::fs::create_dir_all(dir.join("src")).unwrap();
     std::fs::write(dir.join("package.json"), r#"{"name":"affected-fixture","private":true}"#).unwrap();
     for (path, contents) in files {
+        std::fs::create_dir_all(dir.join(path).parent().unwrap()).unwrap();
         std::fs::write(dir.join(path), contents).unwrap();
     }
     dir
@@ -2794,6 +2795,51 @@ fn ambient_module_declarations_resolve_imports() {
         unresolvable,
         ["./missing.svg", "assets/missing.svg", "augmented", "host-api", "host-api", "host-apy", "virtual-hidden:x", "virtual:./gone.css", "virtual:./plain", "virtual:./plain.js", "virtual:other", "virtual:pages/a", "virtual:pwa-info", "virtual:pwa-register", "~icons/mdi/home"]
     );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A package that a package.json declares and that isn't installed is what
+/// an import of it is missing, also where the project has a `declare module`
+/// for it: it is reported until the install. A pattern for a package's files
+/// says nothing about a misspelt one, installed or not. A name nobody
+/// declares (a virtual module) is the declaration's.
+#[test]
+fn a_declare_module_does_not_stand_for_a_declared_package() {
+    let dir = affected_project(
+        "declared-ambient",
+        &[
+            ("package.json", r#"{ "name": "d", "dependencies": { "shimmed": "1.0.0", "uploads": "1.0.0", "there": "1.0.0" } }"#),
+            ("tsconfig.json", "{}"),
+            (
+                "types/shims.d.ts",
+                "declare module \"shimmed\";\ndeclare module \"uploads/*.mjs\";\ndeclare module \"virtual:x\";\ndeclare module \"loose/*\";\ndeclare module \"there/untyped\";\ndeclare module \"there/*.mjs\";\n",
+            ),
+            ("src/a.ts", "import \"shimmed\";\nimport \"uploads/Upload.mjs\";\nimport \"uploads/Nope.mjs\";\nimport \"virtual:x\";\nimport \"loose/b\";\nimport \"there/untyped\";\nimport \"there/Nope.mjs\";\n"),
+            ("app/package.json", r#"{ "name": "app" }"#),
+            ("app/b.ts", "import \"shimmed\";\n"),
+            ("node_modules/there/package.json", r#"{ "name": "there", "version": "1.0.0" }"#),
+        ],
+    );
+    let shims = "types/shims.d.ts";
+    let targets = |shimmed: &str, upload: &str| {
+        let expected = [("shimmed", shimmed), ("uploads/Upload.mjs", upload), ("uploads/Nope.mjs", "unresolvable"), ("virtual:x", shims), ("there/Nope.mjs", "unresolvable")];
+        let found = targets_of(&dir, "src/a.ts");
+        for (spec, to) in expected {
+            assert!(found.contains(&(spec.to_string(), to.to_string())), "{spec} {to}: {found:?}");
+        }
+        // One edge for the names a file declares: `virtual:x` has the others.
+        assert!(!found.iter().any(|(spec, to)| to == "unresolvable" && (spec == "loose/b" || spec == "there/untyped")), "{found:?}");
+    };
+    targets("unresolvable", "unresolvable");
+    assert_eq!(targets_of(&dir, "app/b.ts"), resolved(&[("shimmed", "unresolvable")]));
+    for pkg in ["shimmed", "uploads"] {
+        std::fs::create_dir_all(dir.join("node_modules").join(pkg)).unwrap();
+        std::fs::write(dir.join("node_modules").join(pkg).join("package.json"), format!(r#"{{ "name": "{pkg}", "version": "1.0.0" }}"#)).unwrap();
+        std::fs::write(dir.join("node_modules").join(pkg).join("index.js"), "").unwrap();
+    }
+    std::fs::write(dir.join("node_modules/uploads/Upload.mjs"), "").unwrap();
+    targets("shimmed", "uploads");
+    assert_eq!(targets_of(&dir, "app/b.ts"), resolved(&[("shimmed", "shimmed")]));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

@@ -145,6 +145,11 @@ impl Workspaces {
         found == Some(true)
     }
 
+    /// Whether a package.json above `from` declares `pkg`, in any way.
+    pub fn names(&self, from: &Path, pkg: &str) -> bool {
+        from.ancestors().skip(1).any(|dir| self.declared_in(dir).is_some_and(|declared| declared.contains_key(pkg)))
+    }
+
     fn declared_in(&self, dir: &Path) -> Option<Arc<Declared>> {
         if let Some(declared) = self.declared.read().unwrap().get(dir) {
             return declared.clone();

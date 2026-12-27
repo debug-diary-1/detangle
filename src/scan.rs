@@ -3356,6 +3356,16 @@ impl Ambient {
         exact.chain(patterns)
     }
 
+    /// Whether `spec` in `from` is of a package that a package.json above
+    /// the file declares, where a declaration doesn't answer for it: before
+    /// an install, when what it lacks is the install, and for a pattern
+    /// (`declare module "pkg/*.mjs"`), which says nothing about a misspelt
+    /// file of the package.
+    fn of_package(&self, resolver: &Resolvers, from: &Path, spec: &str) -> bool {
+        let pkg = package_name(spec);
+        resolver.workspaces.names(from, pkg) && (!self.exact.contains_key(spec) || resolver.installed_dir(from, pkg).is_none())
+    }
+
     /// What `spec` in `from`, a file of `programs`, resolves to: the first
     /// declaration in a file that one of the programs names, else the first
     /// in a file that one reaches, else one that a program's `types` bring
@@ -3371,6 +3381,9 @@ impl Ambient {
             if !there {
                 return None;
             }
+        }
+        if self.of_package(resolver, from, spec) {
+            return None;
         }
         let named = |d: &&Declared| d.by == from || programs.iter().any(|p| p.roots.contains(&d.by));
         let found = self.of(spec).find(named);
@@ -3396,13 +3409,8 @@ impl Ambient {
             let found = self.lookup(resolver, reached, programs, &f.path, &imp.specifier);
             // Then the programs above that have the file without naming it,
             // for a name the project declares: only then are they walked.
-            // Not for a package an install brings: that one stays reported
-            // until it is installed.
             let found = found.or_else(|| {
                 self.of(&imp.specifier).next()?;
-                if resolver.workspaces.declares(&f.path, package_name(&imp.specifier)) {
-                    return None;
-                }
                 let holding = holding.get_or_insert_with(|| resolver.programs_reaching(reached, &f.path));
                 self.lookup(resolver, reached, holding, &f.path, &imp.specifier)
             });
