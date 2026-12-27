@@ -29,6 +29,7 @@ Prebuilt binaries for macOS, Linux and Windows (x64 and arm64) are on the [relea
 detangle                # interactive explorer (shown above), updates as you edit
 detangle check          # run the rules; exits 1 on errors
 detangle init           # write a starter detangle.toml
+detangle fix            # remove import cycles by rewriting imports; kept only if type-check and tests pass
 detangle report --open  # HTML report
 ```
 

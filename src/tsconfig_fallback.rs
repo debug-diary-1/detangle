@@ -76,6 +76,26 @@ fn options(path: &Path, depth: usize) -> Found {
     found
 }
 
+/// A compiler option as the tsconfig sets it, else as the first base (last
+/// `extends` entry first) that sets it does.
+pub fn compiler_option(path: &Path, name: &str) -> Option<Value> {
+    // The first config to set it, in that order, however long the chain.
+    // Each config is read once: coming to it again (a base many extend, or
+    // configs that extend each other) can't find what the first visit didn't.
+    fn go(path: &Path, name: &str, seen: &mut std::collections::HashSet<PathBuf>) -> Option<Value> {
+        if !seen.insert(path.to_path_buf()) {
+            return None;
+        }
+        let json = read(path)?;
+        if let Some(v) = json.get("compilerOptions").and_then(|c| c.get(name)) {
+            return Some(v.clone());
+        }
+        let dir = path.parent().unwrap_or(Path::new("."));
+        extends_of(&json).into_iter().rev().filter_map(|s| resolve_extends(dir, s)).filter(|p| p.is_file()).find_map(|b| go(&b, name, seen))
+    }
+    go(&dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()), name, &mut Default::default())
+}
+
 /// `compilerOptions.customConditions` of the tsconfig, else of the first base
 /// (last `extends` entry first) that sets it: TypeScript replaces rather than
 /// merges them.
@@ -212,6 +232,36 @@ pub fn notes<'a>(root: &Path, fallbacks: impl Iterator<Item = &'a Fallback>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_compiler_option_is_found_however_long_the_chain_and_a_loop_ends() {
+        let dir = std::env::temp_dir().join(format!("detangle-tsconfig-chain-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in 0..12 {
+            std::fs::write(dir.join(format!("c{n}.json")), format!("{{ \"extends\": \"./c{}.json\" }}", n + 1)).unwrap();
+        }
+        std::fs::write(dir.join("c12.json"), "{ \"compilerOptions\": { \"verbatimModuleSyntax\": true } }").unwrap();
+        assert_eq!(compiler_option(&dir.join("c0.json"), "verbatimModuleSyntax"), Some(Value::Bool(true)));
+        // Configs that extend each other: the search ends without an answer.
+        std::fs::write(dir.join("c12.json"), "{ \"extends\": \"./c0.json\" }").unwrap();
+        assert_eq!(compiler_option(&dir.join("c0.json"), "verbatimModuleSyntax"), None);
+        // Each of 24 configs extends the next twice: read once each, not 2^24 times.
+        for n in 0..24 {
+            std::fs::write(dir.join(format!("d{n}.json")), format!("{{ \"extends\": [\"./d{0}.json\", \"./d{0}.json\"] }}", n + 1)).unwrap();
+        }
+        std::fs::write(dir.join("d24.json"), "{}").unwrap();
+        let started = std::time::Instant::now();
+        assert_eq!(compiler_option(&dir.join("d0.json"), "verbatimModuleSyntax"), None);
+        // The same with the last extending the first again.
+        std::fs::write(dir.join("d24.json"), "{ \"extends\": \"./d0.json\" }").unwrap();
+        assert_eq!(compiler_option(&dir.join("d0.json"), "verbatimModuleSyntax"), None);
+        // What a later base sets is still found past an earlier loop.
+        std::fs::write(dir.join("d24.json"), "{ \"extends\": [\"./set.json\", \"./d0.json\"] }").unwrap();
+        std::fs::write(dir.join("set.json"), "{ \"compilerOptions\": { \"verbatimModuleSyntax\": true } }").unwrap();
+        assert_eq!(compiler_option(&dir.join("d0.json"), "verbatimModuleSyntax"), Some(Value::Bool(true)));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn candidates_follow_typescript_matching() {

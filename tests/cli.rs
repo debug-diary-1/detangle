@@ -1713,3 +1713,931 @@ fn custom_conditions_are_per_tsconfig() {
     assert!(found.contains(&("ca/f.ts".into(), "pb/x".into())), "{found:?}");
     assert!(found.contains(&("cb/f.ts".into(), "pa/x".into())), "{found:?}");
 }
+
+/// A project in a temporary directory, for `fix` to rewrite.
+fn fix_project(name: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("detangle-fix-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("package.json"), r#"{"name":"fix-fixture","private":true}"#).unwrap();
+    for (path, contents) in files {
+        std::fs::write(dir.join(path), contents).unwrap();
+    }
+    dir
+}
+
+fn fix_run(dir: &std::path::Path, args: &[&str]) -> (serde_json::Value, String, i32) {
+    let out = Command::new(env!("CARGO_BIN_EXE_detangle"))
+        .arg("fix").args(args).args(["-f", "json"]).current_dir(dir).env("NO_COLOR", "1")
+        .env_remove("NODE_ENV").env_remove("BABEL_ENV").output().unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let json = serde_json::from_str(&stdout).unwrap_or(serde_json::Value::Null);
+    (json, String::from_utf8(out.stderr).unwrap(), out.status.code().unwrap())
+}
+
+const TYPE_CYCLE: &[(&str, &str)] = &[
+    ("src/a.ts", "import { B } from './b';\nexport interface A { b: B }\nexport const a = 1;\n"),
+    ("src/b.ts", "import { a } from './a';\nexport interface B { n: number }\nexport const b = a + 1;\n"),
+];
+
+#[test]
+fn fix_marks_an_import_type_only_and_removes_the_cycle() {
+    let dir = fix_project("type-only", TYPE_CYCLE);
+    let (r, err, code) = fix_run(&dir, &["--typecheck", "node -e 0", "--test", "node -e 0"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(r["before"]["cycle_groups"], 1);
+    assert_eq!(r["after"]["cycle_groups"], 0);
+    assert_eq!(r["cycle_groups_removed"], 1);
+    assert_eq!(r["changes"][0]["status"], "kept");
+    assert_eq!(r["checks"][0]["runs"], 2, "once before any change, once after");
+    let a = std::fs::read_to_string(dir.join("src/a.ts")).unwrap();
+    assert_eq!(a, "import type { B } from './b';\nexport interface A { b: B }\nexport const a = 1;\n");
+    // The value import is what it was.
+    assert!(std::fs::read_to_string(dir.join("src/b.ts")).unwrap().starts_with("import { a } from './a';"));
+    let (out, code) = detangle(&["check", dir.to_str().unwrap(), "--strict"]);
+    assert!(!out.contains("no-circular"), "{out}");
+    let _ = code;
+}
+
+#[test]
+fn fix_undoes_a_change_the_projects_checks_reject() {
+    let dir = fix_project("rejected", TYPE_CYCLE);
+    // A "test suite" that fails once a.ts has a type-only import.
+    std::fs::write(
+        dir.join("check.js"),
+        "process.exit(require('fs').readFileSync('src/a.ts', 'utf8').includes('import type') ? 1 : 0)",
+    ).unwrap();
+    let (r, err, code) = fix_run(&dir, &["--only", "type-only", "--no-typecheck", "--test", "node check.js"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(r["after"]["cycle_groups"], 1);
+    assert_eq!(r["changes"][0]["status"], "rejected");
+    assert!(r["changes"][0]["reason"].as_str().unwrap().starts_with("test failed"));
+    assert_eq!(std::fs::read_to_string(dir.join("src/a.ts")).unwrap(), TYPE_CYCLE[0].1);
+}
+
+#[test]
+fn fix_dry_run_writes_nothing_and_shows_the_diff() {
+    let dir = fix_project("dry-run", TYPE_CYCLE);
+    let (r, err, code) = fix_run(&dir, &["--dry-run"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(r["changes"][0]["status"], "proposed");
+    assert!(r["diff"].as_str().unwrap().contains("+import type { B } from './b';"));
+    assert_eq!(std::fs::read_to_string(dir.join("src/a.ts")).unwrap(), TYPE_CYCLE[0].1);
+}
+
+#[test]
+fn fix_refuses_to_run_without_checks_or_on_a_failing_baseline() {
+    let dir = fix_project("no-checks", TYPE_CYCLE);
+    let (_, err, code) = fix_run(&dir, &[]);
+    assert_ne!(code, 0);
+    assert!(err.contains("no typecheck command found"), "{err}");
+    let (_, err, code) = fix_run(&dir, &["--no-typecheck", "--test", "node -e \"process.exit(1)\""]);
+    assert_ne!(code, 0);
+    assert!(err.contains("fails before any change"), "{err}");
+    assert_eq!(std::fs::read_to_string(dir.join("src/a.ts")).unwrap(), TYPE_CYCLE[0].1);
+}
+
+/// Like `fix_project`, with files in any directory.
+fn fix_tree(name: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
+    let dir = fix_project(name, &[]);
+    for (path, contents) in files {
+        let p = dir.join(path);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, contents).unwrap();
+    }
+    dir
+}
+
+fn read(dir: &std::path::Path, path: &str) -> String {
+    std::fs::read_to_string(dir.join(path)).unwrap()
+}
+
+const NO_CHECKS: &[&str] = &["--no-typecheck", "--no-test"];
+
+#[test]
+fn fix_imports_past_an_index_file() {
+    let dir = fix_tree("barrel", &[
+        ("src/index.ts", "export * from './a';\nexport { b as bee, default as Cee } from './b';\nexport * as deep from './deep/index';\n"),
+        ("src/a.ts", "import { bee, Cee, deep } from './index';\nexport const a = () => [bee, Cee, deep];\n"),
+        ("src/b.ts", "export const b = 1;\nexport default class C {}\n"),
+        ("src/deep/index.ts", "export const d = 1;\n"),
+    ]);
+    let (r, err, code) = fix_run(&dir, NO_CHECKS);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(r["before"]["cycle_groups"], 1);
+    assert_eq!(r["after"]["cycle_groups"], 0, "{r}");
+    assert_eq!(r["changes"][0]["kind"], "direct-import");
+    assert_eq!(
+        read(&dir, "src/a.ts"),
+        "import Cee, { b as bee } from './b';\nimport * as deep from './deep/index';\nexport const a = () => [bee, Cee, deep];\n"
+    );
+}
+
+#[test]
+fn fix_takes_an_index_file_out_of_a_cycle_all_importers_at_once() {
+    // a and b reach each other through the index file; neither going direct
+    // alone removes an import from the cycle, both together leave a → b.
+    let dir = fix_tree("barrel-group", &[
+        ("src/index.ts", "export * from './a';\nexport * from './b';\nexport * from './c';\n"),
+        ("src/a.ts", "import {b} from './index';\nexport const a = () => b;\n"),
+        ("src/b.ts", "import {c} from './index';\nexport const b = () => c;\n"),
+        ("src/c.ts", "import type { T } from './index';\nimport {a} from './index';\nexport const c = (): T => a;\nexport type U = 1;\n"),
+        ("src/t.ts", "export type T = unknown;\n"),
+    ]);
+    std::fs::write(dir.join("src/index.ts"), read(&dir, "src/index.ts") + "export * from './t';\n").unwrap();
+    let (r, err, code) = fix_run(&dir, &["--no-typecheck", "--no-test", "--only", "direct-import"]);
+    assert_eq!(code, 0, "{err}");
+    // The real cycle a → b → c → a is what is left.
+    assert_eq!(r["after"]["modules_in_cycles"], 3, "{r}");
+    assert_eq!(read(&dir, "src/a.ts"), "import {b} from './b';\nexport const a = () => b;\n");
+    assert_eq!(read(&dir, "src/c.ts"), "import type { T } from './t';\nimport {a} from './a';\nexport const c = (): T => a;\nexport type U = 1;\n");
+}
+
+#[test]
+fn fix_writes_the_new_import_the_way_the_file_writes_imports() {
+    let dir = fix_tree("barrel-style", &[
+        ("src/lib/index.ts", "export * from \"./one.js\";\r\nexport { two, type Two } from \"./two.js\";\r\n"),
+        ("src/lib/one.ts", "import { helper } from \"../helper.js\";\r\nimport { two, Two, type Two as Deux } from \"./index.js\";\r\nexport const one = (t: Two, d: Deux) => [two, helper, t, d];\r\n"),
+        ("src/lib/two.ts", "export const two = 2;\r\nexport type Two = 2;\r\n"),
+        ("src/helper.ts", "export const helper = 0;\r\n"),
+    ]);
+    let (r, err, code) = fix_run(&dir, NO_CHECKS);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(r["after"]["cycle_groups"], 0, "{r}");
+    assert_eq!(
+        read(&dir, "src/lib/one.ts"),
+        "import { helper } from \"../helper.js\";\r\nimport { two, Two, type Two as Deux } from \"./two.js\";\r\nexport const one = (t: Two, d: Deux) => [two, helper, t, d];\r\n"
+    );
+}
+
+#[test]
+fn fix_adds_names_to_an_import_the_file_already_has() {
+    let dir = fix_tree("barrel-merge", &[
+        ("src/index.ts", "export * from './a';\nexport * from './b';\nexport * from './types';\n"),
+        ("src/a.ts", "import { b1 } from './b';\nimport { b2, T } from './index';\nexport const a = (t: T) => [b1, b2, t];\n"),
+        ("src/b.ts", "export const b1 = 1;\nexport const b2 = 2;\nexport default 3;\n"),
+        ("src/types.ts", "export type T = 1;\n"),
+        // A default import joins a named one, and the other way round.
+        ("src/sub/index.ts", "export * from './c';\nexport { default as B, b1 } from '../b';\nexport { default as E, e1 } from './e';\nexport * from './d';\n"),
+        ("src/sub/c.ts", "import {b2} from '../b';\nimport E from './e';\nimport {B, b1, e1} from './index';\nexport const c = [B, b1, b2, E, e1];\n"),
+        ("src/sub/d.ts", "import {c} from './c';\nexport const d = c;\n"),
+        ("src/sub/e.ts", "export const e1 = 1;\nexport default 2;\n"),
+    ]);
+    let (r, err, code) = fix_run(&dir, NO_CHECKS);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(r["after"]["cycle_groups"], 0, "{r}");
+    // T is only a type in a.ts: its import says so, and costs nothing at run time.
+    assert_eq!(read(&dir, "src/a.ts"), "import { b1, b2 } from './b';\nimport type { T } from './types';\nexport const a = (t: T) => [b1, b2, t];\n");
+    assert_eq!(read(&dir, "src/sub/c.ts"), "import B, {b2, b1} from '../b';\nimport E, {e1} from './e';\nexport const c = [B, b1, b2, E, e1];\n");
+}
+
+#[test]
+fn fix_keeps_a_path_alias_and_re_exports() {
+    let dir = fix_tree("barrel-alias", &[
+        ("tsconfig.json", r#"{"compilerOptions":{"baseUrl":".","paths":{"@/*":["src/*"]}}}"#),
+        ("src/ui/index.ts", "export { Button } from './Button';\nexport { Card } from './Card';\n"),
+        ("src/ui/Button.tsx", "import { Card } from '@/ui';\nexport { theme } from '@/theme/colors';\nexport const Button = () => Card;\n"),
+        ("src/ui/Card.tsx", "export const Card = 1;\n"),
+        ("src/theme/colors.ts", "export const theme = 1;\n"),
+        ("src/pub.ts", "export { Card as PublicCard } from './ui';\nimport { Button } from './ui/Button';\nexport const x = Button;\n"),
+        ("src/ui/extra.ts", "import { x } from '../pub';\nexport const extra = x;\n"),
+    ]);
+    std::fs::write(dir.join("src/ui/index.ts"), read(&dir, "src/ui/index.ts") + "export * from './extra';\n").unwrap();
+    let (r, err, code) = fix_run(&dir, NO_CHECKS);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(r["after"]["cycle_groups"], 0, "{r}");
+    assert!(read(&dir, "src/ui/Button.tsx").starts_with("import { Card } from '@/ui/Card';\n"), "{}", read(&dir, "src/ui/Button.tsx"));
+    assert!(read(&dir, "src/pub.ts").starts_with("export { Card as PublicCard } from './ui/Card';\n"), "{}", read(&dir, "src/pub.ts"));
+}
+
+#[test]
+fn fix_leaves_imports_it_cannot_take_past_an_index_file_safely() {
+    let cases: &[(&str, &str, &str)] = &[
+        // (name, the index file, the importer)
+        ("effect", "import './setup';\nexport * from './b';\n", "import { b } from './index';\nexport const a = b;\n"),
+        ("code", "export * from './b';\nconsole.log('loaded');\n", "import { b } from './index';\nexport const a = b;\n"),
+        ("namespace", "export * from './b';\n", "import * as all from './index';\nexport const a = all.b;\n"),
+        ("bare", "export * from './b';\n", "import './index';\nimport { b } from './index';\nexport const a = b;\n"),
+        ("suppressed", "export * from './b';\n", "// @ts-ignore\nimport { b } from './index';\nexport const a = b;\n"),
+        ("comment", "export * from './b';\n", "import { /* the one */ b } from './index';\nexport const a = b;\n"),
+        ("dynamic", "export * from './b';\n", "import { b } from './index';\nexport const a = () => import('./index').then(() => b);\n"),
+        ("own", "export * from './b';\nexport const own = 1;\n", "import { own } from './index';\nexport const a = own;\n"),
+    ];
+    for (name, index, importer) in cases {
+        let dir = fix_tree(&format!("barrel-no-{name}"), &[
+            ("src/index.ts", &format!("export * from './a';\n{index}")),
+            ("src/a.ts", importer),
+            ("src/b.ts", "export const b = 1;\n"),
+            ("src/setup.ts", "export {};\n"),
+        ]);
+        let (r, err, code) = fix_run(&dir, &["--no-typecheck", "--no-test", "--only", "direct-import"]);
+        assert_eq!(code, 0, "{name}: {err}");
+        assert_eq!(read(&dir, "src/a.ts"), *importer, "{name}: {r}");
+    }
+}
+
+#[test]
+fn fix_never_reaches_into_another_package() {
+    let dir = fix_tree("barrel-package", &[
+        ("packages/one/package.json", r#"{"name":"one"}"#),
+        ("packages/one/src/a.ts", "import { b } from '../../two/src/index';\nexport const a = b;\n"),
+        ("packages/two/package.json", r#"{"name":"two"}"#),
+        ("packages/two/src/index.ts", "export * from './b';\nexport * from '../../one/src/a';\n"),
+        ("packages/two/src/b.ts", "export const b = 1;\n"),
+    ]);
+    let (r, err, code) = fix_run(&dir, NO_CHECKS);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(r["after"]["cycle_groups"], 1, "{r}");
+    assert_eq!(read(&dir, "packages/one/src/a.ts"), "import { b } from '../../two/src/index';\nexport const a = b;\n");
+}
+
+#[test]
+fn fix_marks_a_re_export_of_types_type_only() {
+    let dir = fix_tree("type-reexport", &[
+        ("src/index.ts", "export { T, type U } from './types';\nexport { value, V } from './mixed';\nexport * from './a';\n"),
+        ("src/types.ts", "import { a } from './index';\nexport interface T { n: number }\nexport type U = typeof a;\n"),
+        ("src/mixed.ts", "import { a } from './index';\nexport const value = a;\nexport type V = 1;\n"),
+        ("src/a.ts", "export const a = 1;\n"),
+    ]);
+    let (r, err, code) = fix_run(&dir, &["--no-typecheck", "--no-test", "--only", "type-only"]);
+    assert_eq!(code, 0, "{err}");
+    // types.ts leaves the cycle; mixed.ts passes a value on and stays.
+    assert_eq!(r["after"]["modules_in_cycles"], 2, "{r}");
+    assert_eq!(
+        read(&dir, "src/index.ts"),
+        "export type { T, U } from './types';\nexport { value, V } from './mixed';\nexport * from './a';\n"
+    );
+}
+
+#[test]
+fn fix_keeps_a_value_import_for_types_a_decorated_class_names() {
+    // With emitDecoratorMetadata the constructor's parameter type is emitted
+    // as a value: `import type` would turn the injected class into Object.
+    let service = "import { Dep } from './dep';\nimport { Opts } from './dep';\n@Injectable()\nexport class Service {\n  constructor(private dep: Dep) {}\n}\nexport function plain(o: Opts) { return o; }\ndeclare const Injectable: any;\n";
+    let dir = fix_tree("decorators", &[
+        ("src/service.ts", service),
+        ("src/dep.ts", "import { Service } from './service';\nexport class Dep { s?: Service }\nexport interface Opts { s: Service }\nexport const make = () => new Service(new Dep());\n"),
+        ("src/other.ts", "import { Dep } from './dep2';\ndeclare const Log: any;\nexport class Plain { run(d: Dep) { return d; } }\nexport class Marked { @Log() m() {} }\n"),
+        ("src/dep2.ts", "import { Plain } from './other';\nexport class Dep { p = Plain }\n"),
+    ]);
+    let (r, err, code) = fix_run(&dir, NO_CHECKS);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(read(&dir, "src/service.ts"), service, "{r}");
+    // A decorator elsewhere in the file doesn't make every annotation a value.
+    assert!(read(&dir, "src/other.ts").starts_with("import type { Dep } from './dep2';\n"), "{r}");
+}
+
+#[test]
+fn fix_takes_a_forbidden_import_past_the_index_file_the_rule_names() {
+    // No cycle here: a rule keeps src/client off src/server, and all the
+    // client takes from the server's index file lives in src/shared.
+    let dir = fix_tree("barrel-rule", &[
+        ("detangle.toml", "[[forbidden]]\nname = \"client-not-to-server-entry\"\nseverity = \"error\"\nfrom = { path = '^src/client/' }\nto = { path = '^src/server/' }\n"),
+        ("src/server/index.ts", "export * from './db';\nexport { format } from '../shared/format';\n"),
+        ("src/server/db.ts", "export const db = 1;\n"),
+        ("src/shared/format.ts", "export const format = (s: string) => s;\n"),
+        ("src/client/view.ts", "import { format } from '../server';\nexport const view = format('x');\n"),
+        ("src/main.ts", "import './client/view';\n"),
+    ]);
+    let (r, err, code) = fix_run(&dir, NO_CHECKS);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(r["before"]["violations"], 1, "{r}");
+    assert_eq!(r["after"]["violations"], 0, "{r}");
+    assert_eq!(read(&dir, "src/client/view.ts"), "import { format } from '../shared/format';\nexport const view = format('x');\n");
+}
+
+// A workspace package is a symlink in node_modules.
+#[cfg(unix)]
+#[test]
+fn fix_imports_what_an_index_file_takes_from_another_package_by_its_name() {
+    let dir = fix_tree("barrel-outside", &[
+        ("package.json", r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#),
+        ("packages/app/package.json", r#"{"name":"app","dependencies":{"kit":"*","left-pad":"*"}}"#),
+        ("packages/app/src/index.ts", "export * from 'kit';\nexport { default as pad } from 'left-pad';\nexport * from './a';\n"),
+        ("packages/app/src/a.ts", "import { helper, pad } from './index';\nexport const a = pad(helper);\n"),
+        ("packages/kit/package.json", r#"{"name":"kit","main":"src/index.ts"}"#),
+        ("packages/kit/src/index.ts", "export * from './helper';\n"),
+        ("packages/kit/src/helper.ts", "export const helper = 1;\n"),
+        ("node_modules/left-pad/package.json", r#"{"name":"left-pad","main":"index.js"}"#),
+        ("node_modules/left-pad/index.js", "module.exports = (s) => s;\n"),
+    ]);
+    std::fs::create_dir_all(dir.join("node_modules")).unwrap();
+    std::os::unix::fs::symlink(dir.join("packages/kit"), dir.join("node_modules/kit")).unwrap();
+    let (r, err, code) = fix_run(&dir, NO_CHECKS);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(r["after"]["cycle_groups"], 0, "{r}");
+    // Never `../../kit/src/helper`: the other package is named the way the index file names it.
+    assert_eq!(read(&dir, "packages/app/src/a.ts"), "import { helper } from 'kit';\nimport pad from 'left-pad';\nexport const a = pad(helper);\n");
+}
+
+#[test]
+fn fix_formats_a_split_import_like_the_statement_it_replaces() {
+    // Tabs, no space inside the braces, no comma after the last name.
+    let a = "import {zero} from './zero'\nimport {\n\tb,\n\tfirstOfManyFromTheSameModule,\n\tsecondOfManyFromTheSameModule,\n\tthirdOfManyFromTheSameModule\n} from './index'\nexport const a = [zero, b, firstOfManyFromTheSameModule, secondOfManyFromTheSameModule, thirdOfManyFromTheSameModule]\n";
+    let dir = fix_tree("barrel-format", &[
+        ("src/index.ts", "export * from './a'\nexport * from './b'\nexport * from './many'\n"),
+        ("src/a.ts", a),
+        ("src/b.ts", "export const b = 1\n"),
+        ("src/zero.ts", "export const zero = 0\n"),
+        ("src/many.ts", "export const firstOfManyFromTheSameModule = 1\nexport const secondOfManyFromTheSameModule = 2\nexport const thirdOfManyFromTheSameModule = 3\n"),
+    ]);
+    let (r, err, code) = fix_run(&dir, NO_CHECKS);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(r["after"]["cycle_groups"], 0, "{r}");
+    assert_eq!(
+        read(&dir, "src/a.ts"),
+        "import {zero} from './zero'\nimport {b} from './b'\nimport {\n\tfirstOfManyFromTheSameModule,\n\tsecondOfManyFromTheSameModule,\n\tthirdOfManyFromTheSameModule\n} from './many'\nexport const a = [zero, b, firstOfManyFromTheSameModule, secondOfManyFromTheSameModule, thirdOfManyFromTheSameModule]\n"
+    );
+}
+
+/// Writes the files of a `fix` fixture and runs `fix` without checks.
+fn fix_move(name: &str, files: &[(&str, &str)]) -> (std::path::PathBuf, serde_json::Value) {
+    let dir = fix_project(name, files);
+    let (r, err, code) = fix_run(&dir, &["--no-typecheck", "--no-test"]);
+    assert_eq!(code, 0, "{err}");
+    (dir, r)
+}
+
+fn fix_file(dir: &std::path::Path, path: &str) -> String {
+    std::fs::read_to_string(dir.join(path)).unwrap_or_else(|_| format!("<no {path}>"))
+}
+
+const MOVE_A: &str = "import { helper, LIMIT, type Opts } from './b';\n\nexport function a(o: Opts) {\n  return helper() + LIMIT;\n}\n";
+const MOVE_DEP: &str = "export const dep = () => 1;\nexport const other = () => 2;\n";
+
+#[test]
+fn fix_moves_declarations_below_the_cycle_and_leaves_reexports() {
+    let b = "import { a } from './a';\nimport { dep, other } from './dep';\n\nexport type Opts = { deep: boolean };\ntype Private = { o: Opts };\n\n/** The limit. */\nexport const LIMIT = 10;\n\nconst secret: Private | number = 2;\n\n// A helper.\nexport function helper(o?: Opts) {\n  return dep() * (secret as number);\n}\n\nexport function b() {\n  return a({ deep: true }) + helper() + other();\n}\n";
+    let (dir, r) = fix_move("move-basic", &[("src/a.ts", MOVE_A), ("src/b.ts", b), ("src/dep.ts", MOVE_DEP)]);
+    assert_eq!(r["after"]["cycle_groups"], 0, "{r}");
+    assert_eq!(r["changes"][0]["kind"], "move");
+    // The declarations, their comments and the private names they need,
+    // with the imports they use; the exported type stays and is imported back.
+    assert_eq!(
+        fix_file(&dir, "src/bCore.ts"),
+        "import { dep } from './dep';\nimport type { Opts } from './b';\n\ntype Private = { o: Opts };\n\n/** The limit. */\nexport const LIMIT = 10;\n\nconst secret: Private | number = 2;\n\n// A helper.\nexport function helper(o?: Opts) {\n  return dep() * (secret as number);\n}\n"
+    );
+    // The old module imports what it still uses, re-exports what it
+    // exported, and drops the import only the moved code needed.
+    assert_eq!(
+        fix_file(&dir, "src/b.ts"),
+        "import { a } from './a';\nimport { other } from './dep';\nimport { helper } from './bCore';\nexport { LIMIT, helper } from './bCore';\n\nexport type Opts = { deep: boolean };\n\nexport function b() {\n  return a({ deep: true }) + helper() + other();\n}\n"
+    );
+    assert_eq!(
+        fix_file(&dir, "src/a.ts"),
+        "import type { Opts } from './b';\nimport { helper, LIMIT } from './bCore';\n\nexport function a(o: Opts) {\n  return helper() + LIMIT;\n}\n"
+    );
+}
+
+#[test]
+fn fix_wont_move_code_if_that_repeats_a_violation_between_two_modules() {
+    // As above, with a rule src/b* breaks by importing src/dep.ts. Moving
+    // `helper` to bCore.ts would leave b.ts importing dep (for `other`) and
+    // add bCore.ts importing it: two violations where there was one.
+    let b = "import { a } from './a';\nimport { dep, other } from './dep';\n\nexport type Opts = { deep: boolean };\n\nexport const LIMIT = 10;\n\nexport function helper(o?: Opts) {\n  return dep();\n}\n\nexport function b() {\n  return a({ deep: true }) + helper() + other();\n}\n";
+    let rule = "[[forbidden]]\nname = \"b-not-to-dep\"\nseverity = \"error\"\nfrom = { path = '^src/b' }\nto = { path = '^src/dep' }\n";
+    let (dir, r) = fix_move("move-repeats-violation", &[("detangle.toml", rule), ("src/a.ts", MOVE_A), ("src/b.ts", b), ("src/dep.ts", MOVE_DEP)]);
+    assert_eq!(r["before"]["violations"], 1, "{r}");
+    assert_eq!(r["after"]["violations"], 1, "{r}");
+    if std::path::Path::new(&dir).join("src/bCore.ts").is_file() {
+        assert!(!fix_file(&dir, "src/bCore.ts").contains("./dep") || !fix_file(&dir, "src/b.ts").contains("./dep"), "{r}");
+    }
+}
+
+#[test]
+fn fix_leaves_declarations_whose_loading_does_something() {
+    let a = "import { x } from './b';\nexport const a = () => x;\n";
+    for (name, b) in [
+        // Built by a function of the project.
+        ("call", "import { a } from './a';\nimport { make } from './dep';\nexport const x = make();\nexport const b = () => a();\n"),
+        // Changed by code that runs when the module loads.
+        ("touched", "import { a } from './a';\nexport const x = { n: 1 };\nx.n = 2;\nexport const b = () => a();\n"),
+        // Reassigned by code that would stay behind.
+        ("written", "import { a } from './a';\nexport let x = 1;\nx = 2;\nexport const b = () => a();\n"),
+        // Read from a global that code before it sets up.
+        ("global", "import { a } from './a';\n(globalThis as any).x ??= 1;\nexport const x = (globalThis as any).x;\nexport const b = () => a();\n"),
+        // Exported under another name as well.
+        ("renamed", "import { a } from './a';\nconst x = 1;\nexport { x, x as y };\nexport const b = () => a();\n"),
+        // A class with a static block.
+        ("static", "import { a } from './a';\nexport class x { static { a; } }\nexport const b = () => a();\n"),
+    ] {
+        let (dir, r) = fix_move(&format!("move-not-{name}"), &[("src/a.ts", a), ("src/b.ts", b), ("src/dep.ts", "export const make = () => 1;\n")]);
+        assert_eq!(r["after"]["cycle_groups"], 1, "{name}: {r}");
+        assert_eq!(fix_file(&dir, "src/b.ts"), b, "{name}");
+        assert!(!dir.join("src/bCore.ts").exists(), "{name}");
+    }
+}
+
+#[test]
+fn fix_follows_what_moved_code_needs_into_the_other_modules_of_the_cycle() {
+    // `b` needs `low` of a.ts: both move, each next to its file, and the
+    // rest of a.ts (which needs b.ts) is out of the way.
+    let a = "import { b } from './b';\nexport const low = () => 1;\nexport const a = () => b();\n";
+    let b = "import { a, low } from './a';\nexport const b = () => low();\nexport const top = () => a();\n";
+    let (dir, r) = fix_move("move-cross", &[("src/a.ts", a), ("src/b.ts", b)]);
+    assert_eq!(r["after"]["cycle_groups"], 0, "{r}");
+    assert_eq!(fix_file(&dir, "src/aCore.ts"), "export const low = () => 1;\n");
+    assert_eq!(fix_file(&dir, "src/bCore.ts"), "import { low } from './aCore';\n\nexport const b = () => low();\n");
+    assert_eq!(fix_file(&dir, "src/b.ts"), "import { a } from './a';\nexport { b } from './bCore';\nexport const top = () => a();\n");
+    assert_eq!(fix_file(&dir, "src/a.ts"), "import { b } from './bCore';\nexport { low } from './aCore';\nexport const a = () => b();\n");
+}
+
+#[test]
+fn fix_names_the_new_module_like_its_neighbours_and_keeps_the_import_style() {
+    let a = "import { helper } from \"./my-b.js\"\n\nexport const a = () => helper()\n";
+    let b = "/* Copyright (c) Someone */\n\n\"use client\"\n\nimport { a } from \"./a.js\"\n\nexport const helper = () => 1\n\nexport const b = () => a() + helper()\n";
+    let (dir, r) = fix_move("move-style", &[("src/a.ts", a), ("src/my-b.ts", b)]);
+    assert_eq!(r["after"]["cycle_groups"], 0, "{r}");
+    assert_eq!(fix_file(&dir, "src/my-b-core.ts"), "/* Copyright (c) Someone */\n\n\"use client\"\n\nexport const helper = () => 1\n");
+    assert_eq!(fix_file(&dir, "src/a.ts"), "import { helper } from \"./my-b-core.js\"\n\nexport const a = () => helper()\n");
+    assert_eq!(
+        fix_file(&dir, "src/my-b.ts"),
+        "/* Copyright (c) Someone */\n\n\"use client\"\n\nimport { a } from \"./a.js\"\nimport { helper } from \"./my-b-core.js\"\nexport { helper } from \"./my-b-core.js\"\n\nexport const b = () => a() + helper()\n"
+    );
+}
+
+#[test]
+fn fix_adds_to_the_module_it_extracted_before() {
+    let a = "import { one } from './b';\nexport const a = () => one();\n";
+    let c = "import { two } from './b';\nexport const c = () => two();\n";
+    let b = "import { a } from './a';\nimport { c } from './c';\nexport const one = () => 1;\nexport const two = () => 2;\nexport const b = () => a() + c() + one() + two();\n";
+    let (dir, r) = fix_move("move-again", &[("src/a.ts", a), ("src/b.ts", b), ("src/c.ts", c)]);
+    assert_eq!(r["after"]["cycle_groups"], 0, "{r}");
+    assert_eq!(fix_file(&dir, "src/bCore.ts"), "export const one = () => 1;\n\nexport const two = () => 2;\n");
+    assert!(!dir.join("src/bCore2.ts").exists());
+    assert_eq!(
+        fix_file(&dir, "src/b.ts"),
+        "import { a } from './a';\nimport { c } from './c';\nimport { one, two } from './bCore';\nexport { one, two } from './bCore';\nexport const b = () => a() + c() + one() + two();\n"
+    );
+}
+
+#[test]
+fn fix_moves_plain_javascript_too() {
+    let a = "import { K } from './b.js';\nexport const a = () => K;\n";
+    let b = "import { a } from './a.js';\nexport const K = { n: [1, 2] };\nexport function b() {\n  return a() + K.n.length;\n}\n";
+    let (dir, r) = fix_move("move-js", &[("src/a.js", a), ("src/b.js", b)]);
+    assert_eq!(r["after"]["cycle_groups"], 0, "{r}");
+    assert_eq!(fix_file(&dir, "src/bCore.js"), "export const K = { n: [1, 2] };\n");
+    assert_eq!(fix_file(&dir, "src/a.js"), "import { K } from './bCore.js';\nexport const a = () => K;\n");
+}
+
+#[test]
+fn fix_puts_declarations_that_need_each_other_across_files_in_one_module() {
+    let a = "import { pong } from './b';\nexport function ping(n: number): number {\n  return n > 0 ? pong(n - 1) : 0;\n}\nexport const startA = () => ping(3);\n";
+    let b = "import { ping, startA } from './a';\nexport function pong(n: number): number {\n  return ping(n);\n}\nexport const startB = () => startA();\n";
+    let (dir, r) = fix_move("move-together", &[("src/a.ts", a), ("src/b.ts", b)]);
+    assert_eq!(r["after"]["cycle_groups"], 0, "{r}");
+    assert_eq!(
+        fix_file(&dir, "src/bCore.ts"),
+        "export function ping(n: number): number {\n  return n > 0 ? pong(n - 1) : 0;\n}\n\nexport function pong(n: number): number {\n  return ping(n);\n}\n"
+    );
+    assert_eq!(fix_file(&dir, "src/a.ts"), "import { ping } from './bCore';\nexport { ping } from './bCore';\nexport const startA = () => ping(3);\n");
+    assert_eq!(fix_file(&dir, "src/b.ts"), "import { startA } from './a';\nexport { pong } from './bCore';\nexport const startB = () => startA();\n");
+}
+
+#[test]
+fn fix_rewrites_an_aliased_import_in_its_own_style() {
+    let a = "import { helper } from '@/lib/b';\nexport const a = () => helper();\n";
+    let b = "import { a } from '@/a';\nexport const helper = () => 1;\nexport const b = () => a() + helper();\n";
+    let dir = fix_project("move-alias", &[]);
+    std::fs::create_dir_all(dir.join("src/lib")).unwrap();
+    std::fs::write(dir.join("tsconfig.json"), r#"{"compilerOptions":{"baseUrl":".","paths":{"@/*":["src/*"]}}}"#).unwrap();
+    std::fs::write(dir.join("src/a.ts"), a).unwrap();
+    std::fs::write(dir.join("src/lib/b.ts"), b).unwrap();
+    let (r, err, code) = fix_run(&dir, &["--no-typecheck", "--no-test"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(r["after"]["cycle_groups"], 0, "{r}");
+    assert_eq!(fix_file(&dir, "src/a.ts"), "import { helper } from '@/lib/bCore';\nexport const a = () => helper();\n");
+    assert_eq!(
+        fix_file(&dir, "src/lib/b.ts"),
+        "import { a } from '@/a';\nimport { helper } from './bCore';\nexport { helper } from './bCore';\nexport const b = () => a() + helper();\n"
+    );
+}
+
+#[test]
+fn fix_moves_what_only_one_module_uses_into_that_module() {
+    // `helper` (and the private `K` it needs) serve a.ts alone: they move
+    // there, and no new module is made. c.ts imports something else of b.ts.
+    let a = "import { dep } from './dep';\nimport { helper } from './b';\n\nexport const a = () => helper() + dep();\n";
+    let b = "import { a } from './a';\nimport { other } from './dep';\n\nconst K = 2;\n\n/** Helps a. */\nexport const helper = () => K * other();\n\nexport const b = () => a();\n";
+    let c = "import { b } from './b';\nexport const c = () => b();\n";
+    let (dir, r) = fix_move("move-into", &[("src/a.ts", a), ("src/b.ts", b), ("src/c.ts", c), ("src/dep.ts", MOVE_DEP)]);
+    assert_eq!(r["after"]["cycle_groups"], 0, "{r}");
+    assert!(!dir.join("src/bCore.ts").exists());
+    assert_eq!(
+        fix_file(&dir, "src/a.ts"),
+        "import { dep, other } from './dep';\n\nconst K = 2;\n\n/** Helps a. */\nexport const helper = () => K * other();\n\nexport const a = () => helper() + dep();\n"
+    );
+    assert_eq!(fix_file(&dir, "src/b.ts"), "import { a } from './a';\n\nexport const b = () => a();\n");
+}
+
+#[test]
+fn fix_keeps_a_new_module_when_someone_else_uses_the_declaration() {
+    // d.ts imports `helper` too (and a barrel may pass it on): b.ts has to
+    // keep exporting it.
+    let a = "import { helper } from './b';\nexport const a = () => helper();\n";
+    let b = "import { a } from './a';\nexport const helper = () => 1;\nexport const b = () => a();\n";
+    let d = "import { helper } from './b';\nexport const d = () => helper();\n";
+    let (dir, r) = fix_move("move-shared", &[("src/a.ts", a), ("src/b.ts", b), ("src/d.ts", d)]);
+    assert_eq!(r["after"]["cycle_groups"], 0, "{r}");
+    assert_eq!(fix_file(&dir, "src/bCore.ts"), "export const helper = () => 1;\n");
+    assert_eq!(fix_file(&dir, "src/b.ts"), "import { a } from './a';\nexport { helper } from './bCore';\nexport const b = () => a();\n");
+    assert_eq!(fix_file(&dir, "src/d.ts"), d);
+}
+
+#[test]
+fn fix_brings_react_along_for_jsx_and_exports_a_value_and_type_of_one_name_once() {
+    let a = "import { Label, Kind } from './b';\nexport const a = () => [Label, Kind.A];\n";
+    let b = "import React from 'react';\nimport { a } from './a';\nexport const Label = () => <b>x</b>;\nexport const Kind = { A: 1 } as const;\nexport type Kind = (typeof Kind)[keyof typeof Kind];\nexport const B = () => <i>{a()}{Label}{Kind.A}</i>;\n";
+    let (dir, r) = fix_move("move-jsx", &[("src/a.tsx", a), ("src/b.tsx", b)]);
+    assert_eq!(r["after"]["cycle_groups"], 0, "{r}");
+    assert_eq!(
+        fix_file(&dir, "src/bCore.tsx"),
+        "import React from 'react';\n\nexport const Label = () => <b>x</b>;\n\nexport const Kind = { A: 1 } as const;\n\nexport type Kind = (typeof Kind)[keyof typeof Kind];\n"
+    );
+    assert_eq!(
+        fix_file(&dir, "src/b.tsx"),
+        "import React from 'react';\nimport { a } from './a';\nimport { Label, Kind } from './bCore';\nexport { Label, Kind } from './bCore';\nexport const B = () => <i>{a()}{Label}{Kind.A}</i>;\n"
+    );
+}
+
+#[test]
+fn fix_lifts_the_code_that_needs_the_cycle_above_its_module() {
+    // `low` can't move (a function of the project builds it), so b.ts keeps
+    // importing a.ts. But only `high` makes a.ts import b.ts: it moves to a
+    // module of its own above both, and its importers and the barrel follow.
+    let a = "import { b } from './b';\nimport { make } from './dep';\n\nexport const low = make();\n\n/** High. */\nexport const high = () => b() + low;\n";
+    let b = "import { low } from './a';\nexport const b = () => low;\n";
+    let c = "import { high, low } from './a';\nexport const c = () => high() + low;\n";
+    let index = "export * from './a';\n";
+    let files = [("src/a.ts", a), ("src/b.ts", b), ("src/c.ts", c), ("src/index.ts", index), ("src/dep.ts", "export const make = () => 1;\n")];
+    let (dir, r) = fix_move("move-up", &files);
+    assert_eq!(r["after"]["cycle_groups"], 0, "{r}");
+    assert_eq!(fix_file(&dir, "src/high.ts"), "import { b } from './b';\nimport { low } from './a';\n\n/** High. */\nexport const high = () => b() + low;\n");
+    assert_eq!(fix_file(&dir, "src/a.ts"), "import { make } from './dep';\n\nexport const low = make();\n");
+    assert_eq!(fix_file(&dir, "src/c.ts"), "import { low } from './a';\nimport { high } from './high';\nexport const c = () => high() + low;\n");
+    assert_eq!(fix_file(&dir, "src/index.ts"), "export * from './a';\nexport * from './high';\n");
+    assert_eq!(fix_file(&dir, "src/b.ts"), b);
+}
+
+#[test]
+fn fix_doesnt_lift_code_whose_importers_it_cant_all_reach() {
+    let a = "import { b } from './b';\nimport { make } from './dep';\nexport const low = make();\nexport const high = () => b() + low;\n";
+    let b = "import { low } from './a';\nexport const b = () => low;\n";
+    // A namespace import may use anything of a.ts.
+    let c = "import * as a from './a';\nexport const c = () => a.high();\n";
+    let (dir, r) = fix_move("move-up-not", &[("src/a.ts", a), ("src/b.ts", b), ("src/c.ts", c), ("src/dep.ts", "export const make = () => 1;\n")]);
+    assert_eq!(r["after"]["cycle_groups"], 1, "{r}");
+    assert_eq!(fix_file(&dir, "src/a.ts"), a);
+}
+
+#[test]
+fn fix_lifts_a_variable_with_the_code_that_assigns_to_it() {
+    let a = "import { b } from './b';\nimport { make } from './dep';\nexport const low = make();\nexport let count = 0;\nexport const high = () => {\n  count++;\n  return b() + low;\n};\n";
+    let b = "import { low } from './a';\nexport const b = () => low;\n";
+    let c = "import { high, count } from './a';\nexport const c = () => high() + count;\n";
+    let (dir, r) = fix_move("move-up-let", &[("src/a.ts", a), ("src/b.ts", b), ("src/c.ts", c), ("src/dep.ts", "export const make = () => 1;\n")]);
+    assert_eq!(r["after"]["cycle_groups"], 0, "{r}");
+    assert_eq!(
+        fix_file(&dir, "src/aExtra.ts"),
+        "import { b } from './b';\nimport { low } from './a';\n\nexport let count = 0;\n\nexport const high = () => {\n  count++;\n  return b() + low;\n};\n"
+    );
+    assert_eq!(fix_file(&dir, "src/a.ts"), "import { make } from './dep';\nexport const low = make();\n");
+    assert_eq!(fix_file(&dir, "src/c.ts"), "import { high, count } from './aExtra';\nexport const c = () => high() + count;\n");
+}
+
+/// `fix_run` for a run that may be killed: no exit code then.
+#[cfg(unix)]
+fn fix_raw(dir: &std::path::Path, args: &[&str], env: &[(&str, &str)]) -> (serde_json::Value, String, Option<i32>) {
+    let out = Command::new(env!("CARGO_BIN_EXE_detangle"))
+        .arg("fix").args(args).args(["-f", "json"]).current_dir(dir).env("NO_COLOR", "1")
+        .env_remove("NODE_ENV").env_remove("BABEL_ENV").envs(env.iter().copied()).output().unwrap();
+    let json = serde_json::from_str(&String::from_utf8(out.stdout).unwrap()).unwrap_or(serde_json::Value::Null);
+    (json, String::from_utf8(out.stderr).unwrap(), out.status.code())
+}
+
+/// A "test suite" that counts its runs in `count`, kills the `detangle`
+/// that started it on run `kill_on`, and fails while `fail_if` holds.
+#[cfg(unix)]
+// The check counts its runs and, on run `kill_on`, kills the detangle that
+// started it: found by name among its ancestors, which `ps` gives bare on
+// Linux and as a full path on macOS. Not found, the check fails rather than
+// look forever.
+fn fix_counting_check(dir: &std::path::Path, kill_on: u32, fail_if: &str) {
+    std::fs::write(
+        dir.join("check.sh"),
+        format!(
+            "n=$(cat count 2>/dev/null || echo 0); n=$((n+1)); echo $n > count\n\
+             if [ $n -eq {kill_on} ]; then\n\
+               p=$PPID\n\
+               while :; do\n\
+                 case \"$(ps -o comm= -p $p)\" in detangle|*/detangle) break;; esac\n\
+                 p=$(ps -o ppid= -p $p | tr -d ' ')\n\
+                 [ \"${{p:-0}}\" -gt 1 ] || exit 3\n\
+               done\n\
+               kill -9 $p; sleep 5\n\
+             fi\n\
+             if {fail_if}; then exit 1; fi\n"
+        ),
+    ).unwrap();
+}
+
+#[cfg(unix)]
+const CHECKED: &[&str] = &["--no-typecheck", "--test", "sh check.sh"];
+
+#[cfg(unix)]
+#[test]
+fn fix_continues_an_interrupted_run_where_it_stopped() {
+    let dir = fix_project("interrupted", TYPE_CYCLE);
+    // Run 1 is the check on the untouched tree; run 2, on the change, is killed.
+    fix_counting_check(&dir, 2, "false");
+    let (_, _, code) = fix_raw(&dir, CHECKED, &[]);
+    assert_eq!(code, None, "the run was killed");
+    assert!(fix_file(&dir, "src/a.ts").contains("import type"), "the unchecked change is still in the tree");
+    let (r, err, code) = fix_raw(&dir, CHECKED, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(err.contains("continuing an interrupted fix: 1 change(s) so far, 0 of them checked"), "{err}");
+    assert_eq!(r["before"]["cycle_groups"], 1, "measured on the files as they were before the first run");
+    assert_eq!(r["after"]["cycle_groups"], 0);
+    assert_eq!(r["changes"][0]["status"], "kept");
+    assert!(r["diff"].as_str().unwrap().contains("+import type { B } from './b';"));
+    // Killed on run 2; then the untouched tree once more (what the checks
+    // read may have changed) and the change.
+    assert_eq!(fix_file(&dir, "count").trim(), "4");
+    // Nothing is left to continue.
+    let (r, err, code) = fix_raw(&dir, CHECKED, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(!err.contains("continuing"), "{err}");
+    assert_eq!(r["changes"].as_array().unwrap().len(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn fix_restart_puts_an_interrupted_runs_files_back() {
+    let dir = fix_project("restart", TYPE_CYCLE);
+    fix_counting_check(&dir, 2, "false");
+    assert_eq!(fix_raw(&dir, CHECKED, &[]).2, None);
+    // A dry run won't plan on top of a half-finished fix.
+    let (_, err, code) = fix_raw(&dir, &["--dry-run"], &[]);
+    assert_ne!(code, Some(0));
+    assert!(err.contains("was interrupted"), "{err}");
+    let (r, err, code) = fix_raw(&dir, &["--dry-run", "--restart"], &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(r["changes"][0]["status"], "proposed");
+    assert_eq!(fix_file(&dir, "src/a.ts"), TYPE_CYCLE[0].1);
+    let (_, err, code) = fix_raw(&dir, &["--dry-run"], &[]);
+    assert_eq!(code, Some(0), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn fix_wont_continue_over_an_edit_made_since_it_was_interrupted() {
+    let dir = fix_project("edited-since", TYPE_CYCLE);
+    fix_counting_check(&dir, 2, "false");
+    assert_eq!(fix_raw(&dir, CHECKED, &[]).2, None);
+    let mine = "import { B } from './b';\nexport interface A { b: B }\nexport const a = 2;\n";
+    std::fs::write(dir.join("src/a.ts"), mine).unwrap();
+    let (_, err, code) = fix_raw(&dir, CHECKED, &[]);
+    assert_ne!(code, Some(0));
+    assert!(err.contains("src/a.ts changed since `detangle fix` was interrupted"), "{err}");
+    assert_eq!(fix_file(&dir, "src/a.ts"), mine);
+    // Run differently, it says how to go on instead of guessing.
+    std::fs::write(dir.join("src/a.ts"), TYPE_CYCLE[0].1).unwrap();
+    let (_, err, code) = fix_raw(&dir, &["--no-typecheck", "--test", "sh check.sh", "--only", "type-only"], &[]);
+    assert_ne!(code, Some(0));
+    assert!(err.contains("--restart"), "{err}");
+    let (r, err, code) = fix_raw(&dir, CHECKED, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(r["after"]["cycle_groups"], 0);
+}
+
+#[cfg(unix)]
+const THREE_CYCLES: &[(&str, &str)] = &[
+    ("one/a.ts", "import { B } from './b';\nexport interface A { b: B }\nexport const a = 1;\n"),
+    ("one/b.ts", "import { a } from './a';\nexport interface B { n: number }\nexport const b = a + 1;\n"),
+    ("two/a.ts", "import { B } from './b';\nexport interface A { b: B }\nexport const a = 1;\n"),
+    ("two/b.ts", "import { a } from './a';\nexport interface B { n: number }\nexport const b = a + 1;\n"),
+    ("three/a.ts", "import { B } from './b';\nexport interface A { b: B }\nexport const a = 1;\n"),
+    ("three/b.ts", "import { a } from './a';\nexport interface B { n: number }\nexport const b = a + 1;\n"),
+];
+
+#[cfg(unix)]
+#[test]
+fn fix_continues_the_search_for_a_failing_change() {
+    let dir = fix_tree("interrupted-search", THREE_CYCLES);
+    let args = [CHECKED, &["--only", "type-only"]].concat();
+    // The suite rejects the change to two/a.ts. Run 1: untouched tree. Run 2:
+    // all three changes, fails. Run 3, the first of the search, is killed.
+    fix_counting_check(&dir, 3, "grep -q 'import type' two/a.ts");
+    assert_eq!(fix_raw(&dir, &args, &[]).2, None);
+    let (r, err, code) = fix_raw(&dir, &args, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(err.contains("continuing an interrupted fix: 3 change(s) so far"), "{err}");
+    assert_eq!(r["before"]["cycle_groups"], 3);
+    assert_eq!(r["after"]["cycle_groups"], 1);
+    let status = |s: &str| r["changes"].as_array().unwrap().iter().filter(|c| c["status"] == s).count();
+    assert_eq!((status("kept"), status("rejected")), (2, 1), "{r}");
+    assert_eq!(fix_file(&dir, "two/a.ts"), THREE_CYCLES[2].1);
+    // All three changes together weren't checked again: after the three
+    // runs before, the untouched tree, at most two runs to find the culprit
+    // and one on what is kept.
+    let runs: u32 = fix_file(&dir, "count").trim().parse().unwrap();
+    assert!(runs <= 7, "{runs} runs");
+}
+
+#[cfg(unix)]
+#[test]
+fn fix_checks_what_it_has_when_planning_takes_long() {
+    let dir = fix_tree("checkpoint", THREE_CYCLES);
+    fix_counting_check(&dir, 0, "false");
+    // With no time allowed between checks, each change is checked as it lands.
+    let (r, err, code) = fix_raw(&dir, CHECKED, &[("DETANGLE_FIX_CHECKPOINT_SECS", "0")]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(r["after"]["cycle_groups"], 0);
+    assert_eq!(fix_file(&dir, "count").trim(), "4", "untouched tree, then once per change");
+    // Normally the checks run once on the untouched tree and once on everything.
+    let dir = fix_tree("no-checkpoint", THREE_CYCLES);
+    fix_counting_check(&dir, 0, "false");
+    let (_, err, code) = fix_raw(&dir, CHECKED, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(fix_file(&dir, "count").trim(), "2");
+}
+
+#[cfg(unix)]
+#[test]
+fn fix_continues_a_run_interrupted_more_than_once() {
+    let dir = fix_tree("interrupted-twice", THREE_CYCLES);
+    let each = [("DETANGLE_FIX_CHECKPOINT_SECS", "0")];
+    // Checked one change at a time: killed on the first change, then on the
+    // second, which the continued run was the first to touch (its third
+    // check: the untouched tree again, the first change, the second).
+    fix_counting_check(&dir, 2, "false");
+    assert_eq!(fix_raw(&dir, CHECKED, &each).2, None);
+    let touched = || THREE_CYCLES.iter().filter(|(p, c)| p.ends_with("a.ts") && &fix_file(&dir, p) != c).count();
+    assert_eq!(touched(), 1);
+    fix_counting_check(&dir, 5, "false");
+    assert_eq!(fix_raw(&dir, CHECKED, &each).2, None);
+    assert_eq!(touched(), 2, "killed with a second file changed");
+    fix_counting_check(&dir, 0, "false");
+    let (r, err, code) = fix_raw(&dir, CHECKED, &each);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(err.contains("continuing an interrupted fix"), "{err}");
+    assert_eq!(r["before"]["cycle_groups"], 3, "every file the earlier runs touched is known as it was");
+    assert_eq!(r["after"]["cycle_groups"], 0);
+    assert_eq!(r["changes"].as_array().unwrap().iter().filter(|c| c["status"] == "kept").count(), 3);
+    assert_eq!(r["diff"].as_str().unwrap().matches("+import type").count(), 3);
+}
+
+#[cfg(unix)]
+#[test]
+fn fix_checks_again_what_passed_before_it_was_interrupted() {
+    let dir = fix_tree("interrupted-recheck", THREE_CYCLES);
+    let args = [CHECKED, &["--only", "type-only"]].concat();
+    let each = [("DETANGLE_FIX_CHECKPOINT_SECS", "0")];
+    // The first change passes; the run is killed checking the second.
+    fix_counting_check(&dir, 3, "false");
+    assert_eq!(fix_raw(&dir, &args, &each).2, None);
+    // Meanwhile the suite has come to reject every such change.
+    fix_counting_check(&dir, 0, "grep -rq 'import type' one two three");
+    let (r, err, code) = fix_raw(&dir, &args, &each);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(err.contains("1 of them checked"), "{err}");
+    assert_eq!(r["after"]["cycle_groups"], 3, "{r}");
+    assert_eq!(r["changes"].as_array().unwrap().iter().filter(|c| c["status"] == "kept").count(), 0);
+    for (path, contents) in THREE_CYCLES {
+        assert_eq!(&fix_file(&dir, path), contents);
+    }
+}
+
+#[test]
+fn fix_keeps_imports_a_tsconfig_keeps_whichever_rewrite_and_wherever_it_says_so() {
+    let dir = fix_project("verbatim", TYPE_CYCLE);
+    std::fs::write(dir.join("tsconfig.base.json"), "{ \"compilerOptions\": { \"verbatimModuleSyntax\": true } }").unwrap();
+    std::fs::write(dir.join("tsconfig.json"), "{ // the options are inherited\n \"extends\": \"./tsconfig.base.json\" }").unwrap();
+    let (r, err, code) = fix_run(&dir, &["--dry-run", "--only", "type-only"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(r["changes"].as_array().unwrap().len(), 0, "{r}");
+    std::fs::write(dir.join("tsconfig.base.json"), "{ \"compilerOptions\": { \"verbatimModuleSyntax\": false } }").unwrap();
+    let (r, err, code) = fix_run(&dir, &["--dry-run", "--only", "type-only"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(r["changes"][0]["status"], "proposed");
+    // Inherited from a package that names its config in package.json.
+    let pkg = dir.join("node_modules/strict-config");
+    std::fs::create_dir_all(pkg.join("configs")).unwrap();
+    std::fs::write(pkg.join("package.json"), "{ \"name\": \"strict-config\", \"tsconfig\": \"configs/base.json\" }").unwrap();
+    std::fs::write(pkg.join("configs/base.json"), "{ \"compilerOptions\": { \"verbatimModuleSyntax\": true } }").unwrap();
+    std::fs::write(dir.join("tsconfig.json"), "{ \"extends\": \"strict-config\" }").unwrap();
+    let (r, err, code) = fix_run(&dir, &["--dry-run", "--only", "type-only"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(r["changes"].as_array().unwrap().len(), 0, "{r}");
+}
+
+#[test]
+fn fix_says_when_the_checks_had_nothing_to_check() {
+    let dir = fix_project("nothing-to-check", &[("src/a.ts", "export const a = 1;\n")]);
+    let out = Command::new(env!("CARGO_BIN_EXE_detangle"))
+        .args(["fix", "--no-typecheck", "--test", "node -e 0"]).current_dir(&dir).env("NO_COLOR", "1").output().unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("test: `node -e 0` didn't run (nothing to check)"), "{text}");
+}
+
+#[test]
+fn fix_moves_a_library_call_only_when_nothing_of_the_module_runs_before_it() {
+    let lib = [("node_modules/lib/package.json", r#"{"name":"lib","version":"1.0.0","main":"index.js"}"#), ("node_modules/lib/index.js", "exports.make = () => 1;\n")];
+    let a = ("src/a.ts", "import { schema } from './b';\nexport const a = () => schema;\n");
+    // After the imports, `make()` is the first thing to run: it can go.
+    let b = ("src/b.ts", "import { a } from './a';\nimport { make } from 'lib';\n\nexport const schema = make();\n\nexport const b = () => a();\n");
+    let dir = fix_tree("move-library-call", &[lib[0], lib[1], a, b]);
+    let (r, err, code) = fix_run(&dir, &["--no-typecheck", "--no-test"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(r["after"]["cycle_groups"], 0, "{r}");
+    assert!(!fix_file(&dir, "src/b.ts").contains("make()"), "{r}");
+    assert!(fix_file(&dir, "src/a.ts").contains("export const schema = make();"), "{r}");
+    // After a declaration that runs the project's own code, it stays.
+    let b = ("src/b.ts", "import { a } from './a';\nimport { make } from 'lib';\nimport { dep } from './dep';\n\nconst configured = dep();\nexport const schema = make();\n\nexport const b = () => a() + configured;\n");
+    let dir = fix_tree("move-library-call-after", &[lib[0], lib[1], a, b, ("src/dep.ts", MOVE_DEP)]);
+    let (r, err, code) = fix_run(&dir, &["--no-typecheck", "--no-test"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(fix_file(&dir, "src/b.ts").contains("export const schema = make();"), "{r}");
+}
+
+#[cfg(unix)]
+#[test]
+fn fix_continues_after_a_checked_change_and_a_failed_one_and_reports_its_checks() {
+    let dir = fix_tree("interrupted-after-failure", THREE_CYCLES);
+    let args = [CHECKED, &["--only", "type-only"]].concat();
+    let each = [("DETANGLE_FIX_CHECKPOINT_SECS", "0")];
+    // Checked one change at a time: the first passes, the suite rejects the
+    // next, to three/a.ts, and the run is killed checking the third.
+    fix_counting_check(&dir, 4, "grep -q 'import type' three/a.ts");
+    assert_eq!(fix_raw(&dir, &args, &each).2, None);
+    fix_counting_check(&dir, 0, "grep -q 'import type' three/a.ts");
+    let (r, err, code) = fix_raw(&dir, &args, &each);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(err.contains("continuing an interrupted fix"), "{err}");
+    assert!(err.contains("2 change(s) so far, 1 of them checked"), "{err}");
+    let status = |s: &str| r["changes"].as_array().unwrap().iter().filter(|c| c["status"] == s).count();
+    assert_eq!((status("kept"), status("rejected")), (2, 1), "{r}");
+    assert_eq!(r["after"]["cycle_groups"], 1);
+    assert_eq!(fix_file(&dir, "three/a.ts"), THREE_CYCLES[4].1);
+    // The report counts this run's checks: the untouched tree, then what is
+    // kept, which takes in the change that had passed before.
+    let checks = r["checks"].as_array().unwrap();
+    assert_eq!(checks.len(), 1, "{r}");
+    assert_eq!(checks[0]["runs"], 2, "{r}");
+    assert_eq!(fix_file(&dir, "count").trim(), "6", "four runs before, two after");
+}
+
+#[cfg(unix)]
+#[test]
+fn fix_continues_a_search_begun_after_a_checked_change_and_reports_its_checks() {
+    let dir = fix_tree("interrupted-in-search", THREE_CYCLES);
+    let args = [CHECKED, &["--only", "type-only"]].concat();
+    let rejects = "grep -q 'import type' three/a.ts";
+    // Checked one change at a time, the first passes and the run is killed
+    // checking the second.
+    fix_counting_check(&dir, 3, rejects);
+    assert_eq!(fix_raw(&dir, &args, &[("DETANGLE_FIX_CHECKPOINT_SECS", "0")]).2, None);
+    // Continued, the three changes fail together; that is on record, and the
+    // run is killed in the search for the one to blame.
+    fix_counting_check(&dir, 7, rejects);
+    let (_, err, code) = fix_raw(&dir, &args, &[]);
+    assert_eq!(code, None, "{err}");
+    assert!(err.contains("1 of them checked"), "{err}");
+    let before: u32 = fix_file(&dir, "count").trim().parse().unwrap();
+    fix_counting_check(&dir, 0, rejects);
+    let (r, err, code) = fix_raw(&dir, &args, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(err.contains("continuing an interrupted fix: 3 change(s) so far, 1 of them checked"), "{err}");
+    let status = |s: &str| r["changes"].as_array().unwrap().iter().filter(|c| c["status"] == s).count();
+    assert_eq!((status("kept"), status("rejected")), (2, 1), "{r}");
+    assert_eq!(r["after"]["cycle_groups"], 1);
+    assert_eq!(fix_file(&dir, "three/a.ts"), THREE_CYCLES[4].1);
+    // The report counts the checks this run made, the untouched tree and the
+    // change that had passed among them.
+    let after: u32 = fix_file(&dir, "count").trim().parse().unwrap();
+    let checks = r["checks"].as_array().unwrap();
+    assert_eq!(checks[0]["runs"], after - before, "{r}");
+    assert!(after - before >= 3, "{} runs", after - before);
+}
+
+#[cfg(unix)]
+#[test]
+fn fix_refuses_a_second_run_on_a_project_while_one_is_running() {
+    let dir = fix_project("two-at-once", TYPE_CYCLE);
+    // The check starts another fix on the project, while the first holds it.
+    std::fs::write(
+        dir.join("check.sh"),
+        // (with --cache, which makes a node_modules the project didn't have)
+        format!("'{}' fix --dry-run --cache > nested.out 2> nested.err; echo $? > nested.code\n", env!("CARGO_BIN_EXE_detangle")),
+    ).unwrap();
+    let (r, err, code) = fix_raw(&dir, CHECKED, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(r["after"]["cycle_groups"], 0);
+    assert_ne!(fix_file(&dir, "nested.code").trim(), "0");
+    assert!(fix_file(&dir, "nested.err").contains("another `detangle fix` is running on this project"), "{}", fix_file(&dir, "nested.err"));
+    assert!(fix_file(&dir, "src/a.ts").contains("import type"), "the first run's change stands");
+    // Done, it has let go: the next run starts.
+    let (_, err, code) = fix_raw(&dir, CHECKED, &[]);
+    assert_eq!(code, Some(0), "{err}");
+}
