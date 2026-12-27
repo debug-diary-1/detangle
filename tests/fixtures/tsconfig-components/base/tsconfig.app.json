@@ -1,0 +1,1 @@
+{ "extends": "@vue/tsconfig/tsconfig.dom.json", "compilerOptions": { "paths": { "@/*": ["./src/*"] } }, "include": ["src/**/*.ts", "src/**/*.vue"] }

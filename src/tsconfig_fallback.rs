@@ -885,7 +885,9 @@ impl Project {
     }
 
     /// Whether `file` is one of its root files: a TypeScript or JavaScript
-    /// file that its `files`, `include` and `exclude` name.
+    /// file that its `files`, `include` and `exclude` name, or a component
+    /// they do, which the framework's checker (`vue-tsc`, `svelte-check`)
+    /// adds to what TypeScript takes in: `include: ["src"]` has its `.vue`.
     pub fn governs(&self, file: &Path) -> bool {
         self.names(file, false)
     }
@@ -895,7 +897,7 @@ impl Project {
     /// set of options for others, and TypeScript's default applies, which is
     /// every file below it.
     fn names(&self, file: &Path, alone: bool) -> bool {
-        let source = file.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e, "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs"));
+        let source = file.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e, "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" | "vue" | "svelte"));
         source && (self.project || alone) && self.roots.contains(file)
     }
 

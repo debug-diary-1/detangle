@@ -1517,6 +1517,22 @@ fn tsconfig_paths_stay_with_the_files_of_the_program() {
     assert_eq!(targets_of(&dir, "showcase/app/app.js"), resolved(&[("deck", "unresolvable")]));
 }
 
+/// A component's imports have the `paths` of the project that includes it,
+/// as `vue-tsc` and `svelte-check` compile it: a project the nearest
+/// tsconfig.json only `references`, whether its `include` names the folder
+/// or the extension, and also when its `extends` isn't installed.
+#[test]
+fn components_have_the_paths_of_the_referenced_project_that_includes_them() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tsconfig-components");
+    for project in ["dir", "named", "base"] {
+        let util = format!("{project}/src/util.ts");
+        let expected = resolved(&[("@/util", util.as_str()), ("@/gone", "unresolvable")]);
+        assert_eq!(targets_of(&dir, &format!("{project}/src/App.vue")), expected, "{project}");
+    }
+    assert_eq!(targets_of(&dir, "dir/src/Page.svelte"), resolved(&[("@/util", "dir/src/util.ts"), ("@/gone", "unresolvable")]));
+    assert_eq!(targets_of(&dir, "base/scripts/Outside.vue"), resolved(&[("@/util", "unresolvable")]));
+}
+
 fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
     std::fs::create_dir_all(to).unwrap();
     for e in std::fs::read_dir(from).unwrap() {
@@ -3520,15 +3536,15 @@ fn paths_targets_follow_a_workspace_link_before_an_install() {
     assert_eq!(target("packages/app/src/main.ts", "vue"), "packages/vendors/vue.d.ts");
     // The same link, named from another package's tsconfig.
     assert_eq!(target("packages/tool/src/tool.ts", "vue"), "packages/vendors/vue.d.ts");
+    // A component that `include` takes in with its folder.
+    assert_eq!(target("packages/app/src/App.vue", "vue"), "packages/vendors/vue.d.ts");
     // Still reported: a file the tsconfig doesn't name (it excludes the
-    // test, and reads no component), where the name may as well be a
-    // package from node_modules; a file the package doesn't have; and a
+    // test), where the name may as well be a package from node_modules; a file the package doesn't have; and a
     // package that an install doesn't link into that node_modules (not a
     // dependency there).
     let s = |from: &str, to: &str| (from.to_string(), to.to_string());
     let expected = [
         s("packages/app/src/App.spec.ts", "vue"),
-        s("packages/app/src/App.vue", "vue"),
         s("packages/app/src/main.ts", "gone"),
         s("packages/app/src/main.ts", "other"),
     ];
