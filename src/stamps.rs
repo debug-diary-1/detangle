@@ -176,11 +176,17 @@ fn tsconfig_chain(start: &[PathBuf]) -> BTreeSet<PathBuf> {
 
 /// Where a tsconfig `extends` entry points: a path relative to `dir` (with
 /// or without `.json`), or a package (`@tsconfig/node20`, or a file inside
-/// one) in the nearest node_modules that has it.
+/// one) in the nearest node_modules that has it: the config its package.json
+/// names as `tsconfig`, else its tsconfig.json.
 pub(crate) fn resolve_extends(dir: &Path, spec: &str) -> Option<PathBuf> {
     let file = |p: PathBuf| -> Option<PathBuf> {
         let json = PathBuf::from(format!("{}.json", p.display()));
-        let found = [p.clone(), json, p.join("tsconfig.json")].into_iter().find(|c| c.is_file())?;
+        // A package can name its config in package.json's `tsconfig` field.
+        let named = std::fs::read_to_string(p.join("package.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .and_then(|j| j.get("tsconfig").and_then(|v| v.as_str()).map(|t| p.join(t)));
+        let found = [Some(p.clone()), Some(json), named, Some(p.join("tsconfig.json"))].into_iter().flatten().find(|c| c.is_file())?;
         Some(dunce::canonicalize(&found).unwrap_or(found))
     };
     if !crate::tsconfig_fallback::is_name(spec) {

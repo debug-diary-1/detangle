@@ -25,6 +25,8 @@ detangle graph --reaches 'src/db/' -f mermaid                       # everything
 detangle graph --collapse '^packages/[^/]+/' -f mermaid             # one node per package
 detangle graph --from 'src/main\.ts$' --max-depth 2                 # what the entry imports, 2 steps deep
 detangle graph -f d2 > deps.d2; detangle graph -f csv > matrix.csv    # D2 diagram, adjacency matrix
+detangle fix                    # rewrite imports to remove cycles; kept only if type-check and tests pass
+detangle fix --dry-run --diff   # show what it would change and leave the files as they were
 detangle init                   # write a starter detangle.toml
 detangle init --infer           # the starter, plus rules for the layers the code already follows
 ```
@@ -428,6 +430,75 @@ Problems with the project itself (a config that doesn't load, an add-on that can
 - Changes inside `node_modules` that don't touch a lockfile (`npm link`, editing a package by hand) aren't seen until a re-open, which a config or lockfile change, or restarting ESLint, causes.
 - Files imported by a JavaScript rules config aren't watched; edit the config itself, or restart ESLint.
 - With `eslint --concurrency N`, each worker scans the project and keeps its own copy.
+
+## Fixing cycles
+
+`detangle fix` removes import cycles and rule violations by rewriting the code, and keeps a change only when the project's own checks still pass.
+
+```sh
+detangle fix                                        # the project's type-check and `test` script judge every change
+detangle fix --dry-run --diff                       # what would change; the files end as they were, no check runs
+detangle fix --typecheck 'pnpm check' --test 'pnpm vitest run'   # name the commands yourself
+detangle fix --only type-only                       # one kind of rewrite
+detangle fix -f json                                # the report as JSON
+```
+
+It works in rounds. Each rewrite is written, the dependency graph is rebuilt, and the rewrite stays only if the graph got better: no new violation of any rule, no import that stopped resolving, no more imports in cycles than before, and fewer of something. When no rewrite is left, the type-check and the tests run. If one fails, the change that broke it is found by bisection, undone and not tried again, and the rounds go on. The checks also run once on the untouched code first: `fix` refuses to start when they already fail, because then they can't judge anything.
+
+The rewrites, from the safest on:
+
+| `--only` | What it does |
+| --- | --- |
+| `type-only` | `import { T } from './x'` becomes `import type { T } from './x'` when the file only uses the names as types, and `export { T } from './x'` becomes `export type { T } from './x'` when the names are types where they are declared (`export * from` too, with TypeScript 5). TypeScript erases such an import anyway; saying so takes it out of the runtime graph. |
+| `direct-import` | An import from an index file that merely passes names on (`export * from`, `export { x } from`, an import exported again) is rewritten to the modules that define the names: `import { a, b } from './index'` becomes `import { a } from './a'` and `import { b } from './b'`. |
+| `move` | Declarations that a circular import needs are moved, text unchanged, out of the cycle: into the importing module when it is their only user, otherwise into a new sibling module below the cycle (`b.ts` → `bCore.ts`) that the old module imports and re-exports from. Declarations that need each other across files go into one new module (400 lines at most). When the imported side cannot move, the code that needs the cycle is lifted into a new module above it and its importers are redirected. |
+
+What the rewrites leave alone:
+
+- `type-only` and `direct-import` change import and export statements and nothing else. `move` also takes declarations out of a file and can create a file for them; their text is unchanged. Read the whole diff.
+- Side-effect imports (`import './x'`), namespace imports, `require` and `import()`.
+- A name the file uses as a value, and an unused name (it may be a JSX factory, or there for the module's side effects). A statement with some names used as types and some as values stays as it is: splitting it wouldn't remove the dependency.
+- A type annotation inside a class that uses decorators. With `emitDecoratorMetadata` the compiler emits it as a value, and dependency injection reads it.
+- Projects whose tsconfig keeps unused imports (`verbatimModuleSyntax`, `importsNotUsedAsValues`, `preserveValueImports`, set in the nearest `tsconfig.json` or one it extends): there the import still loads the module, so no rewrite turns it into a type import.
+- `.vue` and `.svelte` files, declaration files, and files that don't parse.
+- `direct-import` never reaches into another package: the importing file, the index file and the defining module share their nearest `package.json`. What the index file itself takes from another package (`export * from '@scope/utils'`) is imported the same way, by that name. It only passes over a module that loads without doing anything: imports, re-exports, types, functions, classes and variables set to plain values, with no call, no assignment and no side-effect import. The other modules that index file re-exports are not looked into: if one of them does something when it loads (registers itself, say) and nothing else loads it, only your checks will notice that the import no longer does. It skips an import with a comment inside it or a suppression (`@ts-ignore`, `eslint-disable`, …) on it.
+- `move` only moves what loads without doing anything: functions, types, interfaces, enums, classes without decorators or static blocks, and variables set to plain values. It leaves a name that is exported under another name or as the default, anything assigned or used at load time by the code left behind, and files with decorators, dynamic relative imports or a namespace import of the module.
+
+The new import is written the way the file writes its imports: quotes, semicolons, `{a}` or `{ a }`, line endings, `./x`, `./x.js` or `./x.ts`, `./dir` or `./dir/index`, and a path alias (`@/ui` → `@/ui/Button`) when other imports show the prefix stands for a directory. Names for a module the file already imports join that import.
+
+Importing past an index file changes which modules a file loads and in what order. That is why the tests run: a project without a test command gets `fix` only with `--no-test`, and then only the type-check and the rules vouch for the result.
+
+| Flag | |
+| --- | --- |
+| `--typecheck <command>` | The type-check. Default: a package.json script named `typecheck`, `type-check`, `check-types`, `check:types`, `types:check`, `test:typecheck`, `test:types`, `lint:types` or `tsc`, else the installed `tsc --noEmit -p .` |
+| `--no-typecheck` | Keep changes without a type-check |
+| `--test <command>` | The tests. Default: the package.json `test` script |
+| `--no-test` | Keep changes without running tests |
+| `--dry-run` | Report what would change; no check runs, and the files end as they were |
+| `--only <rewrite>` | Use only this rewrite (repeatable) |
+| `--restart` | Discard the progress of an interrupted run: put its files back as they were and start over |
+| `--diff` | Print the unified diff of what was changed (with `--dry-run`: would be) |
+| `-f json` | The report as one JSON document on stdout |
+
+Commands run from the project root through the shell, with `CI=true` so that test runners run once instead of watching. With neither a command nor `--no-…`, a check that can't be found is an error.
+
+The JSON report:
+
+| Field | Contents |
+| --- | --- |
+| `root` | The project root |
+| `dry_run` | Whether this was a dry run (the files end as they were) |
+| `before`, `after` | `cycle_groups` (groups of modules that all reach each other), `modules_in_cycles`, `circular_edges` (imports that are part of a cycle) and `violations` (other rule violations between two local modules) |
+| `cycle_groups_removed` | Groups of `before` none of whose modules is in a cycle any more |
+| `checks` | Per check: `name` (`typecheck` or `test`), `command`, `runs` and `baseline_ms` (its time on the untouched code) |
+| `changes` | Per rewrite: `kind`, `summary`, `files`, `status` (`kept`, `proposed` in a dry run, or `rejected`) and, when rejected, the `reason`: the graph didn't improve, or the end of the failing check's output |
+| `diff` | Unified diff of everything kept (in a dry run: proposed) |
+
+An index file in a cycle is taken out of it in one step, all its importers at once, when that leaves fewer imports in cycles; otherwise each importer is tried on its own. When the modules behind the index file import each other for real, going direct would only trade one import through the index file for several between them, and nothing is changed.
+
+**Interrupted runs.** `fix` records its progress as it goes (in your cache directory: `$XDG_CACHE_HOME/detangle` or `~/.cache/detangle`, `%LOCALAPPDATA%\detangle` on Windows; not in `node_modules`, which an install replaces). If it is killed or times out, the tree may hold changes the checks have not passed yet; run `detangle fix` again with the same options and it continues: it puts the files back in a known state, runs the checks on the untouched tree and on what had passed once more (what they read may have changed), and picks up a search for a failing change where it stopped. While it plans for more than ten minutes with unchecked changes it runs the checks on what it has, so a long run always has checked work to return to. It refuses to continue over a file edited since the interruption. `--restart` puts every file back and starts from nothing. One `fix` runs on a project at a time: a second one started meanwhile stops with a message (it holds a lock on a `.lock` file beside the progress file, which the system releases when the run ends).
+
+`fix` exits 0 when it ran, whether or not cycles remain; run `detangle check` afterwards for the verdict. Run it on a clean working tree: it edits files in place, also during `--dry-run` (which puts them back), and `git diff` is the review.
 
 ## HTML report
 
