@@ -2539,3 +2539,30 @@ fn fix_moves_a_library_call_only_when_nothing_of_the_module_runs_before_it() {
     assert_eq!(code, 0, "{err}");
     assert!(fix_file(&dir, "src/b.ts").contains("export const schema = make();"), "{r}");
 }
+
+#[cfg(unix)]
+#[test]
+fn fix_continues_after_a_checked_change_and_a_failed_one_and_reports_its_checks() {
+    let dir = fix_tree("interrupted-after-failure", THREE_CYCLES);
+    let args = [CHECKED, &["--only", "type-only"]].concat();
+    let each = [("DETANGLE_FIX_CHECKPOINT_SECS", "0")];
+    // Checked one change at a time: the first passes, the suite rejects the
+    // next, to three/a.ts, and the run is killed checking the third.
+    fix_counting_check(&dir, 4, "grep -q 'import type' three/a.ts");
+    assert_eq!(fix_raw(&dir, &args, &each).2, None);
+    fix_counting_check(&dir, 0, "grep -q 'import type' three/a.ts");
+    let (r, err, code) = fix_raw(&dir, &args, &each);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(err.contains("continuing an interrupted fix"), "{err}");
+    assert!(err.contains("2 change(s) so far, 1 of them checked"), "{err}");
+    let status = |s: &str| r["changes"].as_array().unwrap().iter().filter(|c| c["status"] == s).count();
+    assert_eq!((status("kept"), status("rejected")), (2, 1), "{r}");
+    assert_eq!(r["after"]["cycle_groups"], 1);
+    assert_eq!(fix_file(&dir, "three/a.ts"), THREE_CYCLES[4].1);
+    // The report counts this run's checks: the untouched tree, then what is
+    // kept, which takes in the change that had passed before.
+    let checks = r["checks"].as_array().unwrap();
+    assert_eq!(checks.len(), 1, "{r}");
+    assert_eq!(checks[0]["runs"], 2, "{r}");
+    assert_eq!(fix_file(&dir, "count").trim(), "6", "four runs before, two after");
+}
