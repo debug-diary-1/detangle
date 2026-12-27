@@ -607,7 +607,7 @@ impl Session {
         let r = &self.resolver;
         let programs = if r.manual_tsconfig.is_none() { r.redirecting(&self.tsconfigs) } else { vec![] };
         if !programs.is_empty() {
-            let redirects = Redirects { programs: &programs, into: Mutex::default(), targets: Mutex::default() };
+            let redirects = Redirects { programs: &programs, outputs: OnceLock::new(), into: Mutex::default(), targets: Mutex::default() };
             // The files of a directory are together: what one asked stands for the next.
             let pending = self.files.par_iter().enumerate().map_init(OwnPackages::default, |own, (i, f)| (i, redirectable(r, own, f)));
             let mut pending: Vec<(usize, Vec<(usize, PathBuf)>)> = pending.filter(|(_, imports)| !imports.is_empty()).collect();
@@ -2802,6 +2802,10 @@ fn unexported_declarations(package: &Path, subpath: &str) -> Vec<PathBuf> {
 /// for the files so far.
 struct Redirects<'a> {
     programs: &'a [Arc<TsProgram>],
+    /// Each directory that a referenced project writes its declarations
+    /// to, with the programs that have such a project, by position: many
+    /// programs list the same projects.
+    outputs: OnceLock<Vec<(&'a Path, Vec<usize>)>>,
     /// Package directory → the programs with a referenced project that
     /// writes its declarations there, by position.
     into: Mutex<HashMap<(PathBuf, bool), Writers>>,
@@ -2827,8 +2831,26 @@ impl Redirects<'_> {
         if let Some(known) = self.into.lock().unwrap().get(&key) {
             return known.clone();
         }
-        let writes = |project: &Arc<TsProgram>| resolver.output_of(project).is_some_and(|(_, output)| package.starts_with(output) || (!inside && output.starts_with(package)));
-        let found: Vec<usize> = (0..self.programs.len()).filter(|&at| resolver.referenced(&self.programs[at]).iter().any(writes)).collect();
+        let outputs = self.outputs.get_or_init(|| {
+            let mut outputs: Vec<(&Path, Vec<usize>)> = vec![];
+            let mut known: HashMap<&Path, usize> = HashMap::new();
+            for (at, program) in self.programs.iter().enumerate() {
+                for (_, output) in resolver.referenced(program).iter().filter_map(|project| resolver.output_of(project)) {
+                    let slot = *known.entry(output).or_insert_with(|| {
+                        outputs.push((output, vec![]));
+                        outputs.len() - 1
+                    });
+                    if outputs[slot].1.last() != Some(&at) {
+                        outputs[slot].1.push(at);
+                    }
+                }
+            }
+            outputs
+        });
+        let writes = |output: &Path| package.starts_with(output) || (!inside && output.starts_with(package));
+        let mut found: Vec<usize> = outputs.iter().filter(|(output, _)| writes(output)).flat_map(|(_, programs)| programs.iter().copied()).collect();
+        found.sort_unstable();
+        found.dedup();
         self.into.lock().unwrap().entry(key).or_insert(Arc::new(found)).clone()
     }
 
