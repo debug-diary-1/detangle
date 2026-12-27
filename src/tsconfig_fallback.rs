@@ -662,7 +662,11 @@ impl Roots {
     /// Whether a file in `dir` can be one of the program's root files: one
     /// of `under` is the directory, above it, or a file in it.
     pub fn may_hold(&self, dir: &Path) -> bool {
-        self.under.iter().any(|u| is_under(dir, u) || u.parent() == Some(dir))
+        match as_written(dir).filter(|text| self.as_written && !text.ends_with(b"/")) {
+            // Below one of `under`, or with one right in it.
+            Some(dir) => self.under.iter().map(|u| u.as_os_str().as_encoded_bytes()).any(|u| below(dir, u) || (u.len() > dir.len() && below(u, dir) && !u[dir.len() + 1..].contains(&b'/'))),
+            None => self.under.iter().any(|u| is_under(dir, u) || u.parent() == Some(dir)),
+        }
     }
 }
 
@@ -803,6 +807,8 @@ pub struct Project {
     /// `extends`; just `""` when unset.
     suffixes: Vec<String>,
     references: Vec<PathBuf>,
+    /// Those projects, once loaded (`Projects` holds each).
+    referenced: std::sync::OnceLock<Vec<std::sync::Weak<Project>>>,
     /// The tsconfigs it extends, at any depth.
     extends: Vec<PathBuf>,
 }
@@ -870,6 +876,7 @@ impl Project {
             options: Fallback::unlisted(tsconfig, workspace),
             suffixes: module_suffixes(tsconfig, 0, workspace).unwrap_or_else(|| vec![String::new()]),
             references,
+            referenced: std::sync::OnceLock::new(),
             extends,
         }
     }
@@ -969,8 +976,13 @@ impl Project {
 #[derive(Default)]
 pub struct Projects {
     by_dir: std::sync::Mutex<std::collections::HashMap<PathBuf, std::sync::Arc<Vec<std::sync::Arc<Project>>>>>,
+    /// The one `Project` for each tsconfig, so that two are the same project
+    /// when they are the same in memory.
     by_path: std::sync::Mutex<std::collections::HashMap<PathBuf, std::sync::Arc<Project>>>,
 }
+
+/// The projects a list has already, by address.
+type SeenProjects = rustc_hash::FxHashSet<*const Project>;
 
 impl Projects {
     /// Every `tsconfig*.json` in `dir` and in each directory above it up to
@@ -991,12 +1003,12 @@ impl Projects {
             Some(above) if here.is_empty() => above,
             above => {
                 let mut out: Vec<std::sync::Arc<Project>> = vec![];
-                let mut seen = std::collections::HashSet::new();
+                let mut seen = SeenProjects::default();
                 for path in here {
-                    self.add(&path, 0, &mut out, &mut seen, linked);
+                    self.add(self.at(&path, linked), 0, &mut out, &mut seen, linked);
                 }
                 for project in above.iter().flat_map(|above| above.iter()) {
-                    if seen.insert(project.tsconfig.clone()) {
+                    if seen.insert(std::sync::Arc::as_ptr(project)) {
                         out.push(project.clone());
                     }
                 }
@@ -1010,29 +1022,33 @@ impl Projects {
     /// The tsconfigs at `paths` and the projects they `references`, each once.
     pub fn all(&self, paths: &[PathBuf], linked: &dyn Fn(&Path, &str) -> Option<PathBuf>) -> Vec<std::sync::Arc<Project>> {
         let mut out: Vec<std::sync::Arc<Project>> = vec![];
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = SeenProjects::default();
         for path in paths {
             let mut found = vec![];
-            self.add(path, 0, &mut found, &mut std::collections::HashSet::new(), linked);
-            out.extend(found.into_iter().filter(|p| seen.insert(p.tsconfig.clone())));
+            self.add(self.at(path, linked), 0, &mut found, &mut SeenProjects::default(), linked);
+            out.extend(found.into_iter().filter(|p| seen.insert(std::sync::Arc::as_ptr(p))));
         }
         out
     }
 
-    /// Adds the project at `path` and the ones it references to `out`,
-    /// each once: `seen` has the paths of the ones in `out`.
-    fn add(&self, path: &Path, depth: usize, out: &mut Vec<std::sync::Arc<Project>>, seen: &mut std::collections::HashSet<PathBuf>, linked: &dyn Fn(&Path, &str) -> Option<PathBuf>) {
-        if depth > 8 || !seen.insert(path.to_path_buf()) {
+    /// The project of the tsconfig at `path`, loaded once.
+    fn at(&self, path: &Path, linked: &dyn Fn(&Path, &str) -> Option<PathBuf>) -> std::sync::Arc<Project> {
+        if let Some(project) = self.by_path.lock().unwrap().get(path) {
+            return project.clone();
+        }
+        let project = std::sync::Arc::new(Project::load(path, &|name: &str| linked(path, name)));
+        self.by_path.lock().unwrap().entry(path.to_path_buf()).or_insert(project).clone()
+    }
+
+    /// Adds `project` and the ones it references to `out`, each once:
+    /// `seen` has the ones in `out`.
+    fn add(&self, project: std::sync::Arc<Project>, depth: usize, out: &mut Vec<std::sync::Arc<Project>>, seen: &mut SeenProjects, linked: &dyn Fn(&Path, &str) -> Option<PathBuf>) {
+        if depth > 8 || !seen.insert(std::sync::Arc::as_ptr(&project)) {
             return;
         }
-        let cached = self.by_path.lock().unwrap().get(path).cloned();
-        let project = cached.unwrap_or_else(|| {
-            let project = std::sync::Arc::new(Project::load(path, &|name: &str| linked(path, name)));
-            self.by_path.lock().unwrap().insert(path.to_path_buf(), project.clone());
-            project
-        });
         out.push(project.clone());
-        for reference in &project.references {
+        let referenced = project.referenced.get_or_init(|| project.references.iter().map(|path| std::sync::Arc::downgrade(&self.at(path, linked))).collect());
+        for reference in referenced.iter().filter_map(std::sync::Weak::upgrade) {
             self.add(reference, depth + 1, out, seen, linked);
         }
     }

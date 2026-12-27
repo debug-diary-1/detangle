@@ -1051,6 +1051,10 @@ struct Resolvers {
     unscanned: OnceLock<Vec<PathBuf>>,
     /// The TypeScript programs to look for a file in at a directory.
     programs: Mutex<HashMap<PathBuf, Arc<Vec<Arc<TsProgram>>>>>,
+    /// Each of them by its tsconfig, read once: a project is listed under
+    /// `references` by many others. Two programs are of the same tsconfig
+    /// when they are the same in memory.
+    loaded_programs: Mutex<HashMap<PathBuf, Arc<TsProgram>>>,
     /// The `exports` of the project's own packages, by directory.
     exports: Mutex<HashMap<PathBuf, Option<Arc<serde_json::Value>>>>,
     /// The file those `exports` name for an import (`exported_file`).
@@ -1233,8 +1237,10 @@ struct TsProgram {
     types: OnceLock<Types>,
     /// Where it writes its output, once looked up.
     emit: OnceLock<Emit>,
-    /// The projects it lists under `references`, and those they list in
-    /// turn, once looked up.
+    /// The projects it lists under `references` that are there, once looked
+    /// up (`Resolvers::loaded_programs` holds each).
+    direct: OnceLock<Vec<std::sync::Weak<TsProgram>>>,
+    /// Those, and the ones they list in turn, once looked up.
     referenced: OnceLock<Vec<Arc<TsProgram>>>,
 }
 
@@ -1404,6 +1410,24 @@ impl Resolvers {
         let map = self.fallbacks.lock().unwrap();
         crate::tsconfig_fallback::notes(&self.root, map.values().filter_map(|loaded| loaded.get()?.as_deref()))
     }
+    /// The projects that `program` lists under `references` itself.
+    fn direct(&self, program: &TsProgram) -> Vec<Arc<TsProgram>> {
+        let there = |path: &&PathBuf| path.is_file();
+        let direct = program.direct.get_or_init(|| program.extras.references.iter().filter(there).map(|path| Arc::downgrade(&self.program_at(path))).collect());
+        direct.iter().filter_map(std::sync::Weak::upgrade).collect()
+    }
+
+    /// The program of the tsconfig at `path`.
+    fn program_at(&self, path: &Path) -> Arc<TsProgram> {
+        if let Some(program) = self.loaded_programs.lock().unwrap().get(path) {
+            return program.clone();
+        }
+        // A base config in a workspace package, as for `paths`.
+        let workspace = |name: &str| self.workspaces.linked(path, name);
+        let (roots, extras) = (Roots::load(path, &workspace), Extras::load(path, &workspace));
+        let program = TsProgram { tsconfig: path.to_path_buf(), roots, extras, types: OnceLock::new(), emit: OnceLock::new(), direct: OnceLock::new(), referenced: OnceLock::new() };
+        self.loaded_programs.lock().unwrap().entry(path.to_path_buf()).or_insert(Arc::new(program)).clone()
+    }
 
     /// The TypeScript programs to look for a file in at `dir`: the tsconfigs
     /// (any `tsconfig*.json`) in it, and the projects they reference (a
@@ -1412,20 +1436,15 @@ impl Resolvers {
         if let Some(programs) = self.programs.lock().unwrap().get(dir) {
             return programs.clone();
         }
-        let mut found: Vec<PathBuf> = self.disk.listed(dir).tsconfigs.clone();
-        let mut programs = vec![];
-        while programs.len() < found.len().min(64) {
-            let tsconfig = found[programs.len()].clone();
-            // A base config in a workspace package, as for `paths`.
-            let workspace = |name: &str| self.workspaces.linked(&tsconfig, name);
-            let (roots, extras) = (Roots::load(&tsconfig, &workspace), Extras::load(&tsconfig, &workspace));
-            for r in &extras.references {
-                if !found.contains(r) && r.is_file() {
-                    found.push(r.clone());
-                }
-            }
-            programs.push(Arc::new(TsProgram { tsconfig, roots, extras, types: OnceLock::new(), emit: OnceLock::new(), referenced: OnceLock::new() }));
+        let mut programs: Vec<Arc<TsProgram>> = self.disk.listed(dir).tsconfigs.iter().map(|tsconfig| self.program_at(tsconfig)).collect();
+        let mut seen: rustc_hash::FxHashSet<*const TsProgram> = programs.iter().map(Arc::as_ptr).collect();
+        let mut at = 0;
+        while at < programs.len().min(64) {
+            let referenced = self.direct(&programs[at]);
+            programs.extend(referenced.into_iter().filter(|p| seen.insert(Arc::as_ptr(p))));
+            at += 1;
         }
+        programs.truncate(64);
         self.programs.lock().unwrap().entry(dir.to_path_buf()).or_insert(Arc::new(programs)).clone()
     }
 
@@ -1501,20 +1520,13 @@ impl Resolvers {
     fn referenced<'p>(&self, program: &'p TsProgram) -> &'p [Arc<TsProgram>] {
         program.referenced.get_or_init(|| {
             let mut found: Vec<Arc<TsProgram>> = vec![];
-            let mut queue: std::collections::VecDeque<PathBuf> = program.extras.references.iter().cloned().collect();
-            while let Some(path) = queue.pop_front().filter(|_| found.len() < 256) {
-                if path == program.tsconfig || found.iter().any(|p| p.tsconfig == path) || !path.is_file() {
-                    continue;
+            let mut seen: rustc_hash::FxHashSet<*const TsProgram> = std::iter::once(std::ptr::from_ref(program)).collect();
+            let mut queue: std::collections::VecDeque<Arc<TsProgram>> = self.direct(program).into();
+            while let Some(project) = queue.pop_front().filter(|_| found.len() < 256) {
+                if seen.insert(Arc::as_ptr(&project)) {
+                    queue.extend(self.direct(&project));
+                    found.push(project);
                 }
-                // The one its own directory has, when it is called tsconfig*.json.
-                let known = path.parent().and_then(|dir| self.programs_in(dir).iter().find(|p| p.tsconfig == path).cloned());
-                let project = known.unwrap_or_else(|| {
-                    let workspace = |name: &str| self.workspaces.linked(&path, name);
-                    let (roots, extras) = (Roots::load(&path, &workspace), Extras::load(&path, &workspace));
-                    Arc::new(TsProgram { tsconfig: path.clone(), roots, extras, types: OnceLock::new(), emit: OnceLock::new(), referenced: OnceLock::new() })
-                });
-                queue.extend(project.extras.references.iter().cloned());
-                found.push(project);
             }
             found
         })
@@ -1712,6 +1724,14 @@ impl Resolvers {
         from.parent().is_some_and(|dir| self.node_modules_from(dir).iter().any(|m| !matches!(self.disk.entry(&m.join(pkg)), Entry::Nothing)))
     }
 
+    /// Whether other conditions can change how the resolver finds package
+    /// `pkg` from `from`: they choose among the entries of a package that is
+    /// there, one installed or linked above the file, or the file's own.
+    /// Plug'n'Play and extra module directories keep packages elsewhere.
+    fn conditions_matter(&self, from: &Path, pkg: &str) -> bool {
+        self.main.options().yarn_pnp || !self.aliases.modules.is_empty() || self.has_entry(from, pkg) || self.workspaces.own(from, pkg).is_some()
+    }
+
     fn resolve_file(&self, from: &Path, spec: &str) -> Result<Resolution, ResolveError> {
         let variant = self.variant(from);
         let main = variant.as_ref().map_or(&self.main, |v| &v.main);
@@ -1785,6 +1805,7 @@ fn make_resolver(root: &Path, opts: &Options) -> Result<Resolvers> {
         conditions: Mutex::default(),
         unscanned: OnceLock::new(),
         programs: Mutex::default(),
+        loaded_programs: Mutex::default(),
         exports: Mutex::default(),
         exported: Mutex::default(),
         node_modules: Mutex::default(),
@@ -2423,7 +2444,8 @@ fn resolve(resolver: &Resolvers, from: &Path, spec: &str, fallback: Option<&Fall
             // file is missing; TypeScript moves on to the next one. Leaving
             // out the condition that matched makes the next one match.
             let variant = resolver.variant(from);
-            for r in variant.as_ref().map_or(&resolver.without_condition, |v| &v.without_condition) {
+            let without = variant.as_ref().map_or(&resolver.without_condition, |v| &v.without_condition);
+            for r in without.iter().filter(|_| resolver.conditions_matter(from, package_name(spec))) {
                 if let Ok(res) = r.resolve_file(from, spec) {
                     return Some(classify(res.path(), spec));
                 }
@@ -3166,16 +3188,12 @@ fn conditioned(resolver: &Resolvers, reached: &Reached, elsewhere: &Holding, f: 
 fn resolve_conditioned(resolver: &Resolvers, from: &Path, spec: &str, variant: &Variant) -> Option<Target> {
     let internal = spec.starts_with('#');
     let pkg = package_name(spec);
-    // Conditions choose among the entries of a package that is there: one
-    // installed or linked above the file, a workspace package an install
-    // links, or the file's own. Without one nothing changes with them, and
-    // the lookup that failed isn't made again (Plug'n'Play and extra module
-    // directories keep their packages elsewhere: those are looked up).
-    let elsewhere = resolver.main.options().yarn_pnp || !resolver.aliases.modules.is_empty();
-    let installed = resolver.has_entry(from, pkg);
-    if !internal && !elsewhere && !installed && resolver.workspaces.link(from, pkg).is_none() && resolver.workspaces.own(from, pkg).is_none() {
+    // Nothing changes with other conditions unless the package is there, or
+    // is a workspace package that an install links.
+    if !internal && !resolver.conditions_matter(from, pkg) && resolver.workspaces.link(from, pkg).is_none() {
         return None;
     }
+    let installed = resolver.has_entry(from, pkg);
     let resolvers = || std::iter::once(&variant.main).chain(&variant.without_condition);
     if let Some(res) = resolvers().find_map(|r| r.resolve_file(from, spec).ok()) {
         return Some(classify(res.path(), spec));
@@ -3578,9 +3596,16 @@ impl<'a> Programs<'a> {
             }
             groups[at].projects.push(p.clone());
         }
-        // Few groups resolve any of the failed imports: only those are walked.
-        groups.par_iter_mut().for_each(|g| (g.targets, g.partly) = Programs::targets(resolver, &g.projects[0], &specs));
-        groups.retain(|g| g.targets.keys().any(|spec| failing.contains(spec)));
+        // Few groups resolve any of the failed imports: only those are
+        // walked, and asked where the other names lead.
+        groups.par_iter_mut().for_each(|g| (g.targets, g.partly) = Programs::targets(resolver, &g.projects[0], &failing));
+        groups.retain(|g| !g.targets.is_empty());
+        let others: HashSet<&str> = specs.difference(&failing).copied().collect();
+        groups.par_iter_mut().for_each(|g| {
+            let (targets, partly) = Programs::targets(resolver, &g.projects[0], &others);
+            g.targets.extend(targets);
+            g.partly.extend(partly);
+        });
         let by_path: HashMap<&Path, &Arc<Project>> = all.iter().map(|p| (p.tsconfig.as_path(), p)).collect();
         for g in &mut groups {
             let mut queue: Vec<&Path> = g.projects.iter().flat_map(|p| p.references()).map(PathBuf::as_path).collect();
