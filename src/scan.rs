@@ -2505,8 +2505,9 @@ fn imported_package(resolver: &Resolvers, from: &Path, spec: &str, conditions: &
     if !spec.starts_with('#') {
         return None;
     }
-    let package = from.ancestors().skip(1).take_while(|d| d.starts_with(&resolver.root)).find(|d| d.join("package.json").is_file())?;
-    let json: Value = serde_json::from_slice(&std::fs::read(package.join("package.json")).ok()?).ok()?;
+    // The nearest package.json, as read once for the directories below it.
+    let manifest = resolver.disk.manifest_above(from.parent()?, &resolver.root)?;
+    let (package, json) = (manifest.dir.as_path(), manifest.json.as_ref()?);
     let (target, star) = entry_of(json.get("imports")?, spec)?;
     let name = named(target, conditions)?;
     let name = star.map_or(name.to_string(), |star| name.replace('*', star));
