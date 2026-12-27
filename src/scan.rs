@@ -32,6 +32,12 @@ use crate::sfc;
 pub const SOURCE_EXTS: &[&str] =
     &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "vue", "svelte"];
 
+/// Files a bundler loads that are neither code nor JSON, by extension.
+const ASSET_EXTS: &[&str] = &[
+    "css", "scss", "sass", "less", "styl", "pcss", "postcss", "svg", "png", "jpg", "jpeg", "gif", "webp", "avif", "ico", "bmp", "woff", "woff2", "ttf",
+    "eot", "otf", "mp3", "mp4", "wav", "webm", "ogg", "wasm", "txt", "md", "mdx", "html", "yaml", "yml", "toml", "csv", "pdf", "graphql", "gql", "glsl",
+];
+
 const NODE_BUILTINS: &[&str] = &[
     "_http_agent", "_http_client", "_http_common", "_http_incoming", "_http_outgoing",
     "_http_server", "_stream_duplex", "_stream_passthrough", "_stream_readable",
@@ -1973,6 +1979,7 @@ impl DirMemo {
             None => {
                 let t = resolve(resolver, from, spec, self.fallback.as_deref());
                 let t = if matches!(t, Some(Target::Unresolved)) { resolve_substituted(resolver, from, spec).or(t) } else { t };
+                let t = t.map(|t| there(resolver, spec, t).unwrap_or(Target::Unresolved));
                 self.targets.insert(spec.to_string(), t.clone());
                 t
             }
@@ -2139,6 +2146,7 @@ impl DirMemo {
                     let t = found.map(|res| classify(res.path(), spec));
                     let conditions = if package && t.is_none() { resolver.conditions_of(&projects[index].tsconfig) } else { None };
                     let t = t.or_else(|| resolve_with_conditions(resolver, from, spec, conditions.as_deref()?));
+                    let t = t.and_then(|t| there(resolver, spec, t));
                     self.project_targets.insert(key, t.clone());
                     t
                 }
@@ -2302,6 +2310,34 @@ fn classify(p: &Path, spec: &str) -> Target {
         from_path.unwrap_or_else(|| spec.to_string())
     };
     Target::Npm(pkg)
+}
+
+/// `target`, unless it is a declaration of the project's own that stands for
+/// a missing asset: `styles.css.d.ts` says what importing `styles.css`
+/// gives, not that a build has made the file, and no compiler makes it. The
+/// asset is what the package's `exports` name for the import besides
+/// declarations, when they name nothing but assets; without such `exports`,
+/// the file the declaration is beside.
+fn there(resolver: &Resolvers, spec: &str, target: Target) -> Option<Target> {
+    let Target::Local(found) = &target else { return Some(target) };
+    if !is_declaration(found) {
+        return Some(target);
+    }
+    let asset = |p: &Path| p.extension().and_then(|e| e.to_str()).is_some_and(|e| ASSET_EXTS.contains(&e));
+    let exported = || {
+        let package = resolver.disk.manifest_above(found.parent()?, &resolver.root).filter(|_| is_bare(spec))?;
+        let (json, name) = (package.json.as_ref()?, package_name(spec));
+        json.get("name").filter(|n| *n == name)?;
+        let named = targets_of(json.get("exports")?, &format!(".{}", &spec[name.len()..]), None, false);
+        let files: Vec<PathBuf> = named.iter().map(|(entry, _)| package.dir.join(entry)).filter(|file| !is_declaration(file)).collect();
+        (!files.is_empty()).then_some(files)
+    };
+    let stands_for = exported().unwrap_or_else(|| {
+        let name = found.to_str().unwrap_or_default();
+        [".d.ts", ".d.mts", ".d.cts"].iter().find_map(|e| name.strip_suffix(e)).map(PathBuf::from).into_iter().collect()
+    });
+    let missing = !stands_for.is_empty() && stands_for.iter().all(|file| asset(file) && !file.is_file());
+    (!missing).then_some(target)
 }
 
 pub fn has_source_ext(p: &Path) -> bool {
@@ -3117,7 +3153,7 @@ fn conditioned(resolver: &Resolvers, reached: &Reached, elsewhere: &Holding, f: 
             reaching.retain(|v| own.as_ref().is_none_or(|own| !Arc::ptr_eq(own, v)));
             reaching
         });
-        if let Some(t) = variants.iter().find_map(|v| resolve_conditioned(resolver, &f.path, &imp.specifier, v)) {
+        if let Some(t) = variants.iter().find_map(|v| there(resolver, &imp.specifier, resolve_conditioned(resolver, &f.path, &imp.specifier, v)?)) {
             answers.push((j, t));
         }
     }
@@ -3606,7 +3642,7 @@ impl<'a> Programs<'a> {
             // As TypeScript itself: nothing here stands in for the resolver.
             let requests = project.requests(spec, true);
             let (name, found) = requests.iter().filter(|c| possible(c)).find_map(|c| Some((c, resolve_named(resolver, &project.tsconfig, c)?)))?;
-            Some((*spec, classify(found.path(), spec), node && !named_in_full(name, found.path())))
+            Some((*spec, there(resolver, spec, classify(found.path(), spec))?, node && !named_in_full(name, found.path())))
         };
         let found: Vec<(&'a str, Target, bool)> = specs.iter().filter_map(target).collect();
         let partly = found.iter().filter(|(_, _, partly)| *partly).map(|(spec, _, _)| *spec).collect();

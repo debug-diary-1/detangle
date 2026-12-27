@@ -191,6 +191,43 @@ fn a_list_of_exports_targets_gives_the_first_file_that_is_there_in_an_installed_
     }
 }
 
+/// A declaration for an asset (`styles.css.d.ts`, or the `types` beside a
+/// stylesheet in `exports`) says what importing it gives, not that the file
+/// is there: a stylesheet that isn't built is reported, on a fresh clone and
+/// once the package is linked, and resolves when it is built. A declaration
+/// of anything else stands for its module, as for TypeScript.
+#[test]
+fn a_declaration_does_not_stand_for_a_missing_asset() {
+    let dir = std::env::temp_dir().join(format!("detangle-asset-declarations-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    copy_dir(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/asset-declarations"), &dir);
+    let targets = |styles: &str, theme: &str| {
+        let expected = [
+            ("./a.css", "unresolvable"),
+            ("./c.svg", "unresolvable"),
+            ("./foo.types", "src/foo.types.d.ts"),
+            ("@x/ui/styles.css", styles),
+            ("@x/ui/plain.css", "unresolvable"),
+            ("@x/ui/theme", theme),
+            ("@x/ui/js", "packages/ui/types/js.d.ts"),
+            ("@x/ui/ok.css", "packages/ui/ok.css.d.ts"),
+        ];
+        assert_eq!(targets_of(&dir, "src/m.ts"), resolved(&expected));
+    };
+    targets("unresolvable", "unresolvable");
+    #[cfg(unix)]
+    {
+        std::fs::create_dir_all(dir.join("node_modules/@x")).unwrap();
+        std::os::unix::fs::symlink("../../packages/ui", dir.join("node_modules/@x/ui")).unwrap();
+        targets("unresolvable", "unresolvable");
+    }
+    std::fs::create_dir_all(dir.join("packages/ui/dist")).unwrap();
+    std::fs::write(dir.join("packages/ui/dist/theme.css"), "").unwrap();
+    std::fs::write(dir.join("packages/ui/styles.css"), "").unwrap();
+    targets("packages/ui/styles.css.d.cts", "packages/ui/types/theme.d.ts");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn a_list_of_exports_targets_stays_nodes_in_javascript_that_no_tsconfig_takes_in() {
     // A JavaScript file that a tsconfig takes in (`allowJs`) has its imports
