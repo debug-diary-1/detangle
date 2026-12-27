@@ -21,6 +21,7 @@
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 /// The workspace roots found so far. Everything is read on first use, so a
@@ -34,6 +35,8 @@ pub struct Workspaces {
     roots: RwLock<HashMap<PathBuf, Arc<Once>>>,
     /// Whether the directory a link points at is there.
     there: RwLock<HashMap<PathBuf, bool>>,
+    /// Whether one that was asked about isn't.
+    missing: AtomicBool,
     /// The package a directory's files can import by its own name: the name
     /// and directory of the nearest package.json, if it has `exports`.
     own: RwLock<HashMap<PathBuf, Option<Arc<Own>>>>,
@@ -95,13 +98,23 @@ impl Workspaces {
         Some(links.find(|target| self.is_dir(target)).map_or((nearest.clone(), false), |further| (further.clone(), true)))
     }
 
+    /// Whether `link`, asked before, passed over a nearer link for `pkg`.
+    pub fn further_up(&self, from: &Path, pkg: &str) -> bool {
+        self.missing.load(Ordering::Relaxed) && self.link(from, pkg).is_some_and(|(_, further_up)| further_up)
+    }
+
     /// Whether `target`, where a link points, is a directory: asked of the
     /// disk once, as every import of the package asks it.
     fn is_dir(&self, target: &Path) -> bool {
         if let Some(there) = self.there.read().unwrap().get(target) {
             return *there;
         }
-        *self.there.write().unwrap().entry(target.to_path_buf()).or_insert_with(|| target.is_dir())
+        *self.there.write().unwrap().entry(target.to_path_buf()).or_insert_with(|| {
+            let there = target.is_dir();
+            // Under the lock: who is told that one is missing finds this set.
+            self.missing.fetch_or(!there, Ordering::Relaxed);
+            there
+        })
     }
 
     /// The directory of the package `from` is a file of, when `pkg` is that

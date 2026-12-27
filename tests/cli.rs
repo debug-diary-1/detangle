@@ -3824,3 +3824,26 @@ fn a_workspace_package_with_exports_resolves_only_through_them() {
     let note = "note: 21 imports point at build output that isn't there (packages/core/dist/, packages/mainly/dist/, packages/deep/dist/, packages/typed/dist/, packages/typed/types/): build the project and run again\n";
     assert!(err.contains(note), "{err}");
 }
+
+/// Two files of one directory with the same import, one that TypeScript
+/// reads and one that only Node does: each has the answer of its reader,
+/// whichever of them a run comes to first.
+#[test]
+fn files_of_one_directory_resolve_an_import_each_for_itself() {
+    let imports = "import 'list/x';\nimport 'sync';\n";
+    let dir = affected_project(
+        "one-directory",
+        &[
+            ("package.json", r#"{ "name": "o", "dependencies": { "list": "1.0.0", "sync": "1.0.0" } }"#),
+            ("node_modules/list/package.json", r#"{ "name": "list", "version": "1.0.0", "exports": { "./*": ["./gone/*.js", "./there/*.js"] } }"#),
+            ("node_modules/list/there/x.js", ""),
+            ("node_modules/sync/package.json", r#"{ "name": "sync", "version": "1.0.0", "exports": { ".": { "module-sync": "./index.js" } } }"#),
+            ("node_modules/sync/index.js", ""),
+            ("src/a.ts", imports),
+            ("src/b.js", imports),
+        ],
+    );
+    let found = [targets_of(&dir, "src/a.ts"), targets_of(&dir, "src/b.js")];
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(found, [resolved(&[("list/x", "list"), ("sync", "unresolvable")]), resolved(&[("list/x", "unresolvable"), ("sync", "sync")])]);
+}

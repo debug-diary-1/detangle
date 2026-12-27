@@ -1891,7 +1891,8 @@ impl ScannedFile {
 
 /// Resolutions for the directory a thread is working in. A resolution
 /// depends only on the importing file's directory, the tsconfig that governs
-/// the file and the specifier, and files of one directory are mostly
+/// the file and the specifier (and on more of the file as `targets` and
+/// `by_program` say), and files of one directory are mostly
 /// resolved together on one thread (the walker hands a thread a whole
 /// directory), so imports repeated across a directory's files resolve once.
 #[derive(Default)]
@@ -1941,7 +1942,9 @@ struct DirMemo {
     /// whether the directory's package.json makes its files ES modules.
     node_names: Option<Option<Arc<Fallback>>>,
     es_package: Option<bool>,
-    targets: rustc_hash::FxHashMap<String, Option<Target>>,
+    /// Apart for JavaScript files, which are read as Node reads them when no
+    /// tsconfig takes them in.
+    targets: [rustc_hash::FxHashMap<String, Option<Target>>; 2],
 }
 
 thread_local! {
@@ -1990,18 +1993,21 @@ impl DirMemo {
             self.in_full.clear();
             self.node_names = None;
             self.es_package = None;
-            self.targets.clear();
+            self.targets.iter_mut().for_each(|targets| targets.clear());
         }
     }
 
     fn resolve(&mut self, resolver: &Resolvers, from: &Path, spec: &str, flags: ImportFlags) -> Option<Target> {
-        let t = match self.targets.get(spec) {
+        let js = usize::from(is_javascript(from));
+        let t = match self.targets[js].get(spec) {
             Some(t) => t.clone(),
             None => {
                 let t = resolve(resolver, from, spec, self.fallback.as_deref());
                 let t = if matches!(t, Some(Target::Unresolved)) { resolve_substituted(resolver, from, spec).or(t) } else { t };
                 let t = t.map(|t| there(resolver, spec, t).unwrap_or(Target::Unresolved));
-                self.targets.insert(spec.to_string(), t.clone());
+                if !by_program(resolver, from, spec, &t) {
+                    self.targets[js].insert(spec.to_string(), t.clone());
+                }
                 t
             }
         };
@@ -2178,6 +2184,22 @@ impl DirMemo {
         }
         None
     }
+}
+
+/// Whether what `spec` in `from` resolves to, `target`, hangs on the
+/// programs that name the file and on whether it is an ES module: an import
+/// of the file's own package that failed or is taken to the source of its
+/// output (`resolve_own_output`), or one of a file in a package found past
+/// a nearer link to a directory that isn't there (`resolve_unlinked`).
+fn by_program(resolver: &Resolvers, from: &Path, spec: &str, target: &Option<Target>) -> bool {
+    if !is_bare(spec) || matches!(target, None | Some(Target::Builtin(_))) || (matches!(target, Some(Target::Npm(_))) && !resolver.preserve_symlinks) {
+        return false;
+    }
+    let pkg = package_name(spec);
+    let manifest = from.parent().and_then(|dir| resolver.disk.manifest_above(dir, &resolver.root));
+    let own = manifest.as_ref().and_then(|m| m.json.as_ref()).is_some_and(|json| if spec.starts_with('#') { json.get("imports").is_some() } else { json["name"] == pkg && json.get("exports").is_some() });
+    let further_up = || spec != pkg && !resolver.has_entry(from, pkg) && resolver.workspaces.further_up(from, pkg);
+    (own || further_up()) && (*target == Some(Target::Unresolved) || resolver.resolve_file(from, spec).is_err())
 }
 
 /// Whether an import of `spec` in `from` takes a name of a tsconfig with
@@ -4963,5 +4985,72 @@ export const f = (x) => [module.require("./g"), process.getBuiltinModule("fs"), 
         let s = t.session();
         assert!(s.is_member_dir(&t.0) && s.is_member_dir(&t.path("src")) && s.is_member_dir(&t.path("src/a")));
         assert!(!s.is_member_dir(&t.path(".next")) && !s.is_member_dir(&t.path("src/a/b")));
+    }
+
+    /// What an import resolves to can hang on the importing file, not only
+    /// on its directory and tsconfig: the program that names the file,
+    /// whether it is an ES module, and whether Node alone reads it. In
+    /// whichever order the files of a directory come, each has its own answer.
+    #[test]
+    fn files_of_one_directory_have_their_own_answers_in_any_order() {
+        let lock = "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      lib:\n        specifier: workspace:*\n        version: link:packages/lib\n\n  app:\n    dependencies:\n      lib:\n        specifier: workspace:*\n        version: link:../packages/lib/build\n\n  packages/lib: {}\n";
+        let own = "import 'own';";
+        let t = Tmp::new(
+            "dir-memo",
+            &[
+                ("pnpm-lock.yaml", lock),
+                ("pnpm-workspace.yaml", "packages: ['app', 'packages/*']\n"),
+                ("package.json", r#"{ "name": "root" }"#),
+                // A package's import of its own output: by program, and by the kind of module.
+                ("own/package.json", r#"{ "name": "own", "type": "module", "exports": { ".": { "import": "./dist/index.js", "require": "./dist/legacy.cjs" } } }"#),
+                ("own/tsconfig.json", r#"{ "compilerOptions": { "module": "nodenext" } }"#),
+                ("own/tsconfig.build.json", r#"{ "compilerOptions": { "module": "nodenext", "rootDir": "src", "outDir": "dist" }, "include": ["src"], "exclude": ["**/*.test.ts"] }"#),
+                ("own/src/index.ts", ""),
+                ("own/src/legacy.cts", ""),
+                ("own/src/a.ts", own),
+                ("own/src/a.test.ts", own),
+                ("own/src/b.cts", own),
+                // A list of targets, and `module-sync`: TypeScript's reading and Node's.
+                ("node_modules/list/package.json", r#"{ "name": "list", "exports": { "./*": ["./gone/*.js", "./there/*.js"] } }"#),
+                ("node_modules/list/there/x.js", ""),
+                ("node_modules/sync/package.json", r#"{ "name": "sync", "exports": { ".": { "module-sync": "./index.js" } } }"#),
+                ("node_modules/sync/index.js", ""),
+                ("plain/a.ts", "import 'list/x'; import 'sync';"),
+                ("plain/b.js", "import 'list/x'; import 'sync';"),
+                // A package past a nearer link to a directory that isn't there: an ES module names its file in full.
+                ("packages/lib/package.json", r#"{ "name": "lib" }"#),
+                ("packages/lib/sub.ts", ""),
+                ("app/package.json", r#"{ "name": "app" }"#),
+                ("app/tsconfig.json", r#"{ "compilerOptions": { "module": "nodenext" } }"#),
+                ("app/m.mts", "import 'lib/sub';"),
+                ("app/c.cts", "import 'lib/sub';"),
+            ],
+        );
+        let (local, npm) = (|rel: &str| Target::Local(t.path(rel)), |name: &str| Target::Npm(name.into()));
+        let expected = [
+            ("own/src/a.ts", vec![local("own/src/index.ts")]),
+            ("own/src/a.test.ts", vec![Target::Unresolved]),
+            ("own/src/b.cts", vec![local("own/src/legacy.cts")]),
+            ("plain/a.ts", vec![npm("list"), Target::Unresolved]),
+            ("plain/b.js", vec![Target::Unresolved, npm("sync")]),
+            ("app/m.mts", vec![Target::Unresolved]),
+            ("app/c.cts", vec![local("packages/lib/sub.ts")]),
+        ];
+        // Each file alone, with a resolver of its own, then every order of two.
+        let resolve = |rels: &[&str]| -> Vec<Vec<Target>> {
+            let resolver = make_resolver(&t.0, &Options::default()).unwrap();
+            let targets = |rel: &&str| {
+                let (mut f, _) = parse_file(t.path(rel), None, None, &Detect::default());
+                f.resolve(&resolver);
+                f.imports.into_iter().map(|i| i.target).collect()
+            };
+            rels.iter().map(targets).collect()
+        };
+        for (file, targets) in &expected {
+            assert_eq!(resolve(&[file]), std::slice::from_ref(targets), "{file}");
+            for (other, others) in &expected {
+                assert_eq!(resolve(&[file, other, file]), [targets.clone(), others.clone(), targets.clone()], "{file}, then {other}");
+            }
+        }
     }
 }
