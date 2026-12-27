@@ -2628,7 +2628,8 @@ fn fix_refuses_a_second_run_on_a_project_while_one_is_running() {
     // The check starts another fix on the project, while the first holds it.
     std::fs::write(
         dir.join("check.sh"),
-        format!("'{}' fix --dry-run > nested.out 2> nested.err; echo $? > nested.code\n", env!("CARGO_BIN_EXE_detangle")),
+        // (with --cache, which makes a node_modules the project didn't have)
+        format!("'{}' fix --dry-run --cache > nested.out 2> nested.err; echo $? > nested.code\n", env!("CARGO_BIN_EXE_detangle")),
     ).unwrap();
     let (r, err, code) = fix_raw(&dir, CHECKED, &[]);
     assert_eq!(code, Some(0), "{err}");

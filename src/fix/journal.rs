@@ -93,14 +93,13 @@ pub struct Journal {
     recorded: HashSet<String>,
 }
 
-/// Where the journal of the project at `root` lives: with the parse cache
-/// when the project has a `node_modules`, else in the user's cache
+/// Where the journal of the project at `root` lives: in the user's cache
 /// directory, else in the project. Never somewhere another user can write:
 /// the journal says which files to write on the next run.
 pub fn location(root: &Path) -> PathBuf {
-    if root.join("node_modules").is_dir() {
-        return root.join("node_modules/.cache/detangle/fix-progress.jsonl");
-    }
+    // The same place whatever the project holds at the moment: not in
+    // node_modules, which an install replaces and which comes and goes.
+    let root = &dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from).filter(|p| p.is_absolute());
     let cache = if cfg!(windows) {
         var("LOCALAPPDATA")
@@ -284,6 +283,23 @@ impl Journal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_journal_is_in_one_place_whether_or_not_packages_are_installed() {
+        let dir = std::env::temp_dir().join(format!("detangle-journal-place-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let before = location(&dir);
+        std::fs::create_dir_all(dir.join("node_modules/.cache/detangle")).unwrap();
+        assert_eq!(location(&dir), before);
+        assert!(!before.starts_with(dir.join("node_modules")));
+        // Holding the lock, a second one for the project is refused.
+        let journal = dir.join("lock-test/j.jsonl");
+        let held = lock(&journal).unwrap();
+        assert!(lock(&journal).unwrap_err().to_string().contains("another `detangle fix`"));
+        drop(held);
+        lock(&journal).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn starts_clean_over_a_header_cut_short() {
