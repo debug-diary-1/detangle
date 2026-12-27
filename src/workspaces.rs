@@ -206,10 +206,10 @@ impl Workspaces {
 const DECLARED: [&str; 3] = ["dependencies", "devDependencies", "optionalDependencies"];
 
 /// Whether a dependency's version in package.json is one an install takes
-/// from the registry: a range, a tag or an alias, not a directory or a
-/// workspace package.
+/// from the registry: a range, a tag, an alias or an entry of the
+/// workspace's catalog, not a directory or a workspace package.
 fn from_registry(version: &str) -> bool {
-    const LOCAL: [&str; 8] = ["workspace:", "link:", "file:", "portal:", "catalog:", ".", "/", "~/"];
+    const LOCAL: [&str; 7] = ["workspace:", "link:", "file:", "portal:", ".", "/", "~/"];
     !LOCAL.iter().any(|prefix| version.starts_with(prefix))
 }
 

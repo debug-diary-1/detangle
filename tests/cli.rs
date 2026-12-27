@@ -3895,3 +3895,21 @@ fn a_tsconfig_below_a_directory_with_glob_characters_names_its_files() {
         assert!(wrong.is_empty(), "{name}: {wrong:#?}");
     }
 }
+
+/// A version of `catalog:` in a package.json is one from the registry, kept
+/// in the workspace's catalog: an ES module under `nodenext` takes such a
+/// package for the package, not for a folder of its name under `baseUrl`.
+#[test]
+fn a_catalog_version_is_one_from_the_registry() {
+    let dir = std::env::temp_dir().join(format!("detangle-catalog-{}", std::process::id()));
+    for version in ["^7.0.0", "catalog:", "catalog:build"] {
+        let _ = std::fs::remove_dir_all(&dir);
+        copy_dir(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tsconfig-declared-package"), &dir);
+        let package = std::fs::read_to_string(dir.join("package.json")).unwrap();
+        std::fs::write(dir.join("package.json"), package.replace("^7.0.0", version)).unwrap();
+        let found = (targets_of(&dir, "src/main.ts"), targets_of(&dir, "vite/tests/a.spec.ts").remove(0));
+        let missing = ("vite".to_string(), "unresolvable".to_string());
+        assert_eq!(found, (vec![missing.clone(), ("vite/index.js".to_string(), "vite/index.ts".to_string())], missing), "{version}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
