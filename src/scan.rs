@@ -564,7 +564,10 @@ impl Session {
         let r = &self.resolver;
         if r.use_custom_conditions && r.manual_tsconfig.is_none() {
             let reached = Reached::new(&self.files);
-            let elsewhere = r.conditioning(&self.tsconfigs);
+            // The programs anywhere in the project are only asked about a
+            // bare import that failed: without one, none is walked.
+            let failing = |f: &ScannedFile| f.imports.iter().any(|imp| imp.target == Target::Unresolved && is_bare(&imp.specifier));
+            let elsewhere = if self.files.par_iter().any(failing) { r.conditioning(&self.tsconfigs, &reached) } else { vec![] };
             // Read first: what a program holds follows from every file's imports.
             self.conditioned = self
                 .files
@@ -1098,6 +1101,9 @@ struct Unlisted {
 /// Programs whose tsconfig sets `customConditions`, each with its resolvers.
 type Conditions = Arc<Vec<(Arc<TsProgram>, Arc<Variant>)>>;
 
+/// Such programs with, for each scanned file, whether the program has it.
+type Holding = Vec<(Arc<TsProgram>, Arc<Variant>, Arc<OnceLock<Vec<bool>>>)>;
+
 /// `main` and `without_condition` with extra leading condition names.
 struct Variant {
     main: Resolver,
@@ -1375,13 +1381,19 @@ impl Resolvers {
     /// with `customConditions` anywhere in the project (`conditioning`): a
     /// tool beside the application that imports the application's files
     /// has them in its program as well.
-    fn conditions_reaching(&self, reached: &Reached, elsewhere: &Conditions, file: &Path) -> Vec<Arc<Variant>> {
+    fn conditions_reaching(&self, reached: &Reached, elsewhere: &Holding, file: &Path) -> Vec<Arc<Variant>> {
         let mut found: Vec<Arc<Variant>> = vec![];
         let Some(dir) = file.parent() else { return found };
         let above = self.conditions_above(dir);
         let js = is_javascript(file);
-        for (program, v) in above.iter().chain(elsewhere.iter()).filter(|(p, _)| p.roots.allow_js || !js) {
+        for (program, v) in above.iter().filter(|(p, _)| p.roots.allow_js || !js) {
             if !found.iter().any(|f| Arc::ptr_eq(f, v)) && reached.by(self, program, file) && !program.roots.contains(file) {
+                found.push(v.clone());
+            }
+        }
+        let Some(i) = reached.position(file).filter(|_| !elsewhere.is_empty()) else { return found };
+        for (program, v, inside) in elsewhere.iter().filter(|(p, _, _)| p.roots.allow_js || !js) {
+            if !found.iter().any(|f| Arc::ptr_eq(f, v)) && inside.get().is_some_and(|inside| inside[i]) && !program.roots.contains(file) {
                 found.push(v.clone());
             }
         }
@@ -1399,13 +1411,19 @@ impl Resolvers {
     }
 
     /// The programs of `tsconfigs`, the project's, that set
-    /// `customConditions`, with those conditions.
-    fn conditioning(&self, tsconfigs: &[PathBuf]) -> Conditions {
+    /// `customConditions`, with those conditions and the scanned files each
+    /// has: worked out here, on all threads, so that asking for a file
+    /// costs a lookup.
+    fn conditioning(&self, tsconfigs: &[PathBuf], reached: &Reached) -> Holding {
         let program = |tsconfig: &PathBuf| {
             let variant = self.variant_of(tsconfig)?;
             Some((self.programs_in(tsconfig.parent()?).iter().find(|p| p.tsconfig == *tsconfig)?.clone(), variant))
         };
-        Arc::new(tsconfigs.iter().filter_map(program).collect())
+        let programs: Vec<(Arc<TsProgram>, Arc<Variant>)> = tsconfigs.iter().filter_map(program).collect();
+        if programs.len() > 1 {
+            reached.link();
+        }
+        programs.into_par_iter().map(|(p, v)| (reached.held(self, &p), p, v)).map(|(inside, p, v)| (p, v, inside)).collect()
     }
 
     /// The programs of the tsconfigs in `dir` and in each directory above it
@@ -2894,14 +2912,20 @@ fn resolve_unlinked(resolver: &Resolvers, from: &Path, spec: &str, variant: Opti
 /// tsconfig naming it: TypeScript compiles what the named files import with
 /// the same options. A file that no program reaches keeps Node's conditions,
 /// and its import of an unbuilt entry stays unresolved.
-fn conditioned(resolver: &Resolvers, reached: &Reached, elsewhere: &Conditions, f: &ScannedFile) -> Vec<(usize, Target)> {
+fn conditioned(resolver: &Resolvers, reached: &Reached, elsewhere: &Holding, f: &ScannedFile) -> Vec<(usize, Target)> {
     let mut answers = vec![];
     let mut variants = None;
     for (j, imp) in f.imports.iter().enumerate() {
         if imp.target != Target::Unresolved || !is_bare(&imp.specifier) {
             continue;
         }
-        let variants = variants.get_or_insert_with(|| resolver.conditions_reaching(reached, elsewhere, &f.path));
+        // Not the conditions of the file's own tsconfig again: with those it failed.
+        let variants = variants.get_or_insert_with(|| {
+            let own = resolver.variant(&f.path);
+            let mut reaching = resolver.conditions_reaching(reached, elsewhere, &f.path);
+            reaching.retain(|v| own.as_ref().is_none_or(|own| !Arc::ptr_eq(own, v)));
+            reaching
+        });
         if let Some(t) = variants.iter().find_map(|v| resolve_conditioned(resolver, &f.path, &imp.specifier, v)) {
             answers.push((j, t));
         }
@@ -2913,20 +2937,31 @@ fn conditioned(resolver: &Resolvers, reached: &Reached, elsewhere: &Conditions, 
 /// `exports` or `imports` as installed, else through the `exports` of a
 /// workspace package that nothing links yet.
 fn resolve_conditioned(resolver: &Resolvers, from: &Path, spec: &str, variant: &Variant) -> Option<Target> {
+    let internal = spec.starts_with('#');
+    let pkg = package_name(spec);
+    // Conditions choose among the entries of a package that is there: one
+    // installed or linked above the file, a workspace package an install
+    // links, or the file's own. Without one nothing changes with them, and
+    // the lookup that failed isn't made again (Plug'n'Play and extra module
+    // directories keep their packages elsewhere: those are looked up).
+    let elsewhere = resolver.main.options().yarn_pnp || !resolver.aliases.modules.is_empty();
+    let installed = from.parent().is_some_and(|dir| resolver.node_modules_from(dir).iter().any(|modules| modules.join(pkg).symlink_metadata().is_ok()));
+    if !internal && !elsewhere && !installed && resolver.workspaces.link(from, pkg).is_none() && resolver.workspaces.own(from, pkg).is_none() {
+        return None;
+    }
     let resolvers = || std::iter::once(&variant.main).chain(&variant.without_condition);
     if let Some(res) = resolvers().find_map(|r| r.resolve_file(from, spec).ok()) {
         return Some(classify(res.path(), spec));
     }
-    if spec.starts_with('#') {
+    if internal {
         // An entry that names a package: that package, with these conditions.
         let named = imported_package(resolver, from, spec, &variant.main.options().condition_names)?;
         return resolve_conditioned(resolver, from, &named, variant);
     }
-    let pkg = package_name(spec);
     // Installed or linked: what is there decides, a link that points at
     // nothing too. A linked package of the project's own is its `exports`
     // entry that is there, as before an install.
-    if from.ancestors().skip(1).any(|d| d.join("node_modules").join(pkg).symlink_metadata().is_ok()) {
+    if installed {
         let file = exported_file(resolver, from, &own_package(resolver, from, pkg, &resolver.node_modules_from(from.parent()?))?, spec, &variant.main.options().condition_names)?;
         return Some(if resolver.preserve_symlinks { Target::Npm(pkg.to_string()) } else { Target::Local(file) });
     }
