@@ -2814,6 +2814,28 @@ fn ambient_module_declarations_resolve_imports() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// An installed package that only names its declarations resolves by the
+/// older `typings` field as by `types`; TypeScript reads both.
+#[test]
+fn typings_is_read_as_types() {
+    let package = |field: &str| format!(r#"{{ "name": "{field}-only", "version": "1.0.0", "main": "", "{field}": "lib/core.d.ts" }}"#);
+    let dir = affected_project(
+        "typings",
+        &[
+            ("package.json", r#"{ "name": "t", "dependencies": { "types-only": "1.0.0", "typings-only": "1.0.0", "typings-gone": "1.0.0" } }"#),
+            ("node_modules/types-only/package.json", &package("types")),
+            ("node_modules/types-only/lib/core.d.ts", "export {};\n"),
+            ("node_modules/typings-only/package.json", &package("typings")),
+            ("node_modules/typings-only/lib/core.d.ts", "export {};\n"),
+            ("node_modules/typings-gone/package.json", r#"{ "name": "typings-gone", "version": "1.0.0", "typings": "gone.d.ts" }"#),
+            ("src/a.ts", "import type { A } from \"types-only\";\nimport { B } from \"typings-only\";\nimport type { C } from \"typings-gone\";\n"),
+        ],
+    );
+    let found = targets_of(&dir, "src/a.ts");
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(found, resolved(&[("types-only", "types-only"), ("typings-only", "typings-only"), ("typings-gone", "unresolvable")]));
+}
+
 /// A package that a package.json declares and that isn't installed is what
 /// an import of it is missing, also where the project has a `declare module`
 /// for it: it is reported until the install. A pattern for a package's files

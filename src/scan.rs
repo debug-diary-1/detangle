@@ -1752,7 +1752,7 @@ fn make_resolver(root: &Path, opts: &Options) -> Result<Resolvers> {
             (".cjs".into(), s(&[".cts", ".cjs"])),
         ],
         condition_names: r.condition_names.clone().unwrap_or_else(|| s(&["import", "require", "node", "default", "types"])),
-        main_fields: r.main_fields.clone().unwrap_or_else(|| s(&["module", "main", "types"])),
+        main_fields: r.main_fields.clone().unwrap_or_else(|| s(&["module", "main", "types", "typings"])),
         main_files: r.main_files.clone().unwrap_or_else(|| s(&["index"])),
         exports_fields: r.exports_fields.as_ref().map_or_else(|| vec![s(&["exports"])], |f| f.iter().map(|x| x.split('.').map(String::from).collect()).collect()),
         alias_fields: r.alias_fields.iter().map(|x| x.split('.').map(String::from).collect()).collect(),
