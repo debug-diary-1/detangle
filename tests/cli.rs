@@ -2566,3 +2566,36 @@ fn fix_continues_after_a_checked_change_and_a_failed_one_and_reports_its_checks(
     assert_eq!(checks[0]["runs"], 2, "{r}");
     assert_eq!(fix_file(&dir, "count").trim(), "6", "four runs before, two after");
 }
+
+#[cfg(unix)]
+#[test]
+fn fix_continues_a_search_begun_after_a_checked_change_and_reports_its_checks() {
+    let dir = fix_tree("interrupted-in-search", THREE_CYCLES);
+    let args = [CHECKED, &["--only", "type-only"]].concat();
+    let rejects = "grep -q 'import type' three/a.ts";
+    // Checked one change at a time, the first passes and the run is killed
+    // checking the second.
+    fix_counting_check(&dir, 3, rejects);
+    assert_eq!(fix_raw(&dir, &args, &[("DETANGLE_FIX_CHECKPOINT_SECS", "0")]).2, None);
+    // Continued, the three changes fail together; that is on record, and the
+    // run is killed in the search for the one to blame.
+    fix_counting_check(&dir, 7, rejects);
+    let (_, err, code) = fix_raw(&dir, &args, &[]);
+    assert_eq!(code, None, "{err}");
+    assert!(err.contains("1 of them checked"), "{err}");
+    let before: u32 = fix_file(&dir, "count").trim().parse().unwrap();
+    fix_counting_check(&dir, 0, rejects);
+    let (r, err, code) = fix_raw(&dir, &args, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(err.contains("continuing an interrupted fix: 3 change(s) so far, 1 of them checked"), "{err}");
+    let status = |s: &str| r["changes"].as_array().unwrap().iter().filter(|c| c["status"] == s).count();
+    assert_eq!((status("kept"), status("rejected")), (2, 1), "{r}");
+    assert_eq!(r["after"]["cycle_groups"], 1);
+    assert_eq!(fix_file(&dir, "three/a.ts"), THREE_CYCLES[4].1);
+    // The report counts the checks this run made, the untouched tree and the
+    // change that had passed among them.
+    let after: u32 = fix_file(&dir, "count").trim().parse().unwrap();
+    let checks = r["checks"].as_array().unwrap();
+    assert_eq!(checks[0]["runs"], after - before, "{r}");
+    assert!(after - before >= 3, "{} runs", after - before);
+}
