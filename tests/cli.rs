@@ -3998,3 +3998,32 @@ fn a_tsconfig_only_there_to_be_extended_is_no_program() {
     let wrong: Vec<_> = found.iter().zip(&want).filter(|((_, targets), want)| targets != *want).collect();
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+/// A declaration file named by its own name is what the import wants,
+/// whether or not the asset it is beside is there.
+#[test]
+fn a_declaration_beside_a_missing_asset_can_be_named_itself() {
+    let dir = affected_project(
+        "declaration-by-name",
+        &[
+            ("package.json", r#"{ "name": "d", "workspaces": ["packages/*"] }"#),
+            ("packages/ui/package.json", r#"{ "name": "ui" }"#),
+            ("packages/ui/icon.svg.d.ts", "export {};\n"),
+            ("src/logo.svg.d.ts", "export {};\n"),
+            ("src/style.css.d.ts", "export {};\n"),
+            ("src/a.ts", "import type L from \"./logo.svg.d.ts\";\n/// <reference path=\"style.css.d.ts\" />\nimport type I from \"ui/icon.svg.d.ts\";\n"),
+            // The assets themselves aren't there.
+            ("src/b.ts", "import \"./logo.svg\";\nimport \"./style.css\";\nimport \"ui/icon.svg\";\n"),
+        ],
+    );
+    let mut found = [targets_of(&dir, "src/a.ts"), targets_of(&dir, "src/b.ts")];
+    std::fs::remove_dir_all(&dir).unwrap();
+    found[0].sort();
+    assert_eq!(
+        found,
+        [
+            resolved(&[("./logo.svg.d.ts", "src/logo.svg.d.ts"), ("./style.css.d.ts", "src/style.css.d.ts"), ("ui/icon.svg.d.ts", "packages/ui/icon.svg.d.ts")]),
+            resolved(&[("./logo.svg", "unresolvable"), ("./style.css", "unresolvable"), ("ui/icon.svg", "unresolvable")]),
+        ]
+    );
+}

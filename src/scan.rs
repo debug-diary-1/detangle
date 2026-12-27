@@ -2416,10 +2416,11 @@ fn classify(p: &Path, spec: &str) -> Target {
 /// gives, not that a build has made the file, and no compiler makes it. The
 /// asset is what the package's `exports` name for the import besides
 /// declarations, when they name nothing but assets; without such `exports`,
-/// the file the declaration is beside.
+/// the file the declaration is beside. An import that names the declaration
+/// itself (`./styles.css.d.ts`) wants no asset.
 fn there(resolver: &Resolvers, spec: &str, target: Target) -> Option<Target> {
     let Target::Local(found) = &target else { return Some(target) };
-    if !is_declaration(found) {
+    if !is_declaration(found) || is_declaration(Path::new(spec)) {
         return Some(target);
     }
     let asset = |p: &Path| p.extension().and_then(|e| e.to_str()).is_some_and(|e| ASSET_EXTS.contains(&e));
