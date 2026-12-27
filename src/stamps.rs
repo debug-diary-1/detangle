@@ -145,8 +145,11 @@ fn root_names(root: &Path) -> Vec<(String, Kind)> {
 
 /// Every tsconfig reached from `start` through `extends` (string or array),
 /// `start` included, following relative paths and packages in node_modules
-/// as TypeScript does. Unreadable or unresolvable entries end their branch.
+/// as TypeScript does, and packages of the project's own workspaces that
+/// aren't installed, as the resolver reads them. Unreadable or unresolvable
+/// entries end their branch.
 fn tsconfig_chain(start: &[PathBuf]) -> BTreeSet<PathBuf> {
+    let workspaces = crate::workspaces::Workspaces::default();
     let mut seen = BTreeSet::new();
     let mut todo: Vec<PathBuf> = start.to_vec();
     while let Some(p) = todo.pop() {
@@ -164,7 +167,9 @@ fn tsconfig_chain(start: &[PathBuf]) -> BTreeSet<PathBuf> {
             Some(serde_json::Value::Array(a)) => a.iter().filter_map(|v| v.as_str()).collect(),
             _ => vec![],
         };
-        todo.extend(extends.into_iter().filter_map(|spec| resolve_extends(dir, spec)));
+        todo.extend(extends.into_iter().filter_map(|spec| {
+            resolve_extends(dir, spec).or_else(|| crate::tsconfig_fallback::workspace_base(dir, spec, &|name: &str| workspaces.linked(&p, name)))
+        }));
     }
     seen
 }
@@ -287,5 +292,26 @@ mod tests {
         let s = Stamps::collect(&t.0, Some(&config), Some(&opts));
         t.write("README.md", "hi");
         assert_eq!(s.check(), None);
+    }
+
+    /// A base in one of the project's own workspace packages is read from
+    /// the package's directory before an install links it: it is polled
+    /// there, with the bases it extends in turn.
+    #[test]
+    fn follows_an_extends_chain_through_an_uninstalled_workspace_package() {
+        let t = Tmp::new("extends-workspace");
+        t.write("package.json", r#"{ "workspaces": ["packages/*"] }"#);
+        t.write("tsconfig.json", r#"{ "extends": "@acme/tsconfig/base.json" }"#);
+        t.write("packages/tsconfig/package.json", r#"{ "name": "@acme/tsconfig" }"#);
+        t.write("packages/tsconfig/base.json", r#"{ "extends": "./paths" }"#);
+        t.write("packages/tsconfig/paths.json", r#"{ "compilerOptions": { "paths": { "~/*": ["./src/*"] } } }"#);
+        for file in ["packages/tsconfig/base.json", "packages/tsconfig/paths.json"] {
+            let s = Stamps::collect(&t.0, None, None);
+            assert_eq!(s.check(), None);
+            assert!(s.paths().any(|p| p == t.0.join(file)), "{file}: {:?}", s.paths().collect::<Vec<_>>());
+            t.write(file, r#"{ "compilerOptions": { "paths": { "~/*": ["./lib/*"] }, "strict": true } }"#);
+            assert_eq!(s.check(), Some(Kind::Config), "{file}");
+            t.write("packages/tsconfig/base.json", r#"{ "extends": "./paths" }"#);
+        }
     }
 }

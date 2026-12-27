@@ -149,6 +149,15 @@ fn base(dir: &Path, spec: &str, workspace: Workspace) -> Base {
     }
 }
 
+/// The file of a workspace package that an `extends` entry of a tsconfig in
+/// `dir` is read from, when it isn't installed.
+pub fn workspace_base(dir: &Path, spec: &str, workspace: Workspace) -> Option<PathBuf> {
+    match base(dir, spec, workspace) {
+        Base::Workspace(file, _) => Some(file),
+        _ => None,
+    }
+}
+
 /// The bases of `json` that can be read, the last `extends` entry first.
 fn bases(json: &Value, dir: &Path, workspace: Workspace) -> Vec<PathBuf> {
     extends_of(json)
