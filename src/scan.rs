@@ -828,6 +828,13 @@ impl Session {
             let f = &self.files[i];
             work.graph_changed |= old.imports != f.imports || old.parse_errors != f.parse_errors;
         }
+        // A declaration file that isn't scanned (git ignores it) can be in a
+        // program all the same: the resolver has it as it was first read.
+        if changed.iter().any(|p| is_declaration(p) && !self.index.contains_key(p)) {
+            self.refresh_resolution()?;
+            work.reresolved = self.work.reresolved;
+            work.graph_changed |= self.work.graph_changed;
+        }
         work.scan_ms = ms(t);
         self.work = work;
         Ok(())
@@ -5106,5 +5113,54 @@ export const f = (x) => [module.require("./g"), process.getBuiltinModule("fs"), 
                 assert_eq!(resolve(&[file, other, file]), [targets.clone(), others.clone(), targets.clone()], "{file}, then {other}");
             }
         }
+    }
+
+    /// A declaration file that the scan leaves out (git ignores `env.d.ts`)
+    /// is in a program all the same: created, changed and deleted, it
+    /// changes what other files' imports resolve to, as for a new scan.
+    #[test]
+    fn declaration_files_that_are_not_scanned_follow_every_kind_of_change() {
+        let t = Tmp::new(
+            "unscanned-live",
+            &[
+                (".gitignore", "env.d.ts\nruntime.d.ts\n"),
+                ("package.json", "{}"),
+                ("tsconfig.json", r#"{ "compilerOptions": { "types": ["./runtime.d.ts"] }, "include": ["src"] }"#),
+                ("src/a.ts", "import 'virtual:x'; import 'virtual:y'; import 'virtual:z';"),
+                ("src/b.ts", ""),
+            ],
+        );
+        let (env, runtime, a) = (t.path("src/env.d.ts"), t.path("runtime.d.ts"), t.path("src/a.ts"));
+        let targets = |s: &Session| -> Vec<Target> { s.files().iter().find(|f| f.path == a).unwrap().imports.iter().map(|i| i.target.clone()).collect() };
+        let mut s = t.session();
+        let none = Target::Unresolved;
+        let steps: [(&Path, Option<&str>, [Target; 3]); 6] = [
+            (&env, Some("declare module 'virtual:x' {}"), [Target::Local(env.clone()), none.clone(), none.clone()]),
+            (&env, Some("declare module 'virtual:y' {}"), [none.clone(), Target::Local(env.clone()), none.clone()]),
+            (&runtime, Some("declare module 'virtual:z' {}"), [none.clone(), Target::Local(env.clone()), Target::Local(runtime.clone())]),
+            (&env, None, [none.clone(), none.clone(), Target::Local(runtime.clone())]),
+            (&runtime, Some("declare module 'virtual:x' {}"), [Target::Local(runtime.clone()), none.clone(), none.clone()]),
+            (&runtime, None, [none.clone(), none.clone(), none.clone()]),
+        ];
+        assert_eq!(targets(&s), [none.clone(), none.clone(), none]);
+        for (at, (path, text, want)) in steps.into_iter().enumerate() {
+            match text {
+                Some(text) => std::fs::write(path, text).unwrap(),
+                None => std::fs::remove_file(path).unwrap(),
+            }
+            s.update(&[path.to_path_buf()]).unwrap();
+            assert_eq!(targets(&s), want, "step {at}");
+            assert!(s.work.graph_changed, "step {at}");
+            assert_eq!(snapshot(&s, &t.0), snapshot(&t.session(), &t.0), "step {at}");
+        }
+        // One that declares nothing an import asks for changes nothing.
+        std::fs::write(&env, "declare module 'virtual:other' {}").unwrap();
+        s.update(std::slice::from_ref(&env)).unwrap();
+        assert!(!s.work.graph_changed);
+        // A scanned file keeps the resolver, and is resolved alone.
+        let resolver = s.resolver.id;
+        t.write("src/b.ts", "export {};");
+        s.update(&[t.path("src/b.ts")]).unwrap();
+        assert_eq!((s.resolver.id, s.work.reresolved), (resolver, 1));
     }
 }
