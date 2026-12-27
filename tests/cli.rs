@@ -4027,3 +4027,31 @@ fn a_declaration_beside_a_missing_asset_can_be_named_itself() {
         ]
     );
 }
+
+/// Two programs with the same `paths` and `baseUrl`, one with Node's module
+/// resolution and one without: an ES module takes a `baseUrl` name in full
+/// only in the first, whichever of the two comes first. In a file that both
+/// hold the two disagree, and the declared package is still what is missing.
+#[test]
+fn programs_with_the_same_paths_keep_their_own_module_resolution() {
+    let node = r#"{ "extends": "../options.json", "compilerOptions": { "module": "nodenext" }, "files": ["../pkg/node.ts", "../pkg/both.ts"] }"#;
+    let bundler = r#"{ "extends": "../options.json", "compilerOptions": { "module": "esnext", "moduleResolution": "bundler" }, "files": ["../pkg/bundler.ts", "../pkg/both.ts"] }"#;
+    for [first, second] in [[node, bundler], [bundler, node]] {
+        let dir = affected_project(
+            "same-paths",
+            &[
+                ("options.json", r#"{ "compilerOptions": { "baseUrl": "." } }"#),
+                ("vite/index.ts", "export {};\n"),
+                ("a/tsconfig.json", first),
+                ("b/tsconfig.json", second),
+                ("pkg/package.json", r#"{ "name": "pkg", "type": "module", "dependencies": { "vite": "^7.0.0" } }"#),
+                ("pkg/node.ts", "import \"vite\";\n"),
+                ("pkg/bundler.ts", "import \"vite\";\n"),
+                ("pkg/both.ts", "import \"vite\";\n"),
+            ],
+        );
+        let found = ["pkg/node.ts", "pkg/bundler.ts", "pkg/both.ts"].map(|file| targets_of(&dir, file));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(found, [resolved(&[("vite", "unresolvable")]), resolved(&[("vite", "vite/index.ts")]), resolved(&[("vite", "unresolvable")])], "{first}");
+    }
+}

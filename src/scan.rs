@@ -3595,7 +3595,8 @@ struct Programs<'a> {
     resolver: &'a Resolvers,
 }
 
-/// The tsconfigs with one set of options.
+/// The tsconfigs with one set of options, all with Node's module resolution
+/// or none (`Resolvers::node_names`).
 struct Group<'a> {
     projects: Vec<Arc<Project>>,
     /// The projects they reference, at any depth.
@@ -3677,9 +3678,9 @@ impl<'a> Programs<'a> {
         let specs: HashSet<&str> = files.iter().flat_map(|f| &f.imports).filter(asked).map(|i| &*i.specifier).collect();
         let all = resolver.projects.all(tsconfigs, &|tsconfig: &Path, name: &str| resolver.workspaces.linked(tsconfig, name));
         let mut groups: Vec<Group> = vec![];
-        let mut by_options: HashMap<String, usize> = HashMap::new();
+        let mut by_options: HashMap<(String, bool), usize> = HashMap::new();
         for p in all.iter().filter(|p| p.resolves()) {
-            let at = *by_options.entry(p.options()).or_insert(groups.len());
+            let at = *by_options.entry((p.options(), resolver.node_names(&p.tsconfig).is_some())).or_insert(groups.len());
             if at == groups.len() {
                 groups.push(Group { projects: vec![], referenced: vec![], targets: HashMap::new(), partly: HashSet::new() });
             }
@@ -3715,7 +3716,7 @@ impl<'a> Programs<'a> {
         found.dedup();
         // What is left twice has two targets.
         let split: HashSet<(usize, usize)> = found.windows(2).filter(|w| (w[0].0, w[0].1) == (w[1].0, w[1].1)).map(|w| (w[0].0, w[0].1)).collect();
-        found.into_iter().filter(|(i, j, _)| !split.contains(&(*i, *j))).map(|(i, j, t)| (i, j, t.clone())).collect()
+        found.into_iter().filter(|(i, j, t)| **t != Target::Unresolved && !split.contains(&(*i, *j))).map(|(i, j, t)| (i, j, t.clone())).collect()
     }
 
     /// What the options of `project` resolve each of `specs` to, where they
@@ -3799,9 +3800,10 @@ impl<'a> Programs<'a> {
         let mut found = vec![];
         for (i, f) in self.files[..self.paths.len()].iter().enumerate().filter(|(i, _)| inside[*i]) {
             for (j, imp) in f.imports.iter().enumerate().filter(|(_, imp)| failed(imp)) {
-                // An ES module takes a name in full (`resolve_in_full`).
+                // An ES module takes a name in full (`resolve_in_full`): to
+                // this program the import is the package, which is missing.
                 let partly = || group.partly.contains(&*imp.specifier) && full_names_only(self.resolver, &f.path, &imp.specifier);
-                found.extend(group.targets.get(&*imp.specifier).filter(|_| !partly()).map(|t| (i, j, t)));
+                found.extend(group.targets.get(&*imp.specifier).map(|t| (i, j, if partly() { &Target::Unresolved } else { t })));
             }
         }
         found
