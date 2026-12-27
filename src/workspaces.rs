@@ -478,13 +478,11 @@ mod tests {
         let json_two = format!("---\nlockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    configDependencies: {{}}\n\n---\n{projects}\n");
         for lock in [v9, v5, &v9_two, json, &json_two] {
             let links = pnpm_links(dir, lock).unwrap();
-            let mut flat: Vec<(String, String, String)> = links
-                .iter()
-                .flat_map(|(d, l)| l.iter().map(|(n, t)| (d.display().to_string(), n.clone(), t.display().to_string())))
-                .collect();
+            // Compared as paths: the links have the platform's separators.
+            let mut flat: Vec<(PathBuf, String, PathBuf)> = links.iter().flat_map(|(d, l)| l.iter().map(|(n, t)| (d.clone(), n.clone(), t.clone()))).collect();
             flat.sort();
             let want = [("/r", "@p/other", "/r/packages/other"), ("/r/packages/app", "@p/lib", "/r/packages/lib")];
-            assert_eq!(flat, want.map(|(a, b, c)| (a.to_string(), b.to_string(), c.to_string())));
+            assert_eq!(flat, want.map(|(a, b, c)| (PathBuf::from(a), b.to_string(), PathBuf::from(c))));
         }
         // A package that depends on itself: the link is to its own directory.
         let own = "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    devDependencies:\n      self:\n        specifier: workspace:^\n        version: 'link:'\n\n  packages/app:\n    dependencies:\n      app:\n        specifier: workspace:*\n        version: 'link:'\n";
