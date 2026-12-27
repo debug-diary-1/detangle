@@ -508,6 +508,7 @@ impl Plain {
         literal.then(|| Plain::Wild { dir: dir.to_string(), deep, end: end.to_string(), below })
     }
 
+    /// `path` has forward slashes, on Windows too.
     fn is_match(&self, path: &str) -> bool {
         match self {
             Plain::Path(p) => p == path,
@@ -1180,7 +1181,9 @@ mod tests {
             plain += 1;
             let glob = glob.unwrap_or_else(|e| panic!("{pattern}: {e}"));
             for path in paths {
-                assert_eq!(p.is_match(path), glob.is_match(path), "{pattern} on {path}");
+                // As `Roots` hands them over: with forward slashes, which the glob makes of them itself on Windows.
+                let path = if cfg!(windows) { path.replace('\\', "/") } else { path.to_string() };
+                assert_eq!(p.is_match(&path), glob.is_match(&path), "{pattern} on {path}");
             }
         }
         assert_eq!(plain, 29);
