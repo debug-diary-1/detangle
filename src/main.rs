@@ -314,13 +314,16 @@ fn init_infer(path: &Path, file: &Path, force: bool, dry_run: bool, cache: &Cach
     if root != dir {
         bail!("--infer reads the whole project: run it in the project root, {}", root.display());
     }
-    if !force && !dry_run {
+    if !force {
         let existing = migrate::discover(&root);
         if !existing.is_empty() {
-            let names: Vec<String> = existing.iter().map(|s| s.label(path)).collect();
-            println!("Found existing dependency rules: {}", names.join(", "));
-            println!("Run `detangle migrate` to convert them (or `detangle init --infer --force` to infer rules from the imports instead).");
-            return Ok(ExitCode::SUCCESS);
+            let names = existing.iter().map(|s| s.label(path)).collect::<Vec<_>>().join(", ");
+            if !dry_run {
+                println!("Nothing written: found existing dependency rules in {names}");
+                println!("Run `detangle migrate` to convert them (or `detangle init --infer --force` to infer rules from the imports instead).");
+                return Ok(ExitCode::SUCCESS);
+            }
+            eprintln!("note: found existing dependency rules in {names}: `detangle init --infer` writes this file only with --force (`detangle migrate` converts them)");
         }
     }
     let baseline = root.join(infer::BASELINE_FILE);
@@ -853,7 +856,7 @@ fn run() -> Result<ExitCode> {
                     let existing = migrate::discover(&config::find_root(&dunce::canonicalize(&path)?));
                     if !existing.is_empty() && !force {
                         let names: Vec<String> = existing.iter().map(|s| s.label(&path)).collect();
-                        println!("Found existing dependency rules: {}", names.join(", "));
+                        println!("Nothing written: found existing dependency rules in {}", names.join(", "));
                         println!("Run `detangle migrate` to convert them (or `detangle init --force` for the defaults).");
                         return Ok(ExitCode::SUCCESS);
                     }

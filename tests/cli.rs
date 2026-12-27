@@ -2814,6 +2814,39 @@ fn ambient_module_declarations_resolve_imports() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// `init --infer` leaves a project that has dependency rules already to
+/// `migrate`: it says that it wrote nothing and why, and so does the dry
+/// run, which prints what `--force` would write.
+#[test]
+fn init_infer_says_why_it_writes_nothing() {
+    let dir = affected_project(
+        "infer-existing",
+        &[
+            (".eslintrc.json", r#"{ "plugins": ["import"], "rules": { "import/no-extraneous-dependencies": "error" } }"#),
+            ("src/a.ts", "import \"./b\";\n"),
+            ("src/b.ts", "export {};\n"),
+        ],
+    );
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_detangle")).args(args).current_dir(&dir).env("NO_COLOR", "1").output().unwrap();
+        assert!(out.status.success(), "{args:?}");
+        (String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap())
+    };
+    for args in [&["init", "--infer"][..], &["init"]] {
+        let (stdout, _) = run(args);
+        assert!(stdout.contains("Nothing written") && stdout.contains(".eslintrc.json") && stdout.contains("--force"), "{stdout}");
+        assert!(!dir.join("detangle.toml").exists());
+    }
+    let (stdout, stderr) = run(&["init", "--infer", "--dry-run"]);
+    assert!(stdout.starts_with("# detangle.toml"), "{stdout}");
+    assert!(stderr.contains(".eslintrc.json") && stderr.contains("--force"), "{stderr}");
+    let (_, _) = run(&["init", "--infer", "--force"]);
+    assert_eq!(std::fs::read_to_string(dir.join("detangle.toml")).unwrap(), stdout);
+    let (_, stderr) = run(&["init", "--infer", "--force", "--dry-run"]);
+    assert!(!stderr.contains(".eslintrc.json"), "{stderr}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// An installed package that only names its declarations resolves by the
 /// older `typings` field as by `types`; TypeScript reads both.
 #[test]

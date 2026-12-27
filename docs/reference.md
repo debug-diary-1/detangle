@@ -322,7 +322,7 @@ Dependency types: `local`, `npm`, `npm-dev`, `npm-peer`, `npm-optional`, `npm-un
 
 ### Starting from the layers the code already has
 
-`detangle init --infer` writes the starter `detangle.toml` and adds rules that the project's imports already follow, so that the next import that breaks the existing structure is reported. `detangle init --infer --dry-run` prints the file instead of writing it. Without `--infer`, `init` writes the starter file as before.
+`detangle init --infer` writes the starter `detangle.toml` and adds rules that the project's imports already follow, so that the next import that breaks the existing structure is reported. `detangle init --infer --dry-run` prints the file instead of writing it. In a project that already has dependency rules (an ESLint config with import rules, say), `init` writes nothing and names the file they are in: `detangle migrate` converts them, and `--force` infers rules all the same. The dry run says so in a note. Without `--infer`, `init` writes the starter file as before.
 
 It looks at sibling folders, the children of one directory (`src/*`, `packages/*`, `src/features/*`), and at the imports between them:
 
