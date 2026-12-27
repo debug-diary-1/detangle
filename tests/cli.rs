@@ -2090,6 +2090,21 @@ fn fix_moves_declarations_below_the_cycle_and_leaves_reexports() {
 }
 
 #[test]
+fn fix_wont_move_code_if_that_repeats_a_violation_between_two_modules() {
+    // As above, with a rule src/b* breaks by importing src/dep.ts. Moving
+    // `helper` to bCore.ts would leave b.ts importing dep (for `other`) and
+    // add bCore.ts importing it: two violations where there was one.
+    let b = "import { a } from './a';\nimport { dep, other } from './dep';\n\nexport type Opts = { deep: boolean };\n\nexport const LIMIT = 10;\n\nexport function helper(o?: Opts) {\n  return dep();\n}\n\nexport function b() {\n  return a({ deep: true }) + helper() + other();\n}\n";
+    let rule = "[[forbidden]]\nname = \"b-not-to-dep\"\nseverity = \"error\"\nfrom = { path = '^src/b' }\nto = { path = '^src/dep' }\n";
+    let (dir, r) = fix_move("move-repeats-violation", &[("detangle.toml", rule), ("src/a.ts", MOVE_A), ("src/b.ts", b), ("src/dep.ts", MOVE_DEP)]);
+    assert_eq!(r["before"]["violations"], 1, "{r}");
+    assert_eq!(r["after"]["violations"], 1, "{r}");
+    if std::path::Path::new(&dir).join("src/bCore.ts").is_file() {
+        assert!(!fix_file(&dir, "src/bCore.ts").contains("./dep") || !fix_file(&dir, "src/b.ts").contains("./dep"), "{r}");
+    }
+}
+
+#[test]
 fn fix_leaves_declarations_whose_loading_does_something() {
     let a = "import { x } from './b';\nexport const a = () => x;\n";
     for (name, b) in [

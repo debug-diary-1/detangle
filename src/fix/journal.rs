@@ -183,6 +183,12 @@ impl Journal {
             options.mode(0o600);
         }
         let file = options.open(path).with_context(|| format!("opening {}", path.display()))?;
+        // One that was already there too.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
         let mut j = Journal { path: path.to_path_buf(), file, recorded: HashSet::new() };
         match resumed {
             Some(l) => {
