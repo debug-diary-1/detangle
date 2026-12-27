@@ -2509,6 +2509,15 @@ fn fix_keeps_imports_a_tsconfig_keeps_whichever_rewrite_and_wherever_it_says_so(
     let (r, err, code) = fix_run(&dir, &["--dry-run", "--only", "type-only"]);
     assert_eq!(code, 0, "{err}");
     assert_eq!(r["changes"][0]["status"], "proposed");
+    // Inherited from a package that names its config in package.json.
+    let pkg = dir.join("node_modules/strict-config");
+    std::fs::create_dir_all(pkg.join("configs")).unwrap();
+    std::fs::write(pkg.join("package.json"), "{ \"name\": \"strict-config\", \"tsconfig\": \"configs/base.json\" }").unwrap();
+    std::fs::write(pkg.join("configs/base.json"), "{ \"compilerOptions\": { \"verbatimModuleSyntax\": true } }").unwrap();
+    std::fs::write(dir.join("tsconfig.json"), "{ \"extends\": \"strict-config\" }").unwrap();
+    let (r, err, code) = fix_run(&dir, &["--dry-run", "--only", "type-only"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(r["changes"].as_array().unwrap().len(), 0, "{r}");
 }
 
 #[test]
