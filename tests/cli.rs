@@ -2620,3 +2620,23 @@ fn fix_continues_a_search_begun_after_a_checked_change_and_reports_its_checks() 
     assert_eq!(checks[0]["runs"], after - before, "{r}");
     assert!(after - before >= 3, "{} runs", after - before);
 }
+
+#[cfg(unix)]
+#[test]
+fn fix_refuses_a_second_run_on_a_project_while_one_is_running() {
+    let dir = fix_project("two-at-once", TYPE_CYCLE);
+    // The check starts another fix on the project, while the first holds it.
+    std::fs::write(
+        dir.join("check.sh"),
+        format!("'{}' fix --dry-run > nested.out 2> nested.err; echo $? > nested.code\n", env!("CARGO_BIN_EXE_detangle")),
+    ).unwrap();
+    let (r, err, code) = fix_raw(&dir, CHECKED, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(r["after"]["cycle_groups"], 0);
+    assert_ne!(fix_file(&dir, "nested.code").trim(), "0");
+    assert!(fix_file(&dir, "nested.err").contains("another `detangle fix` is running on this project"), "{}", fix_file(&dir, "nested.err"));
+    assert!(fix_file(&dir, "src/a.ts").contains("import type"), "the first run's change stands");
+    // Done, it has let go: the next run starts.
+    let (_, err, code) = fix_raw(&dir, CHECKED, &[]);
+    assert_eq!(code, Some(0), "{err}");
+}

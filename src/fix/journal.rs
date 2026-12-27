@@ -169,6 +169,23 @@ pub fn load(path: &Path) -> Result<Option<Loaded>> {
     Ok(l.header.is_some().then_some(l))
 }
 
+/// Holds the project for one run: a lock on a file beside the journal,
+/// which the system releases when the run ends, however it ends.
+pub fn lock(journal: &Path) -> Result<std::fs::File> {
+    if let Some(dir) = journal.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut name = journal.file_name().unwrap_or_default().to_os_string();
+    name.push(".lock");
+    let path = journal.with_file_name(name);
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).with_context(|| format!("opening {}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => anyhow::bail!("another `detangle fix` is running on this project; wait for it to finish"),
+        Err(std::fs::TryLockError::Error(e)) => Err(e).with_context(|| format!("locking {}", path.display())),
+    }
+}
+
 impl Journal {
     /// Opens the journal for appending; a new one starts with `header`.
     pub fn open(path: &Path, header: &Header, resumed: Option<&Loaded>) -> Result<Journal> {

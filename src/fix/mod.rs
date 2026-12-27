@@ -641,6 +641,9 @@ pub fn run(opts: &Options) -> Result<Report> {
         checkpoint: std::time::Duration::from_secs(checkpoint),
     };
     let at = journal::location(&root);
+    // One run a project at a time, from before the journal is read until
+    // this one is done: two would take each other's journal and files.
+    let _lock = journal::lock(&at)?;
     let mut left = journal::load(&at)?;
     let interrupted_dry_run = left.as_ref().is_some_and(|l| l.header.as_ref().is_some_and(|h| h.dry_run));
     if opts.dry_run && left.is_some() && !opts.restart && !interrupted_dry_run {
@@ -703,43 +706,13 @@ fn finish(
         }
         return Ok(report(&root, true, &before, &after, checks, fixer.changes, diff));
     }
-    let planned = if fixer.bad.is_none() { fixer.plan().map(|_| ()) } else { Ok(()) };
-    if let Err(e) = planned {
-        // What a change that failed half-written left goes too. If the
-        // tree can't be put back, the journal stays for `--restart`.
-        let _ = fixer.restore();
+    if let Err(e) = settle(&mut fixer, &mut checks, baselined) {
+        // Leave the tree as it was rather than half-changed or half-checked.
+        // If it can't be put back, the journal stays and says how.
+        if let Err(r) = fixer.restore() {
+            eprintln!("detangle: couldn't put the files back ({r:#}); `detangle fix --restart` tries again");
+        }
         return Err(e);
-    }
-    if !fixer.applied.is_empty() {
-        if !baselined {
-            // The checks have to pass on the code as it was, or they can't judge a change.
-            let planned = fixer.rewind(0)?;
-            for c in checks.iter_mut() {
-                let out = c.run(&root)?;
-                c.baseline_ms = out.ms;
-                if !out.ok {
-                    if let Some(j) = fixer.journal.take() {
-                        j.finish();
-                    }
-                    bail!(
-                        "`{}` fails before any change, so it can't judge a fix:\n{}\n\nFix it first, or pass a --{} command that passes",
-                        c.command,
-                        out.tail,
-                        c.name
-                    );
-                }
-            }
-            if let Some(j) = &mut fixer.journal {
-                j.baseline(checks.iter().map(|c| c.baseline_ms).collect())?;
-            }
-            fixer.replay(planned)?;
-        }
-        if let Err(e) = fixer.verify(&mut checks) {
-            // Leave the tree as it was rather than half-verified. If that
-            // can't be done either, the journal stays for `--restart`.
-            let _ = fixer.restore();
-            return Err(e);
-        }
     }
     let kept: Vec<Candidate> = fixer.applied.iter().map(|a| a.candidate.clone()).collect();
     for c in &kept {
@@ -751,6 +724,39 @@ fn finish(
         j.finish();
     }
     Ok(report(&root, false, &before, &after, checks, fixer.changes, diff))
+}
+
+/// Plans the changes and has the checks judge them. On an error the caller
+/// puts the tree back.
+fn settle(fixer: &mut Fixer, checks: &mut [Check], baselined: bool) -> Result<()> {
+    if fixer.bad.is_none() {
+        fixer.plan()?;
+    }
+    if fixer.applied.is_empty() {
+        return Ok(());
+    }
+    if !baselined {
+        // The checks have to pass on the code as it was, or they can't judge a change.
+        let planned = fixer.rewind(0)?;
+        let root = fixer.root.clone();
+        for c in checks.iter_mut() {
+            let out = c.run(&root)?;
+            c.baseline_ms = out.ms;
+            if !out.ok {
+                bail!(
+                    "`{}` fails before any change, so it can't judge a fix:\n{}\n\nFix it first, or pass a --{} command that passes",
+                    c.command,
+                    out.tail,
+                    c.name
+                );
+            }
+        }
+        if let Some(j) = &mut fixer.journal {
+            j.baseline(checks.iter().map(|c| c.baseline_ms).collect())?;
+        }
+        fixer.replay(planned)?;
+    }
+    fixer.verify(checks)
 }
 
 fn report(root: &Path, dry_run: bool, before: &State, after: &State, checks: Vec<Check>, changes: Vec<Change>, diff: String) -> Report {
