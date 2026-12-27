@@ -11,7 +11,8 @@ to check that a resolver change does not make them worse.
   no program is judged by Node's own resolution.
 - **Two tiers.** *Fresh clone*: nothing installed. Only imports that need no install are judged (relative
   imports, tsconfig `paths`, the project's own workspace packages, ambient declarations). Imports of declared
-  packages that are not installed are counted in their own column and are not errors of detangle.
+  packages that are not installed are counted in their own column and are not errors of detangle, also where the
+  project declares the module itself (`declare module`, or a folder of the package's name in `typeRoots`).
   *Installed*: the project's own package manager has run with lifecycle scripts off, so nothing is built.
 - **False error.** An import detangle reports as `not-to-unresolvable` that the reference resolves.
   `falseErrorsNode10IgnoresExports` counts, inside the false errors, those where the importing program's module
@@ -19,10 +20,17 @@ to check that a resolver change does not make them worse.
   not lead to: detangle follows `exports` there by decision, so one run gives the figure with and without them.
   A name that matches a `paths` pattern whose target is not there is among them when the program went on to the
   package's folder.
+  A tsconfig that is not named `tsconfig.json`, that another one extends and that has no `files`, `include` or
+  `references` of its own is not a program anybody compiles, so an import that only it resolves is not a false error:
+  it is counted beside them (`falseErrorsBaseOnlyTsconfig`, listed under `baseOnlyTsconfig` in the result), and the sum
+  of the two is the figure without this rule. An answer of any other program comes first, and answers saved by an
+  older `oracle.mjs`, which did not record this, stay among the false errors.
 - **True error.** Both leave the import unresolved. One case is counted here against the reference's answer
   (`trueErrorsImportsOutsideScope`): a `#` import in a file whose nearest `package.json` has no `imports`. Node
   fails it and so does the compiler's own lookup; a whole program can still answer it from what it kept for the
   same name in a directory further up.
+  Another is a missing asset (`missingAssets`): the compiler takes `styles.css.d.ts` for a `styles.css` that is not
+  built, which says what the import gives, not that the file is there. The reference's answer then counts as unresolved.
 - **Different file.** Both resolve, to different files. Read these before accepting a change: the compiler
   often picks a package's type declarations where detangle picks the file that runs, which is right for a
   dependency graph; anything else is a bug.

@@ -5,6 +5,7 @@
 //   redirectSource: the import resolves to output of a referenced project, and the program reads this source file for it
 //   node10IgnoresExports: the program's module resolution is node10, the package has `exports`, and they do not lead to
 //     the file the program took
+//   baseOnly: only a tsconfig that others extend and nobody compiles with (`baseOnlyTsconfigs`) gave this answer
 //   oracle: ts | node | noconfig (TS bundler resolution with no tsconfig, for files in no program) | disk | none
 //   status: file | package | ambient | builtin | unresolved | unjudged
 import ts from 'typescript';
@@ -12,7 +13,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire, isBuiltin } from 'node:module';
 import {
-  parseArgs, guardHeldOut, listFiles, workspacePackages, pkgNameOf, specKind, SRC_RE, readJson,
+  parseArgs, guardHeldOut, listFiles, workspacePackages, pkgNameOf, specKind, SRC_RE, readJson, baseOnlyTsconfigs,
   nearestPkgDir, declaredWhere, installedAbove,
 } from './lib.mjs';
 
@@ -140,9 +141,10 @@ const best = new Map(); // file\0spec -> row
 function offer(row) {
   const k = row.file + '\0' + row.specifier;
   const cur = best.get(k);
-  if (!cur || RANK[row.status] > RANK[cur.status]) best.set(k, row);
+  // Of two answers as good, the one of a program somebody compiles stands.
+  if (!cur || RANK[row.status] > RANK[cur.status] || (RANK[row.status] === RANK[cur.status] && cur.baseOnly && !row.baseOnly)) best.set(k, row);
 }
-const inProgram = new Set();   // files seen in some program
+const inProgram = new Set();   // files seen in some program somebody compiles
 const fileCfg = new Map();     // file -> {options, cfgRel, dirty} of a program that contains it (a clean one if any)
 const inSkipped = new Map();   // file -> reason, for files whose tsconfig was skipped
 const skipped = [];            // {tsconfig, reason}
@@ -168,6 +170,7 @@ function cachingHost(options) {
 // ---- 1. one program per tsconfig ---------------------------------------------------------------------------------------
 const queue = files.filter(f => /(^|\/)tsconfig[^/]*\.json$/.test(f)).map(f => path.join(root, f));
 const seenCfg = new Set(queue);
+const baseOnly = baseOnlyTsconfigs(root, queue.map(rel), ws, f => ts.readConfigFile(f, ts.sys.readFile).config);
 let nPrograms = 0;
 for (let qi = 0; qi < queue.length; qi++) {
   const cfg = queue[qi];
@@ -209,8 +212,8 @@ for (let qi = 0; qi < queue.length; qi++) {
     if (!fn.startsWith(root + '/') || fn.includes('/node_modules/')) continue;
     if (program.isSourceFileDefaultLibrary(sf)) continue;
     const file = rel(fn);
-    inProgram.add(file);
-    if (!fileCfg.has(file) || (fileCfg.get(file).dirty && !dirty)) fileCfg.set(file, { options, cfgRel, dirty });
+    if (!baseOnly.has(cfgRel)) inProgram.add(file);
+    if (!baseOnly.has(cfgRel) && (!fileCfg.has(file) || (fileCfg.get(file).dirty && !dirty))) fileCfg.set(file, { options, cfgRel, dirty });
     nFiles++;
     for (const node of sf.imports || []) {
       if (node.pos < 0 || typeof node.text !== 'string') continue; // synthesized (tslib, jsx runtime)
@@ -218,6 +221,7 @@ for (let qi = 0; qi < queue.length; qi++) {
       nSpec++;
       const row = { file, specifier: spec, oracle: 'ts', status: 'unresolved', target: null, tsconfig: cfgRel, kind: specKind(spec) };
       if (dirty) row.dirtyConfig = true;
+      if (baseOnly.has(cfgRel)) row.baseOnly = true;
       // `import "x"` with no bindings: TypeScript reports no TS2307 for it unless noUncheckedSideEffectImports is on
       if (node.parent && node.parent.kind === ts.SyntaxKind.ImportDeclaration && !node.parent.importClause && !options.noUncheckedSideEffectImports) row.sideEffectOnly = true;
       const pm = pathsMatch(options, spec);
@@ -383,7 +387,7 @@ for (const row of best.values()) {
   out.push(row);
 }
 out.sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : a.specifier < b.specifier ? -1 : a.specifier > b.specifier ? 1 : 0));
-const meta = { meta: true, root, tier: installed ? 'installed' : 'install-free', ts: ts.version, programs: nPrograms, skipped, configs: configInfo, fallbackFiles: nFallbackFiles, counts, seconds: (Date.now() - t0) / 1000 };
+const meta = { meta: true, root, tier: installed ? 'installed' : 'install-free', ts: ts.version, programs: nPrograms, baseOnlyTsconfigs: [...baseOnly], skipped, configs: configInfo, fallbackFiles: nFallbackFiles, counts, seconds: (Date.now() - t0) / 1000 };
 const lines = [JSON.stringify(meta), ...out.map(r => JSON.stringify(r))].join('\n') + '\n';
 if (flags.out) { fs.mkdirSync(path.dirname(path.resolve(flags.out)), { recursive: true }); fs.writeFileSync(flags.out, lines); } else process.stdout.write(lines);
 log('counts', JSON.stringify(counts), `total ${((Date.now() - t0) / 1000).toFixed(1)}s`);

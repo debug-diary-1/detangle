@@ -195,6 +195,24 @@ function earlierEntryTarget(e, o) {
   const mine = named.indexOf(e.target), theirs = named.indexOf(o.target);
   return mine >= 0 && theirs > mine && named.slice(0, mine).every(t => !existsRel(t));
 }
+// A declaration says what importing a stylesheet or an image gives, not that the file is there: the compiler takes
+// `styles.css.d.ts` for a `styles.css` that a build has yet to make, a bundler fails. True when the answer `target` is a
+// declaration, and what it stands for is an asset that is missing: what the package's `exports` name for the import
+// besides declarations, else the file the declaration is beside.
+const isDts = t => /\.d\.[cm]?ts$/.test(t);
+const isAsset = t => ASSET_RE.test(t) && !/\.(?:vue|svelte|astro)$/i.test(t);
+function missingAsset(spec, target) {
+  if (!isDts(target)) return false;
+  let names = [];
+  const pkg = pkgNameOf(spec), dir = specKind(spec) === 'bare' ? ownerDir(target) : null;
+  const map = dir && ownerCache.get(dir) === pkg ? (readJson(path.join(dir, 'package.json')) || {}).exports : null;
+  const entry = map && typeof map === 'object' ? map['.' + spec.slice(pkg.length)] : undefined;
+  const walk = t => { if (typeof t === 'string') names.push(path.relative(root, path.join(dir, t)).split(path.sep).join('/')); else if (t && typeof t === 'object') Object.values(t).forEach(walk); };
+  walk(entry);
+  names = names.filter(t => !isDts(t));
+  if (!names.length) names = [target.replace(/\.d\.[cm]?ts$/, '')];
+  return names.every(t => isAsset(t) && !existsRel(t));
+}
 const RESOLVED = new Set(['file', 'package', 'ambient', 'builtin']);
 // Install-free tier: the oracle links every workspace package into the root node_modules. Under pnpm that link exists
 // only where the lockfile (or public hoisting) makes it; an answer that needs any other link is not what an install gives.
@@ -216,14 +234,20 @@ function classicSibling(e, o) {
   }
 }
 
+// The compiler looks for a bare name in `typeRoots` too when nothing else has it, and names the declaration file of that
+// folder: the project's own shim for the package, like an ambient declaration the program has.
+function typeRootShim(e, o) {
+  return o.status === 'file' && o.via === 'other' && isDts(o.target) && path.posix.dirname(o.target).endsWith('/' + e.specifier);
+}
+
 const res = {
   project, tier, binary: label, root, detangleExit: chk.code, detangleRules: rules,
   detangleSummary: graph.summary, oracleMeta: { ts: meta.ts, programs: meta.programs, skipped: meta.skipped, fallbackFiles: meta.fallbackFiles, seconds: meta.seconds },
   counts: {}, falseErrorClasses: {}, trueErrorClasses: {}, unjudgedReasons: {}, disagreeKinds: {},
-  falseErrors: [], disagreements: [], detangleOnly: [], trueErrors: [], bothUnresolvedNoProgram: [], declaredNotInstalled: [], notLinkedByInstall: [], unjudged: [], agreeSample: [], agreeRedirectSource: [],
+  falseErrors: [], baseOnlyTsconfig: [], disagreements: [], detangleOnly: [], trueErrors: [], bothUnresolvedNoProgram: [], declaredNotInstalled: [], notLinkedByInstall: [], unjudged: [], agreeSample: [], agreeRedirectSource: [],
 };
 const c = { importsTotal: edges.size, rawEdges, detangleUnresolvedEdges: unresEdges, checkNotToUnresolvable: checkUnres,
-  agree: 0, agreeAmbient: 0, agreeRedirectSource: 0, agreeLinkedPackage: 0, agreeDetangleDtsOracleSource: 0, agreeTsImporterNodeOracle: 0, agreeEarlierEntryTarget: 0, detangleOnlyNoProgram: 0, disagree: 0, falseErrors: 0, falseErrorsNode10IgnoresExports: 0, detangleOnly: 0, trueErrors: 0, trueErrorsSideEffectOnly: 0, trueErrorsImportsOutsideScope: 0, bothUnresolvedNoProgram: 0,
+  agree: 0, agreeAmbient: 0, agreeRedirectSource: 0, agreeLinkedPackage: 0, agreeDetangleDtsOracleSource: 0, agreeTsImporterNodeOracle: 0, agreeEarlierEntryTarget: 0, detangleOnlyNoProgram: 0, disagree: 0, falseErrors: 0, falseErrorsNode10IgnoresExports: 0, falseErrorsBaseOnlyTsconfig: 0, agreeBaseOnlyTsconfig: 0, detangleOnly: 0, trueErrors: 0, trueErrorsSideEffectOnly: 0, trueErrorsImportsOutsideScope: 0, missingAssets: 0, bothUnresolvedNoProgram: 0,
   declaredNotInstalled: 0, declaredNotInstalledDetUnresolved: 0, declaredNotInstalledButAmbient: 0, declaredNotLinked: 0, notLinkedByInstall: 0, unjudged: 0, unjudgedDetUnresolved: 0, oracleOnly: 0 };
 const bump = (o, k) => { o[k] = (o[k] || 0) + 1; };
 // Whether the nearest package.json above `file` (the package scope Node and TypeScript read `imports` from) has none.
@@ -238,7 +262,9 @@ function scopeWithoutImports(file) {
 }
 // A false error. Those where a node10 program took a file the package's `exports` do not lead to are counted a second
 // time, inside the false errors: detangle follows `exports` there by decision, and both readings come from one run.
+// Only a tsconfig nobody compiles with resolves it: not among the false errors, and counted beside them.
 function falseError(item, e, o) {
+  if (o.baseOnly) { c.falseErrorsBaseOnlyTsconfig++; item.class = falseErrorClass(e, o); item.via = o.via; res.baseOnlyTsconfig.push(item); return; }
   c.falseErrors++; item.class = falseErrorClass(e, o); item.via = o.via; bump(res.falseErrorClasses, item.class);
   if (o.node10IgnoresExports) { c.falseErrorsNode10IgnoresExports++; item.node10IgnoresExports = true; }
   res.falseErrors.push(item);
@@ -260,6 +286,7 @@ for (const [k, e] of edges) {
     if (o.redirectSource && existsRel(o.redirectSource)) o = { ...o, target: o.redirectSource, redirectedFrom: o.target };
     else o = { ...o, status: 'unjudged', target: null, phantom: o.target, reason: 'project-reference redirect to unbuilt output (the editor resolves it to source; tsc -p reports TS6305, not TS2307)' };
   }
+  if (o && o.status === 'file' && missingAsset(e.specifier, o.target) && !(e.det === 'unresolved' && overlayOnly(e, o))) o = { ...o, status: 'unresolved', target: null, missingAsset: true, reason: `an asset that is not there (the compiler took ${o.target})` };
   // A bare specifier with a ?query that the compiler cannot resolve is a bundler-loader import: not judged.
   if (o && o.status === 'unresolved' && o.kind === 'bare' && e.specifier.includes('?')) o = { ...o, status: 'unjudged', reason: 'bare specifier with ?query (bundler loader)' };
   const item = { file: e.file, specifier: e.specifier, detangle: e.det === 'unresolved' ? 'unresolved' : `${e.det}:${e.target}` };
@@ -281,6 +308,7 @@ for (const [k, e] of edges) {
   const oRes = RESOLVED.has(o.status);
   if (e.det !== 'unresolved' && oRes) {
     const a = agree(e, o);
+    if (o.baseOnly) c.agreeBaseOnlyTsconfig++;
     if (o.redirectedFrom && (a === 'agree' || a === 'agree-dts')) { c.agreeRedirectSource++; if (res.agreeRedirectSource.length < 50) res.agreeRedirectSource.push(item); }
     else if (a === 'agree') { c.agree++; agreeAll.push(item); }
     else if (a === 'agree-ambient') { c.agreeAmbient++; }
@@ -289,7 +317,7 @@ for (const [k, e] of edges) {
     else if (a === 'agree-ts-importer') { c.agree++; c.agreeTsImporterNodeOracle++; }
     else if (a === 'agree-entry') { c.agree++; c.agreeEarlierEntryTarget++; }
     else { c.disagree++; const dk = `${e.det} vs ${o.status}` + (o.status === 'file' && e.det === 'local' ? (stripAll(o.target) === stripAll(e.target) ? ` (same name, detangle ${path.extname(e.target)} / ${o.oracle} oracle ${path.extname(o.target)})` : /(^|\/)(dist|build|lib|out)\//.test(o.target) ? ' (oracle in build output)' : ' (different file)') : '') + (o.redirectedFrom ? ' [oracle: source of a project-reference redirect]' : ''); item.kind = dk; bump(res.disagreeKinds, dk); res.disagreements.push(item); }
-  } else if (e.det === 'unresolved' && oRes && tier === 'install-free' && o.status === 'ambient' && o.kind === 'bare' && declaredWhere(root, path.join(root, e.file), pkgNameOf(e.specifier))) {
+  } else if (e.det === 'unresolved' && oRes && tier === 'install-free' && (o.status === 'ambient' || typeRootShim(e, o)) && o.kind === 'bare' && declaredWhere(root, path.join(root, e.file), pkgNameOf(e.specifier))) {
     // A declared npm package that is not installed, which the project also declares as an ambient module: detangle's
     // install hint applies (owner's 0.2.5 decision), so it goes in the declared-not-installed column, not false errors.
     c.declaredNotInstalled++; c.declaredNotInstalledDetUnresolved++; c.declaredNotInstalledButAmbient++;
@@ -320,6 +348,7 @@ for (const [k, e] of edges) {
     c.detangleOnly++; if (o.oracle !== 'ts') c.detangleOnlyNoProgram++; res.detangleOnly.push(item);
   } else {
     item.class = trueErrorClass(e, o);
+    if (o.missingAsset) { item.class = 'missing-asset'; c.missingAssets++; }
     if (o.sideEffectOnly) { item.sideEffectOnly = true; c.trueErrorsSideEffectOnly++; }
     if (o.oracle === 'ts') { c.trueErrors++; bump(res.trueErrorClasses, item.class); res.trueErrors.push(item); }
     else { c.bothUnresolvedNoProgram++; bump(res.trueErrorClasses, item.class + ' (file in no program)'); res.bothUnresolvedNoProgram.push(item); }
@@ -335,4 +364,4 @@ if (unresEdges !== checkUnres) res.warning = `graph has ${unresEdges} unresolvab
 const outFile = path.join(resDir, `${project}.${tier}.${label}.json`);
 fs.writeFileSync(outFile, JSON.stringify(res, null, 1));
 const fe = Object.entries(res.falseErrorClasses).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${k}=${v}`).join(',') || '-';
-console.log(`${project} [${tier}, ${label}] imports=${c.importsTotal} agree=${c.agree}(+${c.agreeAmbient} ambient, +${c.agreeRedirectSource} redirect source; ${c.agreeEarlierEntryTarget} earlier target of the entry) disagree=${c.disagree} FALSE_ERRORS=${c.falseErrors} (node10 ignoring exports ${c.falseErrorsNode10IgnoresExports}) {${fe}} detangle-only=${c.detangleOnly} true-errors=${c.trueErrors} both-unresolved-no-program=${c.bothUnresolvedNoProgram} declared-not-installed=${c.declaredNotInstalled} not-linked-by-install=${c.notLinkedByInstall} unjudged=${c.unjudged} (of which detangle-unresolved ${c.unjudgedDetUnresolved}) oracle-only=${c.oracleOnly} | check exit=${chk.code} not-to-unresolvable=${checkUnres}${res.warning ? ' WARNING ' + res.warning : ''} -> ${outFile}`);
+console.log(`${project} [${tier}, ${label}] imports=${c.importsTotal} agree=${c.agree}(+${c.agreeAmbient} ambient, +${c.agreeRedirectSource} redirect source; ${c.agreeEarlierEntryTarget} earlier target of the entry) disagree=${c.disagree} FALSE_ERRORS=${c.falseErrors} (node10 ignoring exports ${c.falseErrorsNode10IgnoresExports}; besides them, base-only tsconfig ${c.falseErrorsBaseOnlyTsconfig}) {${fe}} detangle-only=${c.detangleOnly} true-errors=${c.trueErrors} both-unresolved-no-program=${c.bothUnresolvedNoProgram} declared-not-installed=${c.declaredNotInstalled} not-linked-by-install=${c.notLinkedByInstall} unjudged=${c.unjudged} (of which detangle-unresolved ${c.unjudgedDetUnresolved}) oracle-only=${c.oracleOnly} | check exit=${chk.code} not-to-unresolvable=${checkUnres}${res.warning ? ' WARNING ' + res.warning : ''} -> ${outFile}`);

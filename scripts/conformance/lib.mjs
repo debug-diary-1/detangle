@@ -131,6 +131,21 @@ export function workspacePackages(root, files) {
   return { byName: map, dirs, globs };
 }
 
+// The tsconfigs that are only a base for others (root-relative): not named `tsconfig.json`, extended by another one, and
+// without `files`, `include` or `references` of their own. Nobody compiles with such a file; run as a program it takes
+// in everything below it. `configs` are root-relative paths, `parse` reads a tsconfig (comments and all).
+export function baseOnlyTsconfigs(root, configs, ws, parse) {
+  const json = new Map(configs.map(c => [c, parse(path.join(root, c)) || {}]));
+  const extended = new Set();
+  for (const [c, j] of json) for (const e of [].concat(j.extends || [])) {
+    if (typeof e !== 'string') continue;
+    const pkg = ws.byName.get(pkgNameOf(e));
+    const p = e.startsWith('.') ? path.join(root, path.dirname(c), e) : pkg === undefined ? null : path.join(root, pkg, e.slice(pkgNameOf(e).length));
+    if (p) for (const f of [p, p + '.json']) extended.add(path.relative(root, f).split(path.sep).join('/'));
+  }
+  return new Set(configs.filter(c => { const j = json.get(c); return path.posix.basename(c) !== 'tsconfig.json' && extended.has(c) && !j.files && !j.include && !j.references; }));
+}
+
 const DEP_FIELDS = ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies'];
 const pjCache = new Map();
 function pkgJsonAt(dir) {
