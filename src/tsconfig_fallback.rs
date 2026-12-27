@@ -316,8 +316,10 @@ impl Fallback {
     /// nothing (`@kit` under `"@kit*": ["kit*"]`), the resolver, for a
     /// tsconfig that loads, takes it out of the target: `kit`. So do these,
     /// which stand in for it, unless `strict`: TypeScript itself then leaves
-    /// the target as written, `kit*`, which names no file.
-    pub fn candidates(&self, spec: &str, strict: bool) -> Vec<PathBuf> {
+    /// the target as written, `kit*`, which names no file. TypeScript also
+    /// leaves out `baseUrl` once a pattern matched, there or not; the
+    /// resolver doesn't, and `then_base` is as it has it.
+    pub fn candidates(&self, spec: &str, strict: bool, then_base: bool) -> Vec<PathBuf> {
         if !is_name(spec) {
             return vec![];
         }
@@ -339,10 +341,11 @@ impl Fallback {
                 _ => {}
             }
         }
+        let base = self.base_url.as_ref().filter(|_| then_base || best.is_none());
         let mut out: Vec<PathBuf> = best
             .map(|(_, targets, star)| targets.iter().map(|t| self.paths_base.join(if strict && star.is_empty() { t.clone() } else { t.replacen('*', star, 1) })).collect())
             .unwrap_or_default();
-        out.extend(self.base_url.as_ref().map(|b| b.join(spec)));
+        out.extend(base.map(|b| b.join(spec)));
         out
     }
 
@@ -962,15 +965,15 @@ impl Project {
     }
 
     /// The names to try for `spec`, which failed to resolve, in TypeScript's
-    /// order: each target of `paths`, then `baseUrl`, each with the
-    /// `moduleSuffixes` in turn. A relative import has only its suffixed
-    /// names, and no name at all when the tsconfig has no suffixes. `strict`
-    /// is as for `Fallback::candidates`.
+    /// order: each target of the `paths` pattern that matches, or else
+    /// `baseUrl`, each with the `moduleSuffixes` in turn. A relative import
+    /// has only its suffixed names, and no name at all when the tsconfig has
+    /// no suffixes. `strict` is as for `Fallback::candidates`.
     pub fn requests(&self, spec: &str, strict: bool) -> Vec<String> {
         let relative = spec.starts_with('.');
         let names: Vec<String> = match &self.options {
             _ if relative => vec![spec.to_string()],
-            Some(options) => options.candidates(spec, strict).iter().map(|c| c.to_string_lossy().into_owned()).collect(),
+            Some(options) => options.candidates(spec, strict, false).iter().map(|c| c.to_string_lossy().into_owned()).collect(),
             None => vec![],
         };
         let suffixes = self.suffixes.iter().filter(|s| !(relative && s.is_empty()));
@@ -1240,7 +1243,7 @@ mod tests {
             base_url: Some(PathBuf::from("/p/src")),
             roots: None,
         };
-        let names = |s: &str, strict| f.candidates(s, strict).iter().map(|p| p.to_string_lossy().replace('\\', "/")).collect::<Vec<_>>();
+        let names = |s: &str, strict| f.candidates(s, strict, true).iter().map(|p| p.to_string_lossy().replace('\\', "/")).collect::<Vec<_>>();
         let c = |s: &str| names(s, false);
         assert_eq!(c("@app/x"), ["/p/src/app/x", "/p/gen/x", "/p/src/@app/x"]);
         assert_eq!(c("@app/core/y"), ["/p/core/y", "/p/src/@app/core/y"]); // longest prefix wins
@@ -1252,6 +1255,8 @@ mod tests {
         assert_eq!(names("@app/x", true), c("@app/x"));
         assert_eq!(c("lodash"), ["/p/src/lodash"]);
         assert!(c("./a").is_empty());
+        // Without `then_base`, `baseUrl` is only for what no pattern matches.
+        assert_eq!((f.candidates("@app/x", false, false).len(), f.candidates("lodash", false, false)), (2, vec![PathBuf::from("/p/src").join("lodash")]));
         // A rooted path is no name either, on Windows as elsewhere.
         assert!(c("/a").is_empty() && c("/p/src/a").is_empty());
     }

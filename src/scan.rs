@@ -2059,7 +2059,7 @@ impl DirMemo {
             return t.clone();
         }
         let pkg = package_name(spec);
-        let candidates = if resolver.workspaces.declares(from, pkg) { names.candidates(spec, false) } else { vec![] };
+        let candidates = if resolver.workspaces.declares(from, pkg) { names.candidates(spec, false, true) } else { vec![] };
         let in_full = |c: &PathBuf| named_in_full(&c.to_string_lossy(), found);
         // A `found` that no name of the tsconfig's gives came another way,
         // and stands; so does one that an install links there.
@@ -2443,7 +2443,7 @@ fn resolve(resolver: &Resolvers, from: &Path, spec: &str, fallback: Option<&Fall
     }
     // A failed tsconfig's own `paths` and `baseUrl`, tried before packages
     // as TypeScript does.
-    for c in fallback.map(|f| f.candidates(spec, false)).unwrap_or_default() {
+    for c in fallback.map(|f| f.candidates(spec, false, true)).unwrap_or_default() {
         let c = c.to_string_lossy();
         let found = resolver.plain.resolve_file(from, &c).ok().or_else(|| resolver.plain.resolve_file(from, &through_link(resolver, &c)?).ok());
         if let Some(res) = found {

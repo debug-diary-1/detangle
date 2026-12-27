@@ -3913,3 +3913,29 @@ fn a_catalog_version_is_one_from_the_registry() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Where a `paths` pattern matches an import and none of its targets is
+/// there, TypeScript goes on to `node_modules`, not to `baseUrl`. So do the
+/// other tsconfigs that name the file, and the programs that hold it.
+#[test]
+fn base_url_does_not_stand_in_for_a_paths_pattern_that_matched() {
+    let options = r#""compilerOptions": { "baseUrl": "../app", "paths": { "@app/*": ["gone/*"] } }"#;
+    let dir = affected_project(
+        "paths-then-base-url",
+        &[
+            ("app/tsconfig.json", r#"{ "include": ["src"] }"#),
+            ("app/tsconfig.web.json", &format!(r#"{{ {options}, "include": ["src/a.ts"] }}"#)),
+            ("app/src/a.ts", "import \"@app/x\";\nimport \"lib/y\";\n"),
+            ("app/@app/x.ts", "export {};\n"),
+            ("app/lib/y.ts", "export {};\n"),
+            // Elsewhere: this program holds b.ts because its file imports it.
+            ("app/src/b.ts", "import \"@app/x\";\nimport \"lib/y\";\n"),
+            ("checks/tsconfig.json", &format!(r#"{{ {options}, "include": ["*.ts"] }}"#)),
+            ("checks/b.test.ts", "import \"../app/src/b\";\n"),
+        ],
+    );
+    let found = [targets_of(&dir, "app/src/a.ts"), targets_of(&dir, "app/src/b.ts")];
+    std::fs::remove_dir_all(&dir).unwrap();
+    let want = resolved(&[("@app/x", "unresolvable"), ("lib/y", "app/lib/y.ts")]);
+    assert_eq!(found, [want.clone(), want]);
+}
