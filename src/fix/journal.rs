@@ -124,8 +124,9 @@ pub fn inside(path: &str) -> bool {
 }
 
 pub fn load(path: &Path) -> Result<Option<Loaded>> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
+    // Bytes, not a string: a write cut short can end inside a character.
+    let text = match std::fs::read(path) {
+        Ok(t) => String::from_utf8_lossy(&t).into_owned(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
@@ -250,5 +251,35 @@ impl Journal {
     /// The run is over and the tree is in its final state.
     pub fn finish(self) {
         let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_past_a_record_cut_short_even_inside_a_character() {
+        let dir = std::env::temp_dir().join(format!("detangle-journal-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("j.jsonl");
+        let header = Header { version: 1, dry_run: false, only: vec![], checks: vec!["t".into()] };
+        let mut j = Journal::open(&path, &header, None).unwrap();
+        j.trying(&[("a.ts".into(), Some("é"))], |_| Some("old".into())).unwrap();
+        drop(j);
+        // A record that stops in the middle of `é`.
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.extend_from_slice(b"{\"original\":{\"path\":\"b.ts\",\"contents\":\"\xc3");
+        std::fs::write(&path, &bytes).unwrap();
+        let l = load(&path).unwrap().unwrap();
+        assert_eq!(l.originals, vec![("a.ts".to_string(), Some("old".to_string()))]);
+        // Continuing appends after it, and the next load still reads everything.
+        let mut j = Journal::open(&path, &header, Some(&l)).unwrap();
+        j.good(1).unwrap();
+        drop(j);
+        let l = load(&path).unwrap().unwrap();
+        assert_eq!((l.originals.len(), l.good), (1, 1));
+        assert!(inside("src/a.ts") && !inside("/etc/passwd") && !inside("../a.ts") && !inside(""));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

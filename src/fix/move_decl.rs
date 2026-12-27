@@ -462,7 +462,7 @@ impl<'a> World<'a> {
                     ModuleKind::Unresolved => false,
                 })
             });
-            library && !d.items[..i].iter().any(|x| x.kind == Kind::Other || !x.inert || !x.calls.is_empty())
+            library && !d.items[..i].iter().any(|x| x.kind == Kind::Other || (x.kind == Kind::Decl && (!x.inert || !x.calls.is_empty())))
         })
     }
 

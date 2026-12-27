@@ -234,13 +234,28 @@ fn static_kind(kind: &str) -> Option<&'static str> {
     STRATEGIES.iter().map(|(n, _)| *n).find(|n| *n == kind)
 }
 
+/// Writes (or, with `None`, removes) a file. The new contents replace the
+/// old in one step, so a run that is killed leaves the file whole: as it
+/// was or as it was meant to be.
 fn write(path: &Path, contents: Option<&str>) -> Result<()> {
     match contents {
         Some(c) => {
             if let Some(dir) = path.parent() {
                 std::fs::create_dir_all(dir)?;
             }
-            std::fs::write(path, c).with_context(|| format!("writing {}", path.display()))
+            let mut name = path.file_name().unwrap_or_default().to_os_string();
+            name.push(".detangle-tmp");
+            let tmp = path.with_file_name(name);
+            let replaced = std::fs::write(&tmp, c)
+                .and_then(|_| match std::fs::metadata(path) {
+                    Ok(m) => std::fs::set_permissions(&tmp, m.permissions()),
+                    Err(_) => Ok(()),
+                })
+                .and_then(|_| std::fs::rename(&tmp, path));
+            if replaced.is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+            replaced.with_context(|| format!("writing {}", path.display()))
         }
         None => match std::fs::remove_file(path) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e).with_context(|| format!("removing {}", path.display())),
@@ -447,9 +462,18 @@ impl Fixer {
             }
             // Find the longest prefix of the unverified changes that passes:
             // the first `good` pass, the first `bad` don't.
-            self.unconfirmed = false;
-            let base = self.good;
-            let rest = self.rewind(base)?;
+            let resumed_unchecked = std::mem::take(&mut self.unconfirmed);
+            let mut base = self.good;
+            let mut rest = self.rewind(base)?;
+            if resumed_unchecked && base > 0 && self.failing(checks)?.is_some() {
+                // What passed before the interruption no longer does:
+                // search all of it.
+                let mut all = self.rewind(0)?;
+                all.append(&mut rest);
+                rest = all;
+                base = 0;
+                self.set_good(0)?;
+            }
             while let Some((bad, _, _)) = &self.bad
                 && bad - self.good > 1
             {
@@ -611,15 +635,11 @@ pub fn run(opts: &Options) -> Result<Report> {
         resume(&mut fixer, l, &header, &at, true)?;
         let _ = std::fs::remove_file(&at);
     }
-    let mut baselined = false;
+    // The checks run on the untouched tree in every run, a continued one
+    // too: what they read may have changed since.
+    let baselined = false;
     let mut resumed = None;
     if let Some(l) = left {
-        if let Some(ms) = &l.baseline {
-            for (c, ms) in checks.iter_mut().zip(ms) {
-                c.baseline_ms = *ms;
-            }
-            baselined = true;
-        }
         resumed = Some(journal::Loaded { originals: l.originals.clone(), ..Default::default() });
         let before = resume(&mut fixer, l, &header, &at, false)?.expect("not a restart");
         eprintln!(

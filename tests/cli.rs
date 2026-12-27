@@ -2353,7 +2353,9 @@ fn fix_continues_an_interrupted_run_where_it_stopped() {
     assert_eq!(r["after"]["cycle_groups"], 0);
     assert_eq!(r["changes"][0]["status"], "kept");
     assert!(r["diff"].as_str().unwrap().contains("+import type { B } from './b';"));
-    assert_eq!(fix_file(&dir, "count").trim(), "3", "the check on the untouched tree didn't run again");
+    // Killed on run 2; then the untouched tree once more (what the checks
+    // read may have changed) and the change.
+    assert_eq!(fix_file(&dir, "count").trim(), "4");
     // Nothing is left to continue.
     let (r, err, code) = fix_raw(&dir, CHECKED, &[]);
     assert_eq!(code, Some(0), "{err}");
@@ -2428,10 +2430,11 @@ fn fix_continues_the_search_for_a_failing_change() {
     let status = |s: &str| r["changes"].as_array().unwrap().iter().filter(|c| c["status"] == s).count();
     assert_eq!((status("kept"), status("rejected")), (2, 1), "{r}");
     assert_eq!(fix_file(&dir, "two/a.ts"), THREE_CYCLES[2].1);
-    // Neither the untouched tree nor all three changes were checked again:
-    // at most two more runs to find the culprit and one on what is kept.
+    // All three changes together weren't checked again: after the three
+    // runs before, the untouched tree, at most two runs to find the culprit
+    // and one on what is kept.
     let runs: u32 = fix_file(&dir, "count").trim().parse().unwrap();
-    assert!(runs <= 6, "{runs} runs");
+    assert!(runs <= 7, "{runs} runs");
 }
 
 #[cfg(unix)]
@@ -2515,4 +2518,24 @@ fn fix_says_when_the_checks_had_nothing_to_check() {
         .args(["fix", "--no-typecheck", "--test", "node -e 0"]).current_dir(&dir).env("NO_COLOR", "1").output().unwrap();
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(text.contains("test: `node -e 0` didn't run (nothing to check)"), "{text}");
+}
+
+#[test]
+fn fix_moves_a_library_call_only_when_nothing_of_the_module_runs_before_it() {
+    let lib = [("node_modules/lib/package.json", r#"{"name":"lib","version":"1.0.0","main":"index.js"}"#), ("node_modules/lib/index.js", "exports.make = () => 1;\n")];
+    let a = ("src/a.ts", "import { schema } from './b';\nexport const a = () => schema;\n");
+    // After the imports, `make()` is the first thing to run: it can go.
+    let b = ("src/b.ts", "import { a } from './a';\nimport { make } from 'lib';\n\nexport const schema = make();\n\nexport const b = () => a();\n");
+    let dir = fix_tree("move-library-call", &[lib[0], lib[1], a, b]);
+    let (r, err, code) = fix_run(&dir, &["--no-typecheck", "--no-test"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(r["after"]["cycle_groups"], 0, "{r}");
+    assert!(!fix_file(&dir, "src/b.ts").contains("make()"), "{r}");
+    assert!(fix_file(&dir, "src/a.ts").contains("export const schema = make();"), "{r}");
+    // After a declaration that runs the project's own code, it stays.
+    let b = ("src/b.ts", "import { a } from './a';\nimport { make } from 'lib';\nimport { dep } from './dep';\n\nconst configured = dep();\nexport const schema = make();\n\nexport const b = () => a() + configured;\n");
+    let dir = fix_tree("move-library-call-after", &[lib[0], lib[1], a, b, ("src/dep.ts", MOVE_DEP)]);
+    let (r, err, code) = fix_run(&dir, &["--no-typecheck", "--no-test"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(fix_file(&dir, "src/b.ts").contains("export const schema = make();"), "{r}");
 }
