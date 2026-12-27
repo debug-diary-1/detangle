@@ -431,6 +431,40 @@ pub struct Roots {
     /// The directories (or files) that `files` and `include` name before
     /// any wildcard: every root file is under one.
     pub under: Vec<PathBuf>,
+    /// Whether each of `under` is written with its parts as its `/`
+    /// separate them (`as_written`): a file written so is under one by
+    /// its text alone.
+    as_written: bool,
+}
+
+/// The text of a path whose parts are, one for one, what its `/` separate:
+/// on Unix, with no `//`, no `.` after the first part and no `/` at the
+/// end. One such path is under another, part by part, when its text starts
+/// with the other's and goes on with a `/` (`below`). `None` for any
+/// other, which `Path::starts_with` has to read.
+fn as_written(path: &Path) -> Option<&[u8]> {
+    let text = path.as_os_str().as_encoded_bytes();
+    // After a `/`: the end, another `/`, or a `.` on its own.
+    let odd = |at: usize| match &text[at + 1..] {
+        [] => at > 0,
+        [b'/', ..] | [b'.'] | [b'.', b'/', ..] => true,
+        _ => false,
+    };
+    (cfg!(unix) && !text.is_empty() && !(0..text.len()).any(|at| text[at] == b'/' && odd(at))).then_some(text)
+}
+
+/// `Path::starts_with` for two paths as `as_written` gives them.
+fn below(file: &[u8], dir: &[u8]) -> bool {
+    file.starts_with(dir) && (file.len() == dir.len() || dir.ends_with(b"/") || file[dir.len()] == b'/')
+}
+
+/// Whether `file` is `dir` or under it, as `Path::starts_with` says: from
+/// the text of the two where that tells.
+pub fn is_under(file: &Path, dir: &Path) -> bool {
+    match (as_written(file), as_written(dir)) {
+        (Some(file), Some(dir)) => below(file, dir),
+        _ => file.starts_with(dir),
+    }
 }
 
 /// The patterns of an `include` or an `exclude`. Most are of a few plain
@@ -600,14 +634,19 @@ impl Roots {
                 std::iter::once(p).chain(below)
             }))
         };
-        Roots { allow_js: l.allow_js.unwrap_or(false), files: l.files.unwrap_or_default().iter().map(|f| f.replace("\\[", "[").replace("\\]", "]")).collect(), include: set(include), exclude: set(l.exclude), under }
+        let as_written = under.iter().all(|dir| as_written(dir).is_some());
+        Roots { allow_js: l.allow_js.unwrap_or(false), files: l.files.unwrap_or_default().iter().map(|f| f.replace("\\[", "[").replace("\\]", "]")).collect(), include: set(include), exclude: set(l.exclude), under, as_written }
     }
 
     /// Whether `file` is one of the program's root files.
     pub fn contains(&self, file: &Path) -> bool {
         // Every file and pattern lies under one of these: most programs
         // asked about a file are of another package, and are done here.
-        if !self.under.iter().any(|dir| file.starts_with(dir)) {
+        let under = match as_written(file).filter(|_| self.as_written) {
+            Some(text) => self.under.iter().any(|dir| below(text, dir.as_os_str().as_encoded_bytes())),
+            None => self.under.iter().any(|dir| file.starts_with(dir)),
+        };
+        if !under {
             return false;
         }
         let f = file.to_string_lossy();
@@ -622,7 +661,7 @@ impl Roots {
     /// Whether a file in `dir` can be one of the program's root files: one
     /// of `under` is the directory, above it, or a file in it.
     pub fn may_hold(&self, dir: &Path) -> bool {
-        self.under.iter().any(|u| dir.starts_with(u) || u.parent() == Some(dir))
+        self.under.iter().any(|u| is_under(dir, u) || u.parent() == Some(dir))
     }
 }
 
@@ -1093,9 +1132,28 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         // The tsconfigs name files in every way, and a directory nothing points at is left out.
         assert_eq!(named, 44);
-        let roots = Roots { allow_js: false, files: vec![], include: None, exclude: None, under: vec![PathBuf::from("/p/src"), PathBuf::from("/p/main.ts")] };
+        let roots = Roots { allow_js: false, files: vec![], include: None, exclude: None, under: vec![PathBuf::from("/p/src"), PathBuf::from("/p/main.ts")], as_written: cfg!(unix) };
         assert!(roots.may_hold(Path::new("/p/src")) && roots.may_hold(Path::new("/p/src/a/b")) && roots.may_hold(Path::new("/p")));
         assert!(!roots.may_hold(Path::new("/p/lib")) && !roots.may_hold(Path::new("/")) && !roots.may_hold(Path::new("/p/srcs")));
+    }
+
+    /// A path is under another by its text as `Path::starts_with` has it,
+    /// however the two are written.
+    #[test]
+    fn a_path_is_under_another_by_its_text_as_by_its_parts() {
+        let paths = [
+            "/", "/a", "/a/b", "/a/bc", "/a/b/c.ts", "/a/b/c.ts/d", "/a//b", "/a/./b", "/a/b/", "/a/b/.", "/a/b/..", "/a/../b", "/.", "/..", "/.a", "//", "//a", "/a/.b",
+            "/a/b./c", "", ".", "..", "./", "./a", "./a/b", "../a", "a", "a/", "a/b", "a/.b", "a/./b", "a//b", ".a", "ab", "a/b/c", "\\a", "/a\\b", "/a/b\\c", "/a/été", "/a/ét",
+        ];
+        let mut told = 0;
+        for file in paths.map(Path::new) {
+            for dir in paths.map(Path::new) {
+                assert_eq!(is_under(file, dir), file.starts_with(dir), "{file:?} under {dir:?}");
+                told += usize::from(as_written(file).is_some() && as_written(dir).is_some());
+            }
+        }
+        // Most are told from the text, on Unix; none elsewhere.
+        assert_eq!(told, if cfg!(unix) { 28 * 28 } else { 0 });
     }
 
     /// A pattern of a plain shape matches what the glob it is written as

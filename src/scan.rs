@@ -1554,7 +1554,7 @@ impl Resolvers {
     /// further up doesn't count: a base config that others extend names
     /// every file below it.
     fn programs_of(&self, file: &Path) -> Vec<Arc<TsProgram>> {
-        for dir in file.ancestors().skip(1).take_while(|d| d.starts_with(&self.root)) {
+        for dir in file.ancestors().skip(1).take_while(|d| crate::tsconfig_fallback::is_under(d, &self.root)) {
             let with: Vec<Arc<TsProgram>> = self.programs_in(dir).iter().filter(|p| p.roots.contains(file)).cloned().collect();
             if !with.is_empty() {
                 return with;
@@ -2847,7 +2847,7 @@ impl Redirects<'_> {
             }
             outputs
         });
-        let writes = |output: &Path| package.starts_with(output) || (!inside && output.starts_with(package));
+        let writes = |output: &Path| crate::tsconfig_fallback::is_under(package, output) || (!inside && crate::tsconfig_fallback::is_under(output, package));
         let mut found: Vec<usize> = outputs.iter().filter(|(output, _)| writes(output)).flat_map(|(_, programs)| programs.iter().copied()).collect();
         found.sort_unstable();
         found.dedup();
@@ -3773,7 +3773,7 @@ impl<'a> Reached<'a> {
         // The files are in `Path` order: the ones under a directory are together.
         let named = program.roots.under.iter().flat_map(|dir| {
             let first = self.files.partition_point(|f| f.path.as_path() < dir.as_path());
-            let under = self.files[first..].iter().take_while(move |f| f.path.starts_with(dir));
+            let under = self.files[first..].iter().take_while(move |f| crate::tsconfig_fallback::is_under(&f.path, dir));
             under.enumerate().filter(|(_, f)| program.roots.contains(&f.path)).map(move |(i, _)| first + i)
         });
         let typed = resolver.types_of(program, self).local.iter().filter_map(|p| self.position(p));
