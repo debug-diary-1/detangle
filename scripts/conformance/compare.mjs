@@ -223,9 +223,19 @@ const res = {
   falseErrors: [], disagreements: [], detangleOnly: [], trueErrors: [], bothUnresolvedNoProgram: [], declaredNotInstalled: [], notLinkedByInstall: [], unjudged: [], agreeSample: [], agreeRedirectSource: [],
 };
 const c = { importsTotal: edges.size, rawEdges, detangleUnresolvedEdges: unresEdges, checkNotToUnresolvable: checkUnres,
-  agree: 0, agreeAmbient: 0, agreeRedirectSource: 0, agreeLinkedPackage: 0, agreeDetangleDtsOracleSource: 0, agreeTsImporterNodeOracle: 0, agreeEarlierEntryTarget: 0, detangleOnlyNoProgram: 0, disagree: 0, falseErrors: 0, falseErrorsNode10IgnoresExports: 0, detangleOnly: 0, trueErrors: 0, trueErrorsSideEffectOnly: 0, bothUnresolvedNoProgram: 0,
+  agree: 0, agreeAmbient: 0, agreeRedirectSource: 0, agreeLinkedPackage: 0, agreeDetangleDtsOracleSource: 0, agreeTsImporterNodeOracle: 0, agreeEarlierEntryTarget: 0, detangleOnlyNoProgram: 0, disagree: 0, falseErrors: 0, falseErrorsNode10IgnoresExports: 0, detangleOnly: 0, trueErrors: 0, trueErrorsSideEffectOnly: 0, trueErrorsImportsOutsideScope: 0, bothUnresolvedNoProgram: 0,
   declaredNotInstalled: 0, declaredNotInstalledDetUnresolved: 0, declaredNotInstalledButAmbient: 0, declaredNotLinked: 0, notLinkedByInstall: 0, unjudged: 0, unjudgedDetUnresolved: 0, oracleOnly: 0 };
 const bump = (o, k) => { o[k] = (o[k] || 0) + 1; };
+// Whether the nearest package.json above `file` (the package scope Node and TypeScript read `imports` from) has none.
+// False when there is no package.json up to the root, or it cannot be read: then nothing is claimed.
+function scopeWithoutImports(file) {
+  for (let dir = path.dirname(path.join(root, file)); dir.startsWith(root); dir = path.dirname(dir)) {
+    const pj = path.join(dir, 'package.json');
+    if (fs.existsSync(pj)) { try { return JSON.parse(fs.readFileSync(pj, 'utf8')).imports === undefined; } catch { return false; } }
+    if (dir === root) break;
+  }
+  return false;
+}
 // A false error. Those where a node10 program took a file the package's `exports` do not lead to are counted a second
 // time, inside the false errors: detangle follows `exports` there by decision, and both readings come from one run.
 function falseError(item, e, o) {
@@ -299,6 +309,11 @@ for (const [k, e] of edges) {
     } else {
       falseError(item, e, o);
     }
+  } else if (e.det === 'unresolved' && oRes && o.oracle === 'ts' && e.specifier.startsWith('#') && !o.paths && scopeWithoutImports(e.file)) {
+    // A `#` import in a file whose nearest package.json has no `imports`: Node fails it, and so does the compiler's own
+    // lookup ("package.json scope has no imports defined"). The program's answer is one it kept for the same name from
+    // a directory further up, where another package.json has the entry: no rule resolves it from this file.
+    item.class = 'imports-outside-scope'; c.trueErrors++; c.trueErrorsImportsOutsideScope++; bump(res.trueErrorClasses, item.class); res.trueErrors.push(item);
   } else if (e.det === 'unresolved' && oRes) {
     falseError(item, e, o);
   } else if (e.det !== 'unresolved' && !oRes) {

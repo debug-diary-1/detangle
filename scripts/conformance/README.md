@@ -19,6 +19,10 @@ to check that a resolver change does not make them worse.
   not lead to: detangle follows `exports` there by decision, so one run gives the figure with and without them.
   A name that matches a `paths` pattern whose target is not there is among them when the program went on to the
   package's folder.
+- **True error.** Both leave the import unresolved. One case is counted here against the reference's answer
+  (`trueErrorsImportsOutsideScope`): a `#` import in a file whose nearest `package.json` has no `imports`. Node
+  fails it and so does the compiler's own lookup; a whole program can still answer it from what it kept for the
+  same name in a directory further up.
 - **Different file.** Both resolve, to different files. Read these before accepting a change: the compiler
   often picks a package's type declarations where detangle picks the file that runs, which is right for a
   dependency graph; anything else is a bug.
