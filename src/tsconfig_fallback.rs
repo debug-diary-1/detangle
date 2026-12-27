@@ -79,21 +79,40 @@ fn options(path: &Path, depth: usize) -> Found {
 /// A compiler option as the tsconfig sets it, else as the first base (last
 /// `extends` entry first) that sets it does.
 pub fn compiler_option(path: &Path, name: &str) -> Option<Value> {
-    // However long the chain; a config already on it isn't read again.
-    fn go(path: &Path, name: &str, chain: &mut Vec<PathBuf>) -> Option<Value> {
-        let json = read(path)?;
+    use std::collections::HashMap;
+    // However long the chain. A config already on it isn't read again, and
+    // one that many extend is read once. The bool: a config on the chain was
+    // skipped below here, so the answer holds for this chain only.
+    fn go(path: &Path, name: &str, chain: &mut Vec<PathBuf>, done: &mut HashMap<PathBuf, Option<Value>>) -> (Option<Value>, bool) {
+        if let Some(known) = done.get(path) {
+            return (known.clone(), false);
+        }
+        let Some(json) = read(path) else { return (None, false) };
         if let Some(v) = json.get("compilerOptions").and_then(|c| c.get(name)) {
-            return Some(v.clone());
+            return (Some(v.clone()), false);
         }
         let dir = path.parent().unwrap_or(Path::new("."));
         chain.push(path.to_path_buf());
-        let bases: Vec<PathBuf> =
-            extends_of(&json).into_iter().rev().filter_map(|s| resolve_extends(dir, s)).filter(|p| p.is_file() && !chain.contains(p)).collect();
-        let found = bases.iter().find_map(|b| go(b, name, chain));
+        let (mut found, mut looped) = (None, false);
+        for base in extends_of(&json).into_iter().rev().filter_map(|s| resolve_extends(dir, s)).filter(|p| p.is_file()) {
+            if chain.contains(&base) {
+                looped = true;
+                continue;
+            }
+            let (v, l) = go(&base, name, chain, done);
+            looped |= l;
+            if v.is_some() {
+                found = v;
+                break;
+            }
+        }
         chain.pop();
-        found
+        if !looped {
+            done.insert(path.to_path_buf(), found.clone());
+        }
+        (found, looped)
     }
-    go(&dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()), name, &mut Vec::new())
+    go(&dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()), name, &mut Vec::new(), &mut HashMap::new()).0
 }
 
 /// `compilerOptions.customConditions` of the tsconfig, else of the first base
@@ -245,6 +264,14 @@ mod tests {
         // Configs that extend each other: the search ends without an answer.
         std::fs::write(dir.join("c12.json"), "{ \"extends\": \"./c0.json\" }").unwrap();
         assert_eq!(compiler_option(&dir.join("c0.json"), "verbatimModuleSyntax"), None);
+        // Each of 24 configs extends the next twice: read once each, not 2^24 times.
+        for n in 0..24 {
+            std::fs::write(dir.join(format!("d{n}.json")), format!("{{ \"extends\": [\"./d{0}.json\", \"./d{0}.json\"] }}", n + 1)).unwrap();
+        }
+        std::fs::write(dir.join("d24.json"), "{}").unwrap();
+        let started = std::time::Instant::now();
+        assert_eq!(compiler_option(&dir.join("d0.json"), "verbatimModuleSyntax"), None);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

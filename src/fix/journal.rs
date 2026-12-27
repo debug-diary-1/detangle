@@ -199,7 +199,12 @@ impl Journal {
                     j.file.write_all(b"\n")?;
                 }
             }
-            None => j.append(&Event::Header(header.clone()))?,
+            None => {
+                // Whatever is there has no header a run could continue from
+                // (one cut short, say): the new journal starts clean.
+                j.file.set_len(0)?;
+                j.append(&Event::Header(header.clone()))?
+            }
         }
         Ok(j)
     }
@@ -257,6 +262,22 @@ impl Journal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn starts_clean_over_a_header_cut_short() {
+        let dir = std::env::temp_dir().join(format!("detangle-journal-header-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("j.jsonl");
+        std::fs::write(&path, "{\"header\":{\"version\":1,\"dry").unwrap();
+        assert!(load(&path).unwrap().is_none());
+        let header = Header { version: 1, dry_run: false, only: vec![], checks: vec!["t".into()] };
+        let mut j = Journal::open(&path, &header, None).unwrap();
+        j.trying(&[("a.ts".into(), Some("new"))], |_| Some("old".into())).unwrap();
+        drop(j);
+        let l = load(&path).unwrap().expect("a header that reads");
+        assert_eq!(l.originals, vec![("a.ts".to_string(), Some("old".to_string()))]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn reads_past_a_record_cut_short_even_inside_a_character() {

@@ -249,7 +249,16 @@ fn write(path: &Path, contents: Option<&str>) -> Result<()> {
                     let mut name = path.file_name().unwrap_or_default().to_os_string();
                     name.push(format!(".{}-{n}.detangle-tmp", std::process::id()));
                     let tmp = path.with_file_name(name);
-                    match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+                    let mut options = std::fs::OpenOptions::new();
+                    options.write(true).create_new(true);
+                    // In place of a file that exists, it is the owner's alone
+                    // until it is given that file's permissions.
+                    #[cfg(unix)]
+                    if path.exists() {
+                        use std::os::unix::fs::OpenOptionsExt;
+                        options.mode(0o600);
+                    }
+                    match options.open(&tmp) {
                         Ok(f) => Some(Ok((tmp, f))),
                         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 1000 => None,
                         Err(e) => Some(Err(e)),
@@ -694,8 +703,12 @@ fn finish(
         }
         return Ok(report(&root, true, &before, &after, checks, fixer.changes, diff));
     }
-    if fixer.bad.is_none() {
-        fixer.plan()?;
+    let planned = if fixer.bad.is_none() { fixer.plan().map(|_| ()) } else { Ok(()) };
+    if let Err(e) = planned {
+        // What a change that failed half-written left goes too. If the
+        // tree can't be put back, the journal stays for `--restart`.
+        let _ = fixer.restore();
+        return Err(e);
     }
     if !fixer.applied.is_empty() {
         if !baselined {

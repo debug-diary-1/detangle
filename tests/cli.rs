@@ -2461,11 +2461,15 @@ fn fix_continues_a_run_interrupted_more_than_once() {
     let dir = fix_tree("interrupted-twice", THREE_CYCLES);
     let each = [("DETANGLE_FIX_CHECKPOINT_SECS", "0")];
     // Checked one change at a time: killed on the first change, then on the
-    // second, which the continued run was the first to touch.
+    // second, which the continued run was the first to touch (its third
+    // check: the untouched tree again, the first change, the second).
     fix_counting_check(&dir, 2, "false");
     assert_eq!(fix_raw(&dir, CHECKED, &each).2, None);
-    fix_counting_check(&dir, 3, "false");
+    let touched = || THREE_CYCLES.iter().filter(|(p, c)| p.ends_with("a.ts") && &fix_file(&dir, p) != c).count();
+    assert_eq!(touched(), 1);
+    fix_counting_check(&dir, 5, "false");
     assert_eq!(fix_raw(&dir, CHECKED, &each).2, None);
+    assert_eq!(touched(), 2, "killed with a second file changed");
     fix_counting_check(&dir, 0, "false");
     let (r, err, code) = fix_raw(&dir, CHECKED, &each);
     assert_eq!(code, Some(0), "{err}");
