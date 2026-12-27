@@ -523,7 +523,16 @@ impl Session {
         self.index = self.files.iter().enumerate().map(|(i, f)| (f.path.clone(), i)).collect();
     }
 
+    /// Gives the resolver the tsconfigs the walk found, when it was one of
+    /// the whole project: it needs no walk of its own for them.
+    fn tell_tsconfigs(&self) {
+        if self.dir == self.root {
+            self.resolver.tsconfigs.get_or_init(|| self.tsconfigs.clone());
+        }
+    }
+
     fn resolve_all(&mut self) {
+        self.tell_tsconfigs();
         let r = &self.resolver;
         self.files.par_iter_mut().for_each(|f| f.resolve(r));
         self.apply_programs(None);
@@ -536,6 +545,7 @@ impl Session {
     /// (`None`: all of them); the result says whether an import of any other
     /// file changed.
     fn apply_programs(&mut self, fresh: Option<&[usize]>) -> bool {
+        self.tell_tsconfigs();
         // The conditions come after the `paths`, as in TypeScript: what
         // they resolved last time is put back first, for the `paths` to try.
         let redirected = std::mem::take(&mut self.redirected);
@@ -1055,6 +1065,10 @@ struct Resolvers {
     /// `references` by many others. Two programs are of the same tsconfig
     /// when they are the same in memory.
     loaded_programs: Mutex<HashMap<PathBuf, Arc<TsProgram>>>,
+    /// The project's tsconfigs, and those of them that others extend and
+    /// none references (`base_only`).
+    tsconfigs: OnceLock<Vec<PathBuf>>,
+    only_extended: OnceLock<HashSet<PathBuf>>,
     /// The `exports` of the project's own packages, by directory.
     exports: Mutex<HashMap<PathBuf, Option<Arc<serde_json::Value>>>>,
     /// The file those `exports` name for an import (`exported_file`).
@@ -1242,6 +1256,14 @@ struct TsProgram {
     direct: OnceLock<Vec<std::sync::Weak<TsProgram>>>,
     /// Those, and the ones they list in turn, once looked up.
     referenced: OnceLock<Vec<Arc<TsProgram>>>,
+}
+
+impl TsProgram {
+    /// Whether it is only options by its name and contents: not named
+    /// `tsconfig.json`, and without `files`, `include` or `references`.
+    fn only_options(&self) -> bool {
+        self.roots.unnamed && self.extras.references.is_empty() && self.tsconfig.file_name().is_some_and(|name| name != "tsconfig.json")
+    }
 }
 
 /// An import of one of the project's own packages through its `exports`:
@@ -1532,13 +1554,32 @@ impl Resolvers {
         })
     }
 
+    /// Whether the tsconfig of `program` is only there for others to extend,
+    /// and no program anybody compiles: it is `only_options`, another one
+    /// extends it, and none lists it under `references`. While the files are walked the
+    /// tsconfigs aren't known yet, and the first to ask looks for them.
+    fn base_only(&self, program: &TsProgram) -> bool {
+        program.only_options()
+            && self
+                .only_extended
+                .get_or_init(|| {
+                    let tsconfigs = self.tsconfigs.get_or_init(|| {
+                        let found = Mutex::new(vec![]);
+                        let _ = walk_sources(&self.root, &self.root, &Options::default(), None, Some(&found), drop);
+                        sorted(found.into_inner().unwrap())
+                    });
+                    crate::tsconfig_fallback::only_extended(tsconfigs, &|tsconfig: &Path, name: &str| self.workspaces.linked(tsconfig, name))
+                })
+                .contains(&program.tsconfig)
+    }
+
     /// The programs TypeScript has `file` in as a file its tsconfig names:
     /// those of the nearest directory above it where one does. A tsconfig
     /// further up doesn't count: a base config that others extend names
     /// every file below it.
     fn programs_of(&self, file: &Path) -> Vec<Arc<TsProgram>> {
         for dir in file.ancestors().skip(1).take_while(|d| crate::tsconfig_fallback::is_under(d, &self.root)) {
-            let with: Vec<Arc<TsProgram>> = self.programs_in(dir).iter().filter(|p| p.roots.contains(file)).cloned().collect();
+            let with: Vec<Arc<TsProgram>> = self.programs_in(dir).iter().filter(|p| p.roots.contains(file) && !self.base_only(p)).cloned().collect();
             if !with.is_empty() {
                 return with;
             }
@@ -1581,7 +1622,7 @@ impl Resolvers {
         let js = is_javascript(file);
         let dirs = file.ancestors().skip(1).take_while(|d| d.starts_with(&self.root));
         let programs = dirs.flat_map(|dir| self.programs_in(dir).iter().cloned().collect::<Vec<_>>());
-        programs.filter(|p| (p.roots.allow_js || !js) && !p.roots.contains(file) && reached.by(self, p, file)).collect()
+        programs.filter(|p| (p.roots.allow_js || !js) && !p.roots.contains(file) && !self.base_only(p) && reached.by(self, p, file)).collect()
     }
 
     /// The programs of `tsconfigs`, the project's, that set
@@ -1593,7 +1634,7 @@ impl Resolvers {
             let variant = self.variant_of(tsconfig)?;
             Some((self.programs_in(tsconfig.parent()?).iter().find(|p| p.tsconfig == *tsconfig)?.clone(), variant))
         };
-        let programs: Vec<(Arc<TsProgram>, Arc<Variant>)> = tsconfigs.iter().filter_map(program).collect();
+        let programs: Vec<(Arc<TsProgram>, Arc<Variant>)> = tsconfigs.iter().filter_map(program).filter(|(p, _)| !self.base_only(p)).collect();
         if programs.len() > 1 {
             reached.link();
         }
@@ -1606,7 +1647,7 @@ impl Resolvers {
         if let Some(found) = self.conditions.lock().unwrap().get(dir) {
             return found.clone();
         }
-        let mut found: Vec<(Arc<TsProgram>, Arc<Variant>)> = self.programs_in(dir).iter().filter_map(|p| Some((p.clone(), self.variant_of(&p.tsconfig)?))).collect();
+        let mut found: Vec<(Arc<TsProgram>, Arc<Variant>)> = self.programs_in(dir).iter().filter_map(|p| Some((p.clone(), self.variant_of(&p.tsconfig)?))).filter(|(p, _)| !self.base_only(p)).collect();
         if let Some(parent) = dir.parent().filter(|p| p.starts_with(&self.root)) {
             found.extend(self.conditions_above(parent).iter().cloned());
         }
@@ -1806,6 +1847,8 @@ fn make_resolver(root: &Path, opts: &Options) -> Result<Resolvers> {
         unscanned: OnceLock::new(),
         programs: Mutex::default(),
         loaded_programs: Mutex::default(),
+        tsconfigs: OnceLock::new(),
+        only_extended: OnceLock::new(),
         exports: Mutex::default(),
         exported: Mutex::default(),
         node_modules: Mutex::default(),
@@ -2113,11 +2156,17 @@ impl DirMemo {
                 dirs.map(|dir| resolver.programs_in(dir)).filter(|programs| !programs.is_empty()).collect()
             });
             let mut programs: Vec<Arc<TsProgram>> = vec![];
+            let mut bases: Vec<&Arc<TsProgram>> = vec![];
             for group in above.iter() {
                 programs = group.iter().filter(|p| redirects(p) && p.roots.contains(from)).cloned().collect();
-                if !programs.is_empty() || group.iter().any(|p| !redirects(p) && p.roots.contains(from)) {
+                if !programs.is_empty() || group.iter().any(|p| !redirects(p) && p.roots.contains(from) && !p.only_options()) {
                     break;
                 }
+                bases.extend(group.iter().filter(|p| p.roots.contains(from)));
+            }
+            // Asked only where the answer hangs on it (`base_only`).
+            if !programs.is_empty() && !bases.iter().all(|p| resolver.base_only(p)) {
+                programs.clear();
             }
             // The files of a directory are mostly of the same programs.
             if programs.len() != self.referencing.len() || programs.iter().zip(&self.referencing).any(|(a, b)| !Arc::ptr_eq(a, b)) {
@@ -2579,6 +2628,11 @@ fn resolve_own_output(resolver: &Resolvers, from: &Path, spec: &str) -> Option<T
         }
         (json.get("exports")?, format!(".{}", &spec[name.len()..]))
     };
+    // Most packages have no program with output: which one names the file isn't asked then.
+    let writes = |p: &Arc<TsProgram>| p.tsconfig.starts_with(package) && (resolver.emit_of(p).out_dir.is_some() || resolver.emit_of(p).declaration_dir.is_some());
+    if !from.ancestors().skip(1).take_while(|d| d.starts_with(&resolver.root)).any(|dir| resolver.programs_in(dir).iter().any(writes)) {
+        return None;
+    }
     let variant = resolver.variant(from);
     let conditions = &variant.as_ref().map_or(&resolver.main, |v| &v.main).options().condition_names;
     let es_module = is_es_module(resolver, from);

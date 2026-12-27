@@ -3939,3 +3939,62 @@ fn base_url_does_not_stand_in_for_a_paths_pattern_that_matched() {
     let want = resolved(&[("@app/x", "unresolvable"), ("lib/y", "app/lib/y.ts")]);
     assert_eq!(found, [want.clone(), want]);
 }
+
+/// A tsconfig that others extend, that isn't named `tsconfig.json` and has
+/// no `files`, `include` or `references`, is their options and no program:
+/// what it would name below it is in no program for that. One that a
+/// tsconfig lists under `references` is built, and is one.
+#[test]
+fn a_tsconfig_only_there_to_be_extended_is_no_program() {
+    let lib = r#"{ "name": "lib", "exports": { ".": { "source": "./src/index.ts", "default": "./dist/index.js" } } }"#;
+    let own = r#"{ "name": "own", "type": "module", "exports": "./dist/index.js" }"#;
+    let dir = affected_project(
+        "base-only",
+        &[
+            ("package.json", r#"{ "name": "b", "workspaces": ["packages/*"] }"#),
+            // Declarations.
+            ("tsconfig.base.json", r#"{ "compilerOptions": { "strict": true } }"#),
+            ("app/tsconfig.json", r#"{ "extends": "../tsconfig.base.json", "include": ["src"] }"#),
+            ("app/src/a.ts", "import \"virtual:app\";\nimport \"virtual:misc\";\n"),
+            ("app/src/env.d.ts", "declare module \"virtual:app\";\n"),
+            ("misc/env.d.ts", "declare module \"virtual:misc\";\n"),
+            ("scripts/run.ts", "import \"virtual:app\";\nimport \"virtual:misc\";\n"),
+            // `customConditions`.
+            ("packages/lib/package.json", lib),
+            ("packages/lib/src/index.ts", "export {};\n"),
+            ("tools/tsconfig.base.json", r#"{ "compilerOptions": { "customConditions": ["source"] } }"#),
+            ("tools/one/tsconfig.json", r#"{ "extends": "../tsconfig.base.json", "include": ["*.ts"] }"#),
+            ("tools/one/main.ts", "import \"../../shared/one\";\n"),
+            ("tools/two/main.ts", "import \"../../shared/two\";\n"),
+            ("shared/one.ts", "import \"lib\";\n"),
+            ("shared/two.ts", "import \"lib\";\n"),
+            // A package's own output.
+            ("packages/own/package.json", own),
+            ("packages/own/tsconfig.base.json", r#"{ "compilerOptions": { "module": "nodenext", "rootDir": "src", "outDir": "dist" } }"#),
+            ("packages/own/tsconfig.json", r#"{ "extends": "./tsconfig.base.json", "include": ["src"] }"#),
+            ("packages/own/src/index.ts", "export {};\n"),
+            ("packages/own/src/use.ts", "import \"own\";\n"),
+            ("packages/own/bench/use.ts", "import \"own\";\n"),
+            // Extended and referenced.
+            ("built/tsconfig.json", r#"{ "files": [], "references": [{ "path": "./tsconfig.lib.json" }] }"#),
+            ("built/tsconfig.lib.json", r#"{ "compilerOptions": { "composite": true } }"#),
+            ("built/tsconfig.prod.json", r#"{ "extends": "./tsconfig.lib.json", "include": ["prod"] }"#),
+            ("built/a.ts", "import \"virtual:built\";\n"),
+            ("built/env.d.ts", "declare module \"virtual:built\";\n"),
+        ],
+    );
+    let files = ["app/src/a.ts", "scripts/run.ts", "shared/one.ts", "shared/two.ts", "packages/own/src/use.ts", "packages/own/bench/use.ts", "built/a.ts"];
+    let found = files.map(|file| (file, targets_of(&dir, file)));
+    std::fs::remove_dir_all(&dir).unwrap();
+    let want = [
+        resolved(&[("virtual:app", "app/src/env.d.ts"), ("virtual:misc", "unresolvable")]),
+        resolved(&[("virtual:app", "unresolvable"), ("virtual:misc", "unresolvable")]),
+        resolved(&[("lib", "packages/lib/src/index.ts")]),
+        resolved(&[("lib", "unresolvable")]),
+        resolved(&[("own", "packages/own/src/index.ts")]),
+        resolved(&[("own", "unresolvable")]),
+        resolved(&[("virtual:built", "built/env.d.ts")]),
+    ];
+    let wrong: Vec<_> = found.iter().zip(&want).filter(|((_, targets), want)| targets != *want).collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

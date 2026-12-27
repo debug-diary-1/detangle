@@ -428,6 +428,8 @@ fn family(spec: &str) -> Option<(&str, &'static [&'static str])> {
 pub struct Roots {
     /// `allowJs` or `checkJs`: without one, JavaScript files aren't in it.
     pub allow_js: bool,
+    /// It has neither `files` nor `include`, and names what is below it for that.
+    pub unnamed: bool,
     files: Vec<String>,
     include: Option<Patterns>,
     exclude: Option<Patterns>,
@@ -630,6 +632,7 @@ impl Roots {
     fn read(tsconfig: &Path, workspace: Workspace, wildcards: bool) -> Roots {
         let dir = tsconfig.parent().unwrap_or(Path::new("."));
         let l = lists(tsconfig, dir, 0, workspace);
+        let unnamed = l.files.is_none() && l.include.is_none();
         // TypeScript: with neither `files` nor `include`, everything under the tsconfig.
         let include = l.include.or_else(|| l.files.is_none().then(|| vec![absolute_glob(dir, "**/*")]));
         let literal = |p: &String| PathBuf::from(p.split('/').take_while(|c| !c.contains(['*', '?', '[', ']', '{', '}', '\\'])).collect::<Vec<_>>().join("/"));
@@ -646,7 +649,7 @@ impl Roots {
             }))
         };
         let as_written = under.iter().all(|dir| as_written(dir).is_some());
-        Roots { allow_js: l.allow_js.unwrap_or(false), files: l.files.unwrap_or_default(), include: set(include), exclude: set(l.exclude), under, as_written }
+        Roots { allow_js: l.allow_js.unwrap_or(false), unnamed, files: l.files.unwrap_or_default(), include: set(include), exclude: set(l.exclude), under, as_written }
     }
 
     /// Whether `file` is one of the program's root files.
@@ -832,6 +835,18 @@ fn extended(path: &Path, depth: usize, workspace: Workspace, out: &mut Vec<PathB
             extended(&base, depth + 1, workspace, out);
         }
     }
+}
+
+/// The tsconfigs that one of `paths` extends, at any depth, and none of them
+/// lists under `references`.
+pub fn only_extended(paths: &[PathBuf], linked: &dyn Fn(&Path, &str) -> Option<PathBuf>) -> std::collections::HashSet<PathBuf> {
+    let (mut bases, mut references) = (vec![], std::collections::HashSet::new());
+    for path in paths {
+        let workspace = |name: &str| linked(path, name);
+        extended(path, 0, &workspace, &mut bases);
+        references.extend(Extras::load(path, &workspace).references);
+    }
+    bases.iter().map(|base| crate::workspaces::normalize(base)).filter(|base| !references.contains(base)).collect()
 }
 
 /// `compilerOptions.moduleSuffixes` of the tsconfig, else of the first base
@@ -1161,7 +1176,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         // The tsconfigs name files in every way, and a directory nothing points at is left out.
         assert_eq!(named, 44);
-        let roots = Roots { allow_js: false, files: vec![], include: None, exclude: None, under: vec![PathBuf::from("/p/src"), PathBuf::from("/p/main.ts")], as_written: cfg!(unix) };
+        let roots = Roots { allow_js: false, unnamed: false, files: vec![], include: None, exclude: None, under: vec![PathBuf::from("/p/src"), PathBuf::from("/p/main.ts")], as_written: cfg!(unix) };
         assert!(roots.may_hold(Path::new("/p/src")) && roots.may_hold(Path::new("/p/src/a/b")) && roots.may_hold(Path::new("/p")));
         assert!(!roots.may_hold(Path::new("/p/lib")) && !roots.may_hold(Path::new("/")) && !roots.may_hold(Path::new("/p/srcs")));
     }
