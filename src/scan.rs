@@ -1766,6 +1766,14 @@ impl Resolvers {
         self.node_modules_from(from.parent()?).iter().map(|m| m.join(pkg)).find(|p| matches!(self.disk.entry(p), Entry::Directory(_)))
     }
 
+    /// Whether package `pkg` is there for `from` outside `node_modules`:
+    /// where Plug'n'Play has it, or in an extra module directory. It has a
+    /// package.json there, which its `exports` can keep to itself.
+    fn installed_elsewhere(&self, from: &Path, pkg: &str) -> bool {
+        (self.main.options().yarn_pnp || !self.aliases.modules.is_empty())
+            && matches!(self.plain.resolve_file(from, &format!("{pkg}/package.json")), Ok(_) | Err(ResolveError::PackagePathNotExported { .. }))
+    }
+
     /// Whether a `node_modules` above the file `from` has anything for
     /// `pkg`: a link that points at nothing too.
     fn has_entry(&self, from: &Path, pkg: &str) -> bool {
@@ -3489,7 +3497,7 @@ impl Ambient {
         }
         // A package that a package.json above the file declares and that
         // isn't installed: the install is what the import lacks.
-        if resolver.workspaces.names(from, package_name(spec)) && resolver.installed_dir(from, package_name(spec)).is_none() {
+        if resolver.workspaces.names(from, package_name(spec)) && resolver.installed_dir(from, package_name(spec)).is_none() && !resolver.installed_elsewhere(from, package_name(spec)) {
             return None;
         }
         let named = |d: &&Declared| d.by == from || programs.iter().any(|p| p.roots.contains(&d.by));

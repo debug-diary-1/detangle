@@ -4055,3 +4055,46 @@ fn programs_with_the_same_paths_keep_their_own_module_resolution() {
         assert_eq!(found, [resolved(&[("vite", "unresolvable")]), resolved(&[("vite", "vite/index.ts")]), resolved(&[("vite", "unresolvable")])], "{first}");
     }
 }
+
+/// A declared package can be installed elsewhere than in `node_modules`:
+/// where Yarn's Plug'n'Play manifest has it, or in one of webpack's
+/// `resolve.modules`. A `declare module` for a file of it then answers as
+/// for any installed package. A declared package that isn't there either
+/// is still what the import lacks.
+#[test]
+fn a_package_installed_outside_node_modules_is_installed() {
+    let files = [
+        ("package.json", r#"{ "name": "root", "dependencies": { "typed": "1.0.0", "closed": "1.0.0", "gone": "1.0.0", "unlisted": "1.0.0" } }"#),
+        ("tsconfig.json", "{}"),
+        ("src/shims.d.ts", "declare module \"typed/untyped\";\n"),
+        ("src/shims2.d.ts", "declare module \"closed/untyped\";\n"),
+        ("src/shims3.d.ts", "declare module \"gone/untyped\";\ndeclare module \"unlisted/untyped\";\n"),
+        ("src/a.ts", "import \"typed/untyped\";\nimport \"closed/untyped\";\nimport \"gone/untyped\";\nimport \"unlisted/untyped\";\n"),
+        ("store/typed/package.json", r#"{ "name": "typed", "version": "1.0.0" }"#),
+        // `exports` keep its package.json to itself.
+        ("store/closed/package.json", r#"{ "name": "closed", "version": "1.0.0", "exports": { "./other": "./other.js" } }"#),
+        // A directory that is no package.
+        ("store/unlisted/README", ""),
+    ];
+    let package = |name: &str| format!(r#"["{name}", [["npm:1.0.0", {{ "packageLocation": "./store/{name}/", "packageDependencies": [["{name}", "npm:1.0.0"]], "linkType": "HARD" }}]]]"#);
+    let root = r#"[["workspace:.", { "packageLocation": "./", "packageDependencies": [["root", "workspace:."], ["typed", "npm:1.0.0"], ["closed", "npm:1.0.0"], ["gone", "npm:1.0.0"]], "linkType": "SOFT" }]]"#;
+    let state = format!(
+        r#"{{ "__info": [], "dependencyTreeRoots": [{{ "name": "root", "reference": "workspace:." }}], "enableTopLevelFallback": true, "ignorePatternData": null, "fallbackExclusionList": [], "fallbackPool": [], "packageRegistryData": [[null, [[null, {}]]], ["root", {root}], {}, {}, {}] }}"#,
+        r#"{ "packageLocation": "./", "packageDependencies": [["typed", "npm:1.0.0"], ["closed", "npm:1.0.0"], ["gone", "npm:1.0.0"]], "linkType": "SOFT" }"#,
+        package("typed"),
+        package("closed"),
+        package("gone"),
+    );
+    let pnp = format!("const RAW_RUNTIME_STATE =\n'{state}';\n");
+    let elsewhere: [&[(&str, &str)]; 2] = [
+        &[(".pnp.cjs", &pnp)],
+        &[("webpack.config.js", "module.exports = { resolve: { modules: ['store', 'node_modules'] } };\n"), ("detangle.toml", "[options]\nwebpack_config = \"webpack.config.js\"\n")],
+    ];
+    for more in elsewhere {
+        let dir = affected_project("installed-elsewhere", &[&files, more].concat());
+        let found = targets_of(&dir, "src/a.ts");
+        std::fs::remove_dir_all(&dir).unwrap();
+        let want = [("typed/untyped", "src/shims.d.ts"), ("closed/untyped", "src/shims2.d.ts"), ("gone/untyped", "unresolvable"), ("unlisted/untyped", "unresolvable")];
+        assert_eq!(found, resolved(&want), "{}", more[0].0);
+    }
+}
