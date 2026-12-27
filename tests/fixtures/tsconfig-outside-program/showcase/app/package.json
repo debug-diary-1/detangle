@@ -1,0 +1,1 @@
+{ "name": "showcase", "private": true, "dependencies": { "deck": "^5.0.0" } }

@@ -1031,9 +1031,6 @@ struct Resolvers {
     /// Tsconfigs that failed to load, by path: their own `paths` and
     /// `baseUrl` (`None` when nothing in them is missing).
     fallbacks: Mutex<HashMap<PathBuf, Arc<Loaded>>>,
-    /// Tsconfigs that load but don't list a file under them, by path: their
-    /// `paths` and `baseUrl` (`None` when they set neither).
-    unlisted: Mutex<HashMap<PathBuf, Option<Arc<Unlisted>>>>,
     /// The project's workspace packages, for when nothing is installed.
     workspaces: Arc<crate::workspaces::Workspaces>,
     /// What the retries of a failed import ask the disk, each asked once.
@@ -1250,16 +1247,6 @@ struct Types {
     declared: Ambient,
 }
 
-/// A tsconfig that loads but doesn't list a file under it.
-struct Unlisted {
-    /// Its `paths` and `baseUrl`.
-    options: Fallback,
-    /// `allowJs`: without it no JavaScript file is in its program.
-    allow_js: bool,
-    /// Whether its module resolution is Node's (`node16`, `nodenext`).
-    node: bool,
-}
-
 /// Programs whose tsconfig sets `customConditions`, each with its resolvers.
 type Conditions = Arc<Vec<(Arc<TsProgram>, Arc<Variant>)>>;
 
@@ -1379,28 +1366,6 @@ impl Resolvers {
         // A base config in a workspace package is found where an install
         // would link that package for the tsconfig's own folder.
         loaded.get_or_init(|| Fallback::load(&tsconfig, &|name: &str| self.workspaces.linked(&tsconfig, name)).map(Arc::new)).clone()
-    }
-
-    /// The `paths` and `baseUrl` of the nearest tsconfig.json above `file`,
-    /// a file that no tsconfig.json governs: none names it in `files` or
-    /// `include` (they name entry points, say). TypeScript compiles what the
-    /// named files import too, with that tsconfig's options.
-    fn unlisted_for(&self, file: &Path) -> Option<Arc<Unlisted>> {
-        if self.manual_tsconfig.is_some() {
-            return None;
-        }
-        let nearest = self.disk.tsconfig_above(file.parent()?)?.path.clone();
-        let loaded = self.main.resolve_tsconfig(&nearest).ok()?;
-        let mut map = self.unlisted.lock().unwrap();
-        map.entry(nearest)
-            .or_insert_with_key(|p| {
-                let workspace = |name: &str| self.workspaces.linked(p, name);
-                let options = Fallback::unlisted(p, &workspace)?;
-                let co = &loaded.compiler_options;
-                let node = Emit::load(p, &workspace).node_exports() == Some(true);
-                Some(Arc::new(Unlisted { options, allow_js: co.allow_js.or(co.check_js) == Some(true), node }))
-            })
-            .clone()
     }
 
     /// The `paths` and `baseUrl` of the tsconfig at `path`, when its module
@@ -1808,7 +1773,6 @@ fn make_resolver(root: &Path, opts: &Options) -> Result<Resolvers> {
         builtins_add: r.builtins_add.clone(),
         manual_tsconfig: opts.tsconfig.as_ref().map(|p| root.join(p)),
         fallbacks: Mutex::default(),
-        unlisted: Mutex::default(),
         workspaces: Default::default(),
         disk: Disk::default(),
         declarations: Mutex::default(),
@@ -1913,11 +1877,6 @@ struct DirMemo {
     fallback: Option<Arc<Fallback>>,
     /// Whether that tsconfig would govern the file if it loaded.
     governed: bool,
-    /// When no tsconfig.json lists the file: the `paths` and `baseUrl` of the
-    /// nearest one, looked up at the first import that fails.
-    unlisted: Option<Option<Arc<Unlisted>>>,
-    /// What those resolve the imports that failed to.
-    unlisted_targets: rustc_hash::FxHashMap<String, Option<Target>>,
     /// The other tsconfigs above the directory, looked up at the first
     /// import that fails.
     projects: Option<Arc<Vec<Arc<Project>>>>,
@@ -1971,8 +1930,6 @@ impl DirMemo {
         // failed tsconfig's own `paths` and `baseUrl`.
         let found = if resolver.unloadable_above(file) { Err(()) } else { resolver.main.find_tsconfig(file).map_err(drop) };
         resolver.found_tsconfig(file, found.as_ref().ok().and_then(Option::as_ref));
-        // Every tsconfig.json above the file loads, and none lists it.
-        let ungoverned = matches!(found, Ok(None));
         let (tsconfig, fallback) = match found {
             Ok(t) => (t, None),
             Err(_) if same_place && self.tsconfig.is_none() && self.fallback.is_some() => (None, self.fallback.clone()),
@@ -1993,8 +1950,6 @@ impl DirMemo {
             self.tsconfig = tsconfig;
             self.fallback = fallback;
             self.governed = governed;
-            self.unlisted = (!ungoverned).then_some(None);
-            self.unlisted_targets.clear();
             self.projects = None;
             self.near = None;
             self.governed_file.clear();
@@ -2028,7 +1983,7 @@ impl DirMemo {
         if !matches!(t, Some(Target::Unresolved)) {
             return t;
         }
-        self.resolve_unlisted(resolver, from, spec).or_else(|| self.resolve_governing(resolver, from, spec)).or_else(|| self.resolve_referenced(resolver, from, spec, flags)).or(t)
+        self.resolve_governing(resolver, from, spec).or_else(|| self.resolve_referenced(resolver, from, spec, flags)).or(t)
     }
 
     /// Whether `from`, a file of the directory, is an ES module.
@@ -2148,33 +2103,6 @@ impl DirMemo {
         let target = referenced_source(resolver, spec, flags, es_module, &package, &self.referencing);
         self.referenced_targets.insert(key, target.clone());
         target
-    }
-
-    /// An import that fails in a file no tsconfig.json lists is tried with
-    /// the `paths` and `baseUrl` of the nearest one: the file is in its
-    /// program when a listed file imports it. A JavaScript file is only with
-    /// `allowJs`. An ES module takes its names in full (`full_names_only`).
-    fn resolve_unlisted(&mut self, resolver: &Resolvers, from: &Path, spec: &str) -> Option<Target> {
-        let unlisted = self.unlisted.get_or_insert_with(|| resolver.unlisted_for(from)).clone()?;
-        let javascript = from.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e, "js" | "jsx" | "mjs" | "cjs"));
-        if javascript && !unlisted.allow_js {
-            return None;
-        }
-        // What an ES module gets is kept apart, under a name no import has.
-        let full = unlisted.node && self.full_names_only(resolver, from, spec);
-        let in_full = full.then(|| format!("\0{spec}"));
-        if let Some(t) = self.unlisted_targets.get(in_full.as_deref().unwrap_or(spec)) {
-            return t.clone();
-        }
-        // Nothing says a listed file reaches this one, so a link that an
-        // install is yet to make isn't followed (`through_link`): the name
-        // may as well be a package the file gets from node_modules after
-        // it. The programs that do hold the file follow the link.
-        let named = |c: &PathBuf, res: &Resolution| !added_json(c, res.path()) && (!full || named_in_full(&c.to_string_lossy(), res.path()));
-        let found = unlisted.options.candidates(spec, false).iter().find_map(|c| resolver.plain.resolve_file(from, &c.to_string_lossy()).ok().filter(|res| named(c, res)));
-        let t = found.map(|res| classify(res.path(), spec));
-        self.unlisted_targets.insert(in_full.unwrap_or_else(|| spec.to_string()), t.clone());
-        t
     }
 
     /// An import that fails is tried with the other tsconfigs that govern
@@ -3467,27 +3395,27 @@ fn followed(fl: ImportFlags, javascript: bool) -> bool {
     !(fl.amd || fl.resource || fl.builtin_call || fl.exotic != 0 || (fl.require && !javascript))
 }
 
-/// The scanned files a TypeScript program holds, a flag for each: `roots`,
+/// The files a TypeScript program holds, a flag for each: `roots`,
 /// and what those reach through imports of the kinds TypeScript reads.
 /// `target` says where the program takes an import (`None`: nowhere), and
-/// `admits` whether it takes in the scanned file found there.
+/// `admits` whether one file brings in another that it imports.
 fn held<'t>(
-    files: &'t [ScannedFile],
+    files: &[&'t ScannedFile],
     position: impl Fn(&Path) -> Option<usize>,
     roots: impl Iterator<Item = usize>,
     target: impl Fn(&'t Import) -> Option<&'t Target>,
-    admits: impl Fn(usize, &Path) -> bool,
+    admits: impl Fn(&Path, usize) -> bool,
 ) -> Vec<bool> {
     let mut inside = vec![false; files.len()];
     let mut queue: Vec<usize> = roots.filter(|&i| !std::mem::replace(&mut inside[i], true)).collect();
     while let Some(i) = queue.pop() {
-        let f = &files[i];
+        let f = files[i];
         let js = is_javascript(&f.path);
         for imp in f.imports.iter().filter(|imp| followed(imp.flags, js)) {
             if let Some(Target::Local(p)) = target(imp)
                 && let Some(j) = position(p)
                 && !inside[j]
-                && admits(j, p)
+                && admits(&f.path, j)
             {
                 inside[j] = true;
                 queue.push(j);
@@ -3505,7 +3433,9 @@ fn held<'t>(
 /// program that holds the file, wherever its tsconfig is. Tsconfigs with the
 /// same options are taken together (`Group`).
 struct Programs<'a> {
-    files: &'a [ScannedFile],
+    /// The scanned files, then the ones they reach that aren't (`unscanned`).
+    files: Vec<&'a ScannedFile>,
+    /// The paths of the scanned ones.
     paths: Vec<&'a Path>,
     index: HashMap<&'a Path, usize>,
     /// The tsconfigs that another extends: with neither `files` nor
@@ -3537,14 +3467,40 @@ fn failed(imp: &Import) -> bool {
     (imp.target == Target::Unresolved || imp.flags.ambient) && by_name(imp)
 }
 
-/// Whether a program has the file as TypeScript or JavaScript source (it
-/// reads no other kind, a component included).
+/// Whether a program has the file as TypeScript or JavaScript source.
 fn in_program(p: &Path, allow_js: bool) -> bool {
     match p.extension().and_then(|e| e.to_str()) {
         Some("ts" | "tsx" | "mts" | "cts") => true,
         Some("js" | "jsx" | "mjs" | "cjs") => allow_js,
         _ => false,
     }
+}
+
+/// A component, which the framework's own checker (`vue-tsc`,
+/// `svelte-check`) compiles with the program whose files name or import it.
+fn is_component(p: &Path) -> bool {
+    p.extension().is_some_and(|e| e == "vue" || e == "svelte")
+}
+
+/// The TypeScript files that imports lead to and the scan leaves out
+/// (generated and git-ignored, or in a folder named `build`), with their
+/// imports resolved: a program holds them, and what they import, all the same.
+fn unscanned(files: &[ScannedFile], resolver: &Resolvers) -> Vec<ScannedFile> {
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let scanned: HashSet<&Path> = files.iter().map(|f| f.path.as_path()).collect();
+    let mut left_out = |f: &ScannedFile| -> Vec<PathBuf> {
+        let local = f.imports.iter().filter_map(|imp| if let Target::Local(p) = &imp.target { Some(p) } else { None });
+        local.filter(|p| in_program(p, false) && !is_declaration(p) && !scanned.contains(p.as_path()) && seen.insert((*p).clone())).cloned().collect()
+    };
+    let mut queue: Vec<PathBuf> = files.iter().flat_map(&mut left_out).collect();
+    let mut out: Vec<ScannedFile> = vec![];
+    while !queue.is_empty() {
+        let mut found: Vec<ScannedFile> = queue.into_par_iter().map(|p| parse_file(p, None, None, &Detect::default()).0).collect();
+        found.par_iter_mut().for_each(|f| f.resolve(resolver));
+        queue = found.iter().flat_map(&mut left_out).collect();
+        out.append(&mut found);
+    }
+    out
 }
 
 impl<'a> Programs<'a> {
@@ -3561,6 +3517,9 @@ impl<'a> Programs<'a> {
         if failing.is_empty() {
             return vec![];
         }
+        let unscanned = unscanned(files, resolver);
+        let scanned = files.len();
+        let files: Vec<&ScannedFile> = files.iter().chain(&unscanned).collect();
         // A program takes a name through its own `paths` first: also one
         // that the importer's own tsconfig resolved.
         let asked = |i: &&Import| by_name(i) && (failed(i) || matches!(i.target, Target::Local(_)));
@@ -3576,7 +3535,7 @@ impl<'a> Programs<'a> {
             groups[at].projects.push(p.clone());
         }
         // Few groups resolve any of the failed imports: only those are walked.
-        groups.par_iter_mut().for_each(|g| (g.targets, g.partly) = Self::targets(resolver, &g.projects[0], &specs));
+        groups.par_iter_mut().for_each(|g| (g.targets, g.partly) = Programs::targets(resolver, &g.projects[0], &specs));
         groups.retain(|g| g.targets.keys().any(|spec| failing.contains(spec)));
         let by_path: HashMap<&Path, &Arc<Project>> = all.iter().map(|p| (p.tsconfig.as_path(), p)).collect();
         for g in &mut groups {
@@ -3590,8 +3549,9 @@ impl<'a> Programs<'a> {
             }
         }
         let paths: Vec<&Path> = files.iter().map(|f| f.path.as_path()).collect();
+        let index = paths.iter().enumerate().map(|(i, p)| (*p, i)).collect();
         let extended = all.iter().flat_map(|p| p.extends()).map(|base| crate::workspaces::normalize(base)).collect();
-        let programs = Programs { files, index: paths.iter().enumerate().map(|(i, p)| (*p, i)).collect(), paths, extended, resolver };
+        let programs = Programs { files, index, paths: paths[..scanned].to_vec(), extended, resolver };
         let mut found: Vec<(usize, usize, &Target)> = groups.par_iter().flat_map_iter(|g| programs.walk(g)).collect();
         found.sort_by_key(|(i, j, _)| (*i, *j));
         found.dedup();
@@ -3674,9 +3634,12 @@ impl<'a> Programs<'a> {
             })[j]
         };
         let target = |imp: &'g Import| if by_name(imp) { group.targets.get(&*imp.specifier) } else { Some(&imp.target) };
-        let inside = held(self.files, |p| self.index.get(p).copied(), roots, target, |j, p| in_program(p, allow_js) && !referenced(j));
+        // The compiler itself reads no component, so what only a component
+        // imports is in no program of its own.
+        let reads = |from: &Path, to: &Path| is_component(to) || (in_program(to, allow_js) && !is_component(from));
+        let inside = held(&self.files, |p| self.index.get(p).copied(), roots, target, |from, j| reads(from, &self.files[j].path) && !referenced(j));
         let mut found = vec![];
-        for (i, f) in self.files.iter().enumerate().filter(|(i, _)| inside[*i]) {
+        for (i, f) in self.files[..self.paths.len()].iter().enumerate().filter(|(i, _)| inside[*i]) {
             for (j, imp) in f.imports.iter().enumerate().filter(|(_, imp)| failed(imp)) {
                 // An ES module takes a name in full (`resolve_in_full`).
                 let partly = || group.partly.contains(&*imp.specifier) && full_names_only(self.resolver, &f.path, &imp.specifier);

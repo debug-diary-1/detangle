@@ -1446,7 +1446,7 @@ fn tsconfig_paths_apply_to_files_its_entry_points_import() {
     };
     let deps = deps_of("src/app.ts");
     assert!(deps.contains(&"src/routes.ts"), "{deps:?}"); // "@/routes"
-    // A Vue component, which a tsconfig lists only when `include` names `.vue`.
+    // A Vue component that an entry file imports.
     assert_eq!(deps_of("src/App.vue"), ["src/routes.ts"]);
     // An import that resolves without the tsconfig keeps its target: the
     // installed package, also where `paths` has an entry for the name.
@@ -1454,12 +1454,29 @@ fn tsconfig_paths_apply_to_files_its_entry_points_import() {
     // Still reported: the alias of a tsconfig that doesn't list the file,
     // when one further up includes it; the alias in a file that another
     // tsconfig, without it, includes; in a JavaScript file, which a tsconfig
-    // without `allowJs` never compiles; an alias to a file that isn't there;
-    // and a name that only matches a file by adding `.json`, which TypeScript
-    // never adds.
+    // without `allowJs` never compiles; in a component and a file that no
+    // entry file leads to; an alias to a file that isn't there; and a name
+    // that only matches a file by adding `.json`, which TypeScript never adds.
     let s = |from: &str, to: &str| (from.to_string(), to.to_string());
-    let expected = [s("other/pkg/test.ts", "~/entry"), s("other/x.ts", "@/routes"), s("scripts/tool.mjs", "@/routes"), s("src/app.ts", "@/gone"), s("src/app.ts", "@/settings")];
+    let expected = [s("other/pkg/test.ts", "~/entry"), s("other/x.ts", "@/routes"), s("scripts/tool.mjs", "@/routes"), s("src/Unused.vue", "@/routes"), s("src/app.ts", "@/gone"), s("src/app.ts", "@/settings"), s("src/unused.ts", "@/routes")];
     assert_eq!(unresolvable(fixture), expected);
+}
+
+/// A tsconfig's `paths` are for the files its program holds: the ones it
+/// names and the ones those import, also by way of a file the scan leaves
+/// out. Any other file below it has nothing from it: a showcase that
+/// declares an npm package isn't given the source that `paths` has for the
+/// name, and an alias in a script or an unused file is reported.
+#[test]
+fn tsconfig_paths_stay_with_the_files_of_the_program() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tsconfig-outside-program");
+    for file in ["shared/used.ts", "shared/behind.ts"] {
+        assert_eq!(targets_of(&dir, file), resolved(&[("@lib/util", "src/util.ts")]), "{file}");
+    }
+    for file in ["shared/unused.ts", "bench/run.js"] {
+        assert_eq!(targets_of(&dir, file), resolved(&[("@lib/util", "unresolvable")]), "{file}");
+    }
+    assert_eq!(targets_of(&dir, "showcase/app/app.js"), resolved(&[("deck", "unresolvable")]));
 }
 
 fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
