@@ -568,8 +568,7 @@ struct Lists {
 fn absolute(dir: &Path, rel: &str) -> String {
     let mut parts: Vec<&str> = vec![];
     let dir = dir.to_string_lossy().replace('\\', "/");
-    let escaped = globset::escape(&dir);
-    for part in escaped.split('/').chain(rel.split(['/', '\\'])) {
+    for part in dir.split('/').chain(rel.split(['/', '\\'])) {
         match part {
             "." => {}
             ".." => {
@@ -581,14 +580,22 @@ fn absolute(dir: &Path, rel: &str) -> String {
     parts.join("/")
 }
 
+/// `absolute` for a pattern: what a glob reads in `dir` stands for itself.
+fn absolute_glob(dir: &Path, rel: &str) -> String {
+    absolute(Path::new(&globset::escape(&dir.to_string_lossy())), rel)
+}
+
 fn lists(path: &Path, config_dir: &Path, depth: usize, workspace: Workspace) -> Lists {
     let Some(json) = read(path) else { return Lists::default() };
     let dir = path.parent().unwrap_or(Path::new("."));
-    let place = |p: &str| match p.strip_prefix(CONFIG_DIR) {
-        Some(rest) => absolute(config_dir, rest.trim_start_matches(['/', '\\'])),
-        None => absolute(dir, p),
+    let own = |key: &str| {
+        let absolute = if key == "files" { absolute } else { absolute_glob };
+        let place = |p: &str| match p.strip_prefix(CONFIG_DIR) {
+            Some(rest) => absolute(config_dir, rest.trim_start_matches(['/', '\\'])),
+            None => absolute(dir, p),
+        };
+        json.get(key).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(place).collect::<Vec<_>>())
     };
-    let own = |key: &str| json.get(key).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(place).collect::<Vec<_>>());
     let co = json.get("compilerOptions");
     let flag = |key: &str| co.and_then(|c| c.get(key)).and_then(Value::as_bool);
     // `checkJs` implies `allowJs` unless that is set too.
@@ -621,7 +628,7 @@ impl Roots {
         let dir = tsconfig.parent().unwrap_or(Path::new("."));
         let l = lists(tsconfig, dir, 0, workspace);
         // TypeScript: with neither `files` nor `include`, everything under the tsconfig.
-        let include = l.include.or_else(|| l.files.is_none().then(|| vec![absolute(dir, "**/*")]));
+        let include = l.include.or_else(|| l.files.is_none().then(|| vec![absolute_glob(dir, "**/*")]));
         let literal = |p: &String| PathBuf::from(p.split('/').take_while(|c| !c.contains(['*', '?', '[', ']', '{', '}', '\\'])).collect::<Vec<_>>().join("/"));
         let mut under: Vec<PathBuf> = l.files.iter().chain(&include).flatten().map(literal).collect();
         // One directory per file: none below another.
@@ -636,7 +643,7 @@ impl Roots {
             }))
         };
         let as_written = under.iter().all(|dir| as_written(dir).is_some());
-        Roots { allow_js: l.allow_js.unwrap_or(false), files: l.files.unwrap_or_default().iter().map(|f| f.replace("\\[", "[").replace("\\]", "]")).collect(), include: set(include), exclude: set(l.exclude), under, as_written }
+        Roots { allow_js: l.allow_js.unwrap_or(false), files: l.files.unwrap_or_default(), include: set(include), exclude: set(l.exclude), under, as_written }
     }
 
     /// Whether `file` is one of the program's root files.
@@ -702,7 +709,7 @@ impl Extras {
                 let references = json.get("references").and_then(Value::as_array).into_iter().flatten();
                 out.references = references
                     .filter_map(|r| r.get("path")?.as_str())
-                    .map(|p| PathBuf::from(absolute(dir, p).replace("\\[", "[").replace("\\]", "]")))
+                    .map(|p| PathBuf::from(absolute(dir, p)))
                     .map(|p| if p.is_dir() { p.join("tsconfig.json") } else { p })
                     .collect();
             }
@@ -862,7 +869,7 @@ impl Project {
             // One spelling for each project, however it is reached
             // (`../b/../a` is `a`): projects that reference each other are
             // then each loaded once.
-            .map(|r| PathBuf::from(absolute(dir, r).replace("\\[", "[").replace("\\]", "]")))
+            .map(|r| PathBuf::from(absolute(dir, r)))
             .map(|p| if p.is_dir() { p.join("tsconfig.json") } else { p })
             .filter(|p| p.is_file())
             .collect();

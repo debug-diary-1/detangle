@@ -3847,3 +3847,51 @@ fn files_of_one_directory_resolve_an_import_each_for_itself() {
     std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!(found, [resolved(&[("list/x", "list"), ("sync", "unresolvable")]), resolved(&[("list/x", "unresolvable"), ("sync", "sync")])]);
 }
+
+/// A directory's name can hold what a glob reads as more than itself
+/// (`[id]`, `{a}`, on Unix `*`). The `files`, `include`, `exclude`
+/// and `references` of a tsconfig below one name the same files as
+/// anywhere else.
+#[test]
+fn a_tsconfig_below_a_directory_with_glob_characters_names_its_files() {
+    let mut names = vec!["[id]", "{a,b}", "x[1]{y}"];
+    if cfg!(unix) {
+        names.extend(["st*r", "[*]"]);
+    }
+    let import = "import \"virtual:x\";\n";
+    let declare = "declare module \"virtual:x\";\n";
+    for name in names {
+        let at = |path: &str| format!("{name}/{path}");
+        let files = [
+            // `files` alone names both.
+            (at("files/tsconfig.json"), r#"{ "files": ["main.ts", "../types/files.d.ts"] }"#),
+            (at("files/main.ts"), import),
+            (at("types/files.d.ts"), declare),
+            // `references` leads to the project that has them, with an alias.
+            (at("solution/tsconfig.json"), r#"{ "files": [], "references": [{ "path": "../config" }] }"#),
+            (at("config/tsconfig.json"), r#"{ "compilerOptions": { "paths": { "~/*": ["../solution/lib/*"] } }, "include": ["../solution/src"] }"#),
+            (at("solution/src/main.ts"), "import \"virtual:x\";\nimport \"~/util\";\n"),
+            (at("solution/src/env.d.ts"), declare),
+            (at("solution/lib/util.ts"), "export {};\n"),
+            // `include` and `exclude`.
+            (at("include/tsconfig.json"), r#"{ "include": ["src"], "exclude": ["src/gen"] }"#),
+            (at("include/src/main.ts"), import),
+            (at("include/src/gen/main.ts"), import),
+            (at("include/src/env.d.ts"), declare),
+        ];
+        let files: Vec<(&str, &str)> = files.iter().map(|(path, text)| (path.as_str(), *text)).collect();
+        let dir = affected_project("glob-names", &files);
+        let to = |file: &str, declared: &str| (file.to_string(), targets_of(&dir, &at(file)), vec![("virtual:x".to_string(), if declared == "unresolvable" { declared.to_string() } else { at(declared) })]);
+        let mut found = vec![
+            to("files/main.ts", "types/files.d.ts"),
+            to("include/src/main.ts", "include/src/env.d.ts"),
+            to("include/src/gen/main.ts", "unresolvable"),
+        ];
+        let (file, targets, mut want) = to("solution/src/main.ts", "solution/src/env.d.ts");
+        want.push(("~/util".to_string(), at("solution/lib/util.ts")));
+        found.push((file, targets, want));
+        std::fs::remove_dir_all(&dir).unwrap();
+        let wrong: Vec<_> = found.iter().filter(|(_, targets, want)| targets != want).collect();
+        assert!(wrong.is_empty(), "{name}: {wrong:#?}");
+    }
+}
