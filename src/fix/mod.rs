@@ -243,15 +243,29 @@ fn write(path: &Path, contents: Option<&str>) -> Result<()> {
             if let Some(dir) = path.parent() {
                 std::fs::create_dir_all(dir)?;
             }
-            let mut name = path.file_name().unwrap_or_default().to_os_string();
-            name.push(".detangle-tmp");
-            let tmp = path.with_file_name(name);
-            let replaced = std::fs::write(&tmp, c)
+            // A sibling of its own, made only if nothing has that name.
+            let (tmp, mut file) = (0u32..)
+                .find_map(|n| {
+                    let mut name = path.file_name().unwrap_or_default().to_os_string();
+                    name.push(format!(".{}-{n}.detangle-tmp", std::process::id()));
+                    let tmp = path.with_file_name(name);
+                    match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+                        Ok(f) => Some(Ok((tmp, f))),
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 1000 => None,
+                        Err(e) => Some(Err(e)),
+                    }
+                })
+                .expect("an unbounded range")
+                .with_context(|| format!("writing {}", path.display()))?;
+            let replaced = std::io::Write::write_all(&mut file, c.as_bytes())
                 .and_then(|_| match std::fs::metadata(path) {
                     Ok(m) => std::fs::set_permissions(&tmp, m.permissions()),
                     Err(_) => Ok(()),
                 })
-                .and_then(|_| std::fs::rename(&tmp, path));
+                .and_then(|_| {
+                    drop(file);
+                    std::fs::rename(&tmp, path)
+                });
             if replaced.is_err() {
                 let _ = std::fs::remove_file(&tmp);
             }
@@ -789,4 +803,25 @@ pub fn text(r: &Report) -> String {
         }
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_write_replaces_the_file_and_touches_no_other() {
+        let dir = std::env::temp_dir().join(format!("detangle-fix-write-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.ts");
+        // A file that happens to have the name a write would try first.
+        let taken = dir.join(format!("a.ts.{}-0.detangle-tmp", std::process::id()));
+        std::fs::write(&file, "old").unwrap();
+        std::fs::write(&taken, "mine").unwrap();
+        super::write(&file, Some("new")).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "new");
+        assert_eq!(std::fs::read_to_string(&taken).unwrap(), "mine");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "nothing left behind");
+        super::write(&file, None).unwrap();
+        assert!(!file.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
