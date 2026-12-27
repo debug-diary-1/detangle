@@ -1835,6 +1835,8 @@ fn make_resolver(root: &Path, opts: &Options) -> Result<Resolvers> {
         alias_fields: r.alias_fields.iter().map(|x| x.split('.').map(String::from).collect()).collect(),
         symlinks: !r.preserve_symlinks,
         yarn_pnp: r.yarn_pnp.unwrap_or_else(|| root.join(".pnp.cjs").is_file() || root.join(".pnp.js").is_file()),
+        // Where the Plug'n'Play manifest is looked for, whatever directory detangle runs in.
+        cwd: Some(root.to_path_buf()),
         // webpack's resolve.modules (e.g. `src` or an absolute directory).
         modules: with_extra(s(&["node_modules"]), &aliases.modules),
         ..ResolveOptions::default()

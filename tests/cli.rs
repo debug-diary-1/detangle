@@ -4093,6 +4093,12 @@ fn a_package_installed_outside_node_modules_is_installed() {
     for more in elsewhere {
         let dir = affected_project("installed-elsewhere", &[&files, more].concat());
         let found = targets_of(&dir, "src/a.ts");
+        // From another directory too: the manifest is the project's.
+        let modules = |cwd: &std::path::Path| {
+            let out = Command::new(env!("CARGO_BIN_EXE_detangle")).args(["graph", "-f", "json", "--externals"]).arg(&dir).current_dir(cwd).output().unwrap();
+            serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()["modules"].take()
+        };
+        assert_eq!(modules(&std::env::temp_dir()), modules(&dir), "{}", more[0].0);
         std::fs::remove_dir_all(&dir).unwrap();
         let want = [("typed/untyped", "src/shims.d.ts"), ("closed/untyped", "src/shims2.d.ts"), ("gone/untyped", "unresolvable"), ("unlisted/untyped", "unresolvable")];
         assert_eq!(found, resolved(&want), "{}", more[0].0);
