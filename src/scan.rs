@@ -3266,6 +3266,9 @@ struct Ambient {
     /// kind of file rather than a module, and is no evidence that the file an
     /// import names exists, so those are left out.
     patterns: Vec<(Arc<str>, usize, Declared)>,
+    /// The packages that any package.json of the project declares, once a
+    /// pattern is asked about one.
+    packages: OnceLock<HashSet<String>>,
 }
 
 /// What a file's imports resolve to through declarations, by position:
@@ -3277,6 +3280,8 @@ type Answers = Vec<(usize, Option<Target>)>;
 struct Declared {
     target: Target,
     by: PathBuf,
+    /// Declared by a pattern (`declare module "virtual:*"`).
+    pattern: bool,
 }
 
 impl Ambient {
@@ -3287,7 +3292,7 @@ impl Ambient {
         let mut a = Ambient::default();
         for f in files {
             for (name, _) in f.raw.iter().filter(|(_, flags)| flags.declares) {
-                a.add(name, Declared { target: Target::Local(f.path.clone()), by: f.path.clone() });
+                a.add(name, Declared { target: Target::Local(f.path.clone()), by: f.path.clone(), pattern: name.contains('*') });
             }
         }
         for f in files {
@@ -3333,7 +3338,7 @@ impl Ambient {
             None => pkg,
         };
         for name in &decls.names {
-            self.add(name, Declared { target: Target::Npm(pkg.clone()), by: by.to_path_buf() });
+            self.add(name, Declared { target: Target::Npm(pkg.clone()), by: by.to_path_buf(), pattern: name.contains('*') });
         }
         for r in &decls.references {
             self.add_package_file(resolver, by, path, r, seen);
@@ -3351,7 +3356,7 @@ impl Ambient {
         seen.push(path.to_path_buf());
         let decls = resolver.declarations_of(path);
         for name in &decls.names {
-            self.add(name, Declared { target: Target::Local(path.to_path_buf()), by: path.to_path_buf() });
+            self.add(name, Declared { target: Target::Local(path.to_path_buf()), by: path.to_path_buf(), pattern: name.contains('*') });
         }
         for r in &decls.references {
             match resolve(resolver, path, r, None) {
@@ -3374,14 +3379,12 @@ impl Ambient {
         exact.chain(patterns)
     }
 
-    /// Whether `spec` in `from` is of a package that a package.json above
-    /// the file declares, where a declaration doesn't answer for it: before
-    /// an install, when what it lacks is the install, and for a pattern
-    /// (`declare module "pkg/*.mjs"`), which says nothing about a misspelt
-    /// file of the package.
-    fn of_package(&self, resolver: &Resolvers, from: &Path, spec: &str) -> bool {
-        let pkg = package_name(spec);
-        resolver.workspaces.names(from, pkg) && (!self.exact.contains_key(spec) || resolver.installed_dir(from, pkg).is_none())
+    /// Whether a package.json of the project declares the package `spec` is
+    /// of: a pattern (`declare module "pkg/*.mjs"`) then doesn't answer for
+    /// it, as it says nothing about a misspelt file.
+    fn of_package(&self, resolver: &Resolvers, reached: &Reached, spec: &str) -> bool {
+        let packages = || reached.dirs().iter().filter(|dir| crate::tsconfig_fallback::is_under(dir, &resolver.root)).flat_map(|dir| resolver.workspaces.named_in(dir)).collect();
+        self.packages.get_or_init(packages).contains(package_name(spec))
     }
 
     /// What `spec` in `from`, a file of `programs`, resolves to: the first
@@ -3400,14 +3403,16 @@ impl Ambient {
                 return None;
             }
         }
-        if self.of_package(resolver, from, spec) {
+        // A package that a package.json above the file declares and that
+        // isn't installed: the install is what the import lacks.
+        if resolver.workspaces.names(from, package_name(spec)) && resolver.installed_dir(from, package_name(spec)).is_none() {
             return None;
         }
         let named = |d: &&Declared| d.by == from || programs.iter().any(|p| p.roots.contains(&d.by));
         let found = self.of(spec).find(named);
         let found = found.or_else(|| self.of(spec).find(|d| programs.iter().any(|p| reached.by(resolver, p, &d.by))));
         let found = found.or_else(|| programs.iter().find_map(|p| resolver.types_of(p, reached).declared.of(spec).next()));
-        found.map(|d| d.target.clone())
+        found.filter(|d| !(d.pattern && self.of_package(resolver, reached, spec))).map(|d| d.target.clone())
     }
 
     /// The imports of `f`, by position, that the declarations answer

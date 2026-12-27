@@ -2872,8 +2872,9 @@ fn typings_is_read_as_types() {
 /// A package that a package.json declares and that isn't installed is what
 /// an import of it is missing, also where the project has a `declare module`
 /// for it: it is reported until the install. A pattern for a package's files
-/// says nothing about a misspelt one, installed or not. A name nobody
-/// declares (a virtual module) is the declaration's.
+/// says nothing about a misspelt one, installed or not, and also where only
+/// another package of the project declares it. A name nobody declares (a
+/// virtual module) is the declaration's.
 #[test]
 fn a_declare_module_does_not_stand_for_a_declared_package() {
     let dir = affected_project(
@@ -2883,9 +2884,11 @@ fn a_declare_module_does_not_stand_for_a_declared_package() {
             ("tsconfig.json", "{}"),
             (
                 "types/shims.d.ts",
-                "declare module \"shimmed\";\ndeclare module \"uploads/*.mjs\";\ndeclare module \"virtual:x\";\ndeclare module \"loose/*\";\ndeclare module \"there/untyped\";\ndeclare module \"there/*.mjs\";\n",
+                "declare module \"shimmed\";\ndeclare module \"uploads/*.mjs\";\ndeclare module \"virtual:x\";\ndeclare module \"loose/*\";\ndeclare module \"there/untyped\";\ndeclare module \"there/*.mjs\";\ndeclare module \"sibling/*\";\n",
             ),
-            ("src/a.ts", "import \"shimmed\";\nimport \"uploads/Upload.mjs\";\nimport \"uploads/Nope.mjs\";\nimport \"virtual:x\";\nimport \"loose/b\";\nimport \"there/untyped\";\nimport \"there/Nope.mjs\";\n"),
+            ("lib/package.json", r#"{ "name": "lib", "devDependencies": { "sibling": "1.0.0" } }"#),
+            ("lib/c.ts", "export {};\n"),
+            ("src/a.ts", "import \"sibling/nope\";\nimport \"shimmed\";\nimport \"uploads/Upload.mjs\";\nimport \"uploads/Nope.mjs\";\nimport \"virtual:x\";\nimport \"loose/b\";\nimport \"there/untyped\";\nimport \"there/Nope.mjs\";\n"),
             ("app/package.json", r#"{ "name": "app" }"#),
             ("app/b.ts", "import \"shimmed\";\n"),
             ("node_modules/there/package.json", r#"{ "name": "there", "version": "1.0.0" }"#),
@@ -2893,7 +2896,7 @@ fn a_declare_module_does_not_stand_for_a_declared_package() {
     );
     let shims = "types/shims.d.ts";
     let targets = |shimmed: &str, upload: &str| {
-        let expected = [("shimmed", shimmed), ("uploads/Upload.mjs", upload), ("uploads/Nope.mjs", "unresolvable"), ("virtual:x", shims), ("there/Nope.mjs", "unresolvable")];
+        let expected = [("shimmed", shimmed), ("uploads/Upload.mjs", upload), ("uploads/Nope.mjs", "unresolvable"), ("virtual:x", shims), ("there/Nope.mjs", "unresolvable"), ("sibling/nope", "unresolvable")];
         let found = targets_of(&dir, "src/a.ts");
         for (spec, to) in expected {
             assert!(found.contains(&(spec.to_string(), to.to_string())), "{spec} {to}: {found:?}");

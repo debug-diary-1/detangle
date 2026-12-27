@@ -150,6 +150,11 @@ impl Workspaces {
         from.ancestors().skip(1).any(|dir| self.declared_in(dir).is_some_and(|declared| declared.contains_key(pkg)))
     }
 
+    /// The packages the package.json in `dir` declares.
+    pub fn named_in(&self, dir: &Path) -> Vec<String> {
+        self.declared_in(dir).map(|declared| declared.keys().cloned().collect()).unwrap_or_default()
+    }
+
     fn declared_in(&self, dir: &Path) -> Option<Arc<Declared>> {
         if let Some(declared) = self.declared.read().unwrap().get(dir) {
             return declared.clone();
