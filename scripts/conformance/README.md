@@ -72,7 +72,7 @@ lists every finding added or removed on installed copies under `$CONFORMANCE_DIR
 `lib.mjs` refuses them. They are measured once, at the end, by someone who did not do the work
 (`HELDOUT_CHECK=final-check-agent-only`), and then move to `heldout-used.txt` and a new list is frozen.
 
-All three lists frozen so far have been used and are in `heldout-used.txt`; `heldout.txt` is empty until the next
+All four lists frozen so far have been used and are in `heldout-used.txt`; `heldout.txt` is empty until the next
 one is frozen. False errors on fresh clones, each list measured once:
 
 | list | projects | imports | 0.4.0 | branch | planted breaks reported |
@@ -80,6 +80,18 @@ one is frozen. False errors on fresh clones, each list measured once:
 | first (branch at `8ad0ef1`) | 9 | 119,192 | 14,041 | 1,119 | 703 of 703 |
 | second (branch at `b08cf2f`) | 10 | 80,627 | 3,295 | 33 | 529 of 529 |
 | third (branch at `cbb0b90`) | 10 | 131,731 | 6,308 | 170 | 569 of 569 |
+| fourth (branch at `eb96e37`) | 10 | 111,891 | 7,876 | 359 | 631 of 631 |
+
+The first three rows were made by a checker that did not judge imports the compiler redirects to a referenced
+project's source, so they are too low. The third list run again with the current checker: 11,324 with 0.4.0 and
+4,715 with the branch as it was checked, 4,507 of the difference in remotion.
+
+The fourth: 13 of the 359 are `node10`. The other 346 are all in one project, and every answer comes from a
+`tsconfig.base.json` that other tsconfigs only extend; the files' own tsconfigs or Node do not resolve them (13 could
+not be judged). The check also found real misses that are not in the count: path aliases inside `.vue` files, and
+installed packages that name their types in `typings`. It found 56 broken or wrong imports that 0.4.0 reported and the
+branch did not, 51 imports of declared, uninstalled packages answered by a local `declare module`, and a scan more
+than 25% slower than 0.4.0 on 6 of the 10 projects.
 
 Of the 33, 22 are real: JavaScript importers of a workspace package behind a tsconfig custom condition (19)
 and a package importing itself by name (3). The second check also found two broken imports on an installed
