@@ -588,7 +588,7 @@ impl Session {
             let reached = Reached::new(&self.files);
             // The programs anywhere in the project are only asked about a
             // bare import that failed: without one, none is walked.
-            let failing = |f: &ScannedFile| f.imports.iter().any(|imp| imp.target == Target::Unresolved && is_bare(&imp.specifier));
+            let failing = |f: &ScannedFile| f.imports.iter().any(|imp| (imp.target == Target::Unresolved || imp.flags.ambient) && is_bare(&imp.specifier));
             let elsewhere = if self.files.par_iter().any(failing) { r.conditioning(&self.tsconfigs, &reached) } else { vec![] };
             // Read first: what a program holds follows from every file's imports.
             self.conditioned = self
@@ -602,7 +602,8 @@ impl Session {
                 .collect();
             for (i, answers) in &self.conditioned {
                 for (j, target) in answers {
-                    self.files[*i].imports[*j].target = target.clone();
+                    let imp = &mut self.files[*i].imports[*j];
+                    (imp.target, imp.flags.ambient) = (target.clone(), false);
                 }
             }
         }
@@ -3257,7 +3258,7 @@ fn conditioned(resolver: &Resolvers, reached: &Reached, elsewhere: &Holding, f: 
     let mut answers = vec![];
     let mut variants = None;
     for (j, imp) in f.imports.iter().enumerate() {
-        if imp.target != Target::Unresolved || !is_bare(&imp.specifier) {
+        if !(imp.target == Target::Unresolved || imp.flags.ambient) || !is_bare(&imp.specifier) {
             continue;
         }
         // Not the conditions of the file's own tsconfig again: with those it failed.
@@ -5173,5 +5174,42 @@ export const f = (x) => [module.require("./g"), process.getBuiltinModule("fs"), 
         t.write("src/b.ts", "export {};");
         s.update(&[t.path("src/b.ts")]).unwrap();
         assert_eq!((s.resolver.id, s.work.reresolved), (resolver, 1));
+    }
+
+    /// An import that a `declare module` answered last time takes the
+    /// conditions of a program that has come to hold its file, as a new
+    /// scan has it: the conditions come before the declarations.
+    #[test]
+    fn conditions_come_before_the_declaration_that_answered_last_time() {
+        let lib = r#"{ "name": "lib", "exports": { ".": { "source": "./src/index.ts", "default": "./dist/index.js" } } }"#;
+        let conditions = r#"{ "compilerOptions": { "allowJs": true, "customConditions": ["source"] }, "include": ["src/**/*.ts"] }"#;
+        for (name, program, entry, import) in [("above", "packages/app", "packages/app/src/main.ts", "import './page.js';"), ("elsewhere", "tools", "tools/src/main.ts", "import '../../packages/app/src/page.js';")] {
+            let t = Tmp::new(
+                &format!("conditions-ambient-{name}"),
+                &[
+                    ("package.json", r#"{ "workspaces": ["packages/*"] }"#),
+                    ("packages/lib/package.json", lib),
+                    ("packages/lib/src/index.ts", ""),
+                    ("packages/app/package.json", r#"{ "name": "app" }"#),
+                    ("packages/app/tsconfig.page.json", r#"{ "compilerOptions": { "allowJs": true }, "files": ["src/page.js", "types/lib.d.ts"] }"#),
+                    ("packages/app/types/lib.d.ts", "declare module 'lib' {}"),
+                    ("packages/app/src/page.js", "import 'lib';"),
+                    (&format!("{program}/tsconfig.json"), conditions),
+                    (entry, "export {};"),
+                ],
+            );
+            let mut s = t.session();
+            let of = |s: &Session| s.files().iter().find(|f| f.path.ends_with("page.js")).map(|f| (f.imports[0].target.clone(), f.imports[0].flags.ambient)).unwrap();
+            let (declared, source) = ((Target::Local(t.path("packages/app/types/lib.d.ts")), true), (Target::Local(t.path("packages/lib/src/index.ts")), false));
+            assert_eq!(of(&s), declared, "{name}");
+            // The program comes to hold page.js, which didn't change, and lets go of it.
+            for _ in 0..2 {
+                assert!(s.overlay(&t.path(entry), import));
+                assert_eq!(of(&s), source, "{name}");
+                assert_matches_disk_plus(&s, &t, &[(entry, import)]);
+                assert!(s.overlay(&t.path(entry), "export {};"));
+                assert_eq!(of(&s), declared, "{name}");
+            }
+        }
     }
 }
