@@ -2319,6 +2319,10 @@ fn fix_raw(dir: &std::path::Path, args: &[&str], env: &[(&str, &str)]) -> (serde
 /// A "test suite" that counts its runs in `count`, kills the `detangle`
 /// that started it on run `kill_on`, and fails while `fail_if` holds.
 #[cfg(unix)]
+// The check counts its runs and, on run `kill_on`, kills the detangle that
+// started it: found by name among its ancestors, which `ps` gives bare on
+// Linux and as a full path on macOS. Not found, the check fails rather than
+// look forever.
 fn fix_counting_check(dir: &std::path::Path, kill_on: u32, fail_if: &str) {
     std::fs::write(
         dir.join("check.sh"),
@@ -2326,7 +2330,11 @@ fn fix_counting_check(dir: &std::path::Path, kill_on: u32, fail_if: &str) {
             "n=$(cat count 2>/dev/null || echo 0); n=$((n+1)); echo $n > count\n\
              if [ $n -eq {kill_on} ]; then\n\
                p=$PPID\n\
-               while [ \"$(ps -o comm= -p $p)\" != detangle ]; do p=$(ps -o ppid= -p $p | tr -d ' '); done\n\
+               while :; do\n\
+                 case \"$(ps -o comm= -p $p)\" in detangle|*/detangle) break;; esac\n\
+                 p=$(ps -o ppid= -p $p | tr -d ' ')\n\
+                 [ \"${{p:-0}}\" -gt 1 ] || exit 3\n\
+               done\n\
                kill -9 $p; sleep 5\n\
              fi\n\
              if {fail_if}; then exit 1; fi\n"
