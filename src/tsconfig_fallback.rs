@@ -76,6 +76,23 @@ fn options(path: &Path, depth: usize) -> Found {
     found
 }
 
+/// A compiler option as the tsconfig sets it, else as the first base (last
+/// `extends` entry first) that sets it does.
+pub fn compiler_option(path: &Path, name: &str) -> Option<Value> {
+    fn go(path: &Path, name: &str, depth: usize) -> Option<Value> {
+        let json = read(path)?;
+        if let Some(v) = json.get("compilerOptions").and_then(|c| c.get(name)) {
+            return Some(v.clone());
+        }
+        if depth >= 8 {
+            return None;
+        }
+        let dir = path.parent().unwrap_or(Path::new("."));
+        extends_of(&json).into_iter().rev().filter_map(|s| resolve_extends(dir, s)).filter(|p| p.is_file()).find_map(|b| go(&b, name, depth + 1))
+    }
+    go(path, name, 0)
+}
+
 /// `compilerOptions.customConditions` of the tsconfig, else of the first base
 /// (last `extends` entry first) that sets it: TypeScript replaces rather than
 /// merges them.

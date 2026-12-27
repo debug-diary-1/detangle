@@ -466,7 +466,7 @@ impl Rewriter<'_, '_> {
 
         let mut splits: Vec<(Split, &str, Span)> = vec![];
         for d in model.imports.iter().filter(|d| specifiers.contains(d.specifier.as_str())) {
-            let split = self.split_import(d, barrel, &package, is_typescript(&path))?;
+            let split = self.split_import(d, barrel, &package, is_typescript(&path) && !super::type_only::keeps_imports(&path))?;
             if untouchable(d.span) {
                 return None;
             }
@@ -613,7 +613,9 @@ impl Rewriter<'_, '_> {
         (text != source).then_some((text, targets))
     }
 
-    fn split_import(&mut self, d: &ImportDecl, barrel: usize, package: &Path, typescript: bool) -> Option<Split> {
+    /// `erases`: a name the file only uses as a type costs no runtime
+    /// dependency (TypeScript, and a tsconfig that drops such imports).
+    fn split_import(&mut self, d: &ImportDecl, barrel: usize, package: &Path, erases: bool) -> Option<Split> {
         if d.bare || d.names.is_empty() {
             // `import './index'` is there for what loading it does.
             return None;
@@ -623,7 +625,7 @@ impl Rewriter<'_, '_> {
             if n.imported == Imported::Namespace {
                 return None;
             }
-            let as_type = d.type_only || n.inline_type || (typescript && used_as_type_only(n));
+            let as_type = d.type_only || n.inline_type || (erases && used_as_type_only(n));
             let (target, imported) = match self.bypass(barrel, &n.imported, package) {
                 Some((target, imported)) => (Some(target), imported),
                 // A type may stay behind: it costs no runtime dependency.

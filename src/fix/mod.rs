@@ -128,6 +128,8 @@ struct State {
     groups: Vec<BTreeSet<String>>,
     /// Imports that resolve to nothing: a rewrite must not add one.
     unresolved: BTreeSet<String>,
+    /// The project's own modules.
+    local: BTreeSet<String>,
 }
 
 impl State {
@@ -152,18 +154,28 @@ impl State {
             },
             groups: g.cycles.iter().map(|c| c.iter().map(|&m| g.modules[m].id.clone()).collect()).collect(),
             unresolved: g.modules.iter().filter(|m| m.kind == crate::graph::ModuleKind::Unresolved).map(|m| m.id.clone()).collect(),
+            local: g.modules.iter().filter(|m| m.kind == crate::graph::ModuleKind::Local).map(|m| m.id.clone()).collect(),
             keys,
         }
     }
 
     /// Nothing got worse and something got better. A violation that only
     /// changed files with the code it is in (the same rule about the same
-    /// target, among the files the change wrote) isn't a new one.
+    /// target, among the files the change wrote) isn't a new one. Between
+    /// two modules of the project it has to be gone from where it was, so
+    /// their number can't grow; an import of a package may stay there too
+    /// (moved code brings the imports it needs).
     fn improves_on(&self, before: &State, written: &BTreeSet<String>) -> bool {
-        let carried = |k: &(String, String, String)| {
-            written.contains(&k.1) && before.keys.iter().any(|b| b.0 == k.0 && b.2 == k.2 && written.contains(&b.1))
-        };
-        self.keys.difference(&before.keys).all(carried)
+        let mut gone: Vec<&(String, String, String)> = before.keys.difference(&self.keys).filter(|b| written.contains(&b.1)).collect();
+        let carried = self.keys.difference(&before.keys).all(|k| {
+            written.contains(&k.1)
+                && if self.local.contains(&k.2) {
+                    gone.iter().position(|b| b.0 == k.0 && b.2 == k.2).map(|i| gone.swap_remove(i)).is_some()
+                } else {
+                    before.keys.iter().any(|b| b.0 == k.0 && b.2 == k.2 && written.contains(&b.1))
+                }
+        });
+        carried
             && self.unresolved.is_subset(&before.unresolved)
             && self.metrics.circular_edges <= before.metrics.circular_edges
             && (self.metrics.circular_edges < before.metrics.circular_edges || self.keys.len() < before.keys.len())
@@ -192,8 +204,16 @@ struct Applied {
 struct Fixer {
     project: Project,
     root: PathBuf,
-    /// Every file touched, as it was before `fix` ran.
+    /// Every file a kept change touched, as it was before `fix` ran.
     original: HashMap<PathBuf, Option<String>>,
+    /// Every file `fix` wrote at all, as it was before: what to put back
+    /// when the run can't go on.
+    attempted: HashMap<PathBuf, Option<String>>,
+    dry_run: bool,
+    /// Continuing an interrupted run: what its checks passed with has to
+    /// pass once more before this run ends, in case something they read
+    /// changed in between.
+    unconfirmed: bool,
     applied: Vec<Applied>,
     rejected: HashSet<String>,
     changes: Vec<Change>,
@@ -271,7 +291,7 @@ impl Fixer {
 
     /// Whether planning should stop for the checks to run on what there is.
     fn checkpoint_due(&self) -> bool {
-        self.journal.is_some() && self.applied.len() > self.good && self.since_check.elapsed() >= self.checkpoint
+        !self.dry_run && self.applied.len() > self.good && self.since_check.elapsed() >= self.checkpoint
     }
 
     fn set_good(&mut self, n: usize) -> Result<()> {
@@ -313,6 +333,9 @@ impl Fixer {
                 }
                 let previous: Vec<(PathBuf, Option<String>)> =
                     c.writes.iter().map(|(p, _)| (p.clone(), std::fs::read_to_string(p).ok())).collect();
+                for (p, old) in &previous {
+                    self.attempted.entry(p.clone()).or_insert_with(|| old.clone());
+                }
                 if self.journal.is_some() {
                     let files: Vec<(String, Option<&str>)> = c.writes.iter().map(|(p, s)| (self.rel(p), s.as_deref())).collect();
                     let root = self.root.clone();
@@ -392,7 +415,7 @@ impl Fixer {
         loop {
             if self.bad.is_none() {
                 let exhausted = self.plan()?;
-                if self.applied.len() == self.good {
+                if self.applied.len() == self.good && !(exhausted && self.unconfirmed && self.good > 0) {
                     if exhausted {
                         return Ok(());
                     }
@@ -400,6 +423,11 @@ impl Fixer {
                 }
                 let failed = self.failing(checks)?;
                 self.since_check = std::time::Instant::now();
+                let resumed_unchecked = std::mem::take(&mut self.unconfirmed);
+                if failed.is_some() && resumed_unchecked && self.good > 0 {
+                    // What passed before the interruption no longer does.
+                    self.set_good(0)?;
+                }
                 match failed {
                     None => {
                         self.set_good(self.applied.len())?;
@@ -419,6 +447,7 @@ impl Fixer {
             }
             // Find the longest prefix of the unverified changes that passes:
             // the first `good` pass, the first `bad` don't.
+            self.unconfirmed = false;
             let base = self.good;
             let rest = self.rewind(base)?;
             while let Some((bad, _, _)) = &self.bad
@@ -451,6 +480,18 @@ impl Fixer {
         }
     }
 
+    /// Puts every file `fix` wrote back as it was; the journal goes only
+    /// when that worked.
+    fn restore(&mut self) -> Result<()> {
+        self.applied.clear();
+        let originals: Vec<(PathBuf, Option<String>)> = self.attempted.iter().map(|(p, c)| (p.clone(), c.clone())).collect();
+        self.put(&originals)?;
+        if let Some(j) = self.journal.take() {
+            j.finish();
+        }
+        Ok(())
+    }
+
     fn diff(&self) -> String {
         let mut out = String::new();
         let mut paths: Vec<&PathBuf> = self.original.keys().collect();
@@ -478,8 +519,13 @@ impl Fixer {
 fn resume(fixer: &mut Fixer, l: journal::Loaded, header: &journal::Header, at: &Path, restart: bool) -> Result<Option<State>> {
     let root = fixer.root.clone();
     let again = "run `detangle fix --restart` to put the files back as they were and start over";
+    let restart = restart || l.header.as_ref().is_some_and(|h| h.dry_run);
     if !restart && l.header.as_ref() != Some(header) {
         bail!("an interrupted `detangle fix` ran with other rewrites or check commands; run it the same way to continue, or {again}");
+    }
+    let paths = l.originals.iter().map(|(p, _)| p).chain(l.applied.iter().flat_map(|r| r.writes.iter().map(|(p, _)| p)));
+    if let Some(p) = paths.into_iter().find(|p| !journal::inside(p)) {
+        bail!("{} names a file outside the project ({p}); delete it and run `detangle fix` again", at.display());
     }
     for (p, _) in &l.originals {
         let now = journal::hash(std::fs::read_to_string(root.join(p)).ok().as_deref());
@@ -496,7 +542,9 @@ fn resume(fixer: &mut Fixer, l: journal::Loaded, header: &journal::Header, at: &
     if restart {
         return Ok(None);
     }
+    fixer.attempted = originals.iter().cloned().collect();
     fixer.original = originals.into_iter().collect();
+    fixer.unconfirmed = true;
     let before = State::of(&fixer.analyze()?);
     for r in l.applied {
         let kind = static_kind(&r.kind).with_context(|| format!("the interrupted run used a rewrite this version doesn't have ({}); {again}", r.kind))?;
@@ -536,6 +584,9 @@ pub fn run(opts: &Options) -> Result<Report> {
         rejected: HashSet::new(),
         changes: vec![],
         only: opts.only.clone(),
+        attempted: HashMap::new(),
+        dry_run: opts.dry_run,
+        unconfirmed: false,
         journal: None,
         good: 0,
         bad: None,
@@ -544,7 +595,8 @@ pub fn run(opts: &Options) -> Result<Report> {
     };
     let at = journal::location(&root);
     let mut left = journal::load(&at)?;
-    if opts.dry_run && left.is_some() && !opts.restart {
+    let interrupted_dry_run = left.as_ref().is_some_and(|l| l.header.as_ref().is_some_and(|h| h.dry_run));
+    if opts.dry_run && left.is_some() && !opts.restart && !interrupted_dry_run {
         bail!("a `detangle fix` on this project was interrupted; run `detangle fix` to continue it, or `detangle fix --restart` to put the files back and start over");
     }
     let mut checks: Vec<Check> = vec![];
@@ -552,8 +604,8 @@ pub fn run(opts: &Options) -> Result<Report> {
         checks.extend(verify::resolve("typecheck", &opts.typecheck, &root)?);
         checks.extend(verify::resolve("test", &opts.test, &root)?);
     }
-    let header = journal::Header { version: 1, only: opts.only.clone(), checks: checks.iter().map(|c| c.command.clone()).collect() };
-    if opts.restart
+    let header = journal::Header { version: 1, dry_run: opts.dry_run, only: opts.only.clone(), checks: checks.iter().map(|c| c.command.clone()).collect() };
+    if (opts.restart || interrupted_dry_run)
         && let Some(l) = left.take()
     {
         resume(&mut fixer, l, &header, &at, true)?;
@@ -594,21 +646,22 @@ fn finish(
     baselined: bool,
 ) -> Result<Report> {
     let root = fixer.root.clone();
-    if !opts.dry_run {
-        fixer.journal = Some(journal::Journal::open(&at, &header, resumed.as_ref())?);
-    }
-    if fixer.bad.is_none() {
-        fixer.plan()?;
-    }
+    fixer.journal = Some(journal::Journal::open(&at, &header, resumed.as_ref())?);
     if opts.dry_run {
-        let diff = fixer.diff();
+        // A dry run writes each proposal to judge it and puts the files
+        // back; the journal is there for a run that doesn't get that far.
+        let planned = fixer.plan().and_then(|_| Ok((fixer.diff(), State::of(&fixer.analyze()?))));
         let kept: Vec<Candidate> = fixer.applied.iter().map(|a| a.candidate.clone()).collect();
-        let after = State::of(&fixer.analyze()?);
-        fixer.rewind(0)?;
+        let restored = fixer.restore();
+        let (diff, after) = planned?;
+        restored?;
         for c in &kept {
             fixer.record(c, "proposed", None);
         }
         return Ok(report(&root, true, &before, &after, checks, fixer.changes, diff));
+    }
+    if fixer.bad.is_none() {
+        fixer.plan()?;
     }
     if !fixer.applied.is_empty() {
         if !baselined {
@@ -635,14 +688,9 @@ fn finish(
             fixer.replay(planned)?;
         }
         if let Err(e) = fixer.verify(&mut checks) {
-            // Leave the tree as it was rather than half-verified.
-            let originals: Vec<(PathBuf, Option<String>)> = fixer.original.iter().map(|(p, c)| (p.clone(), c.clone())).collect();
-            if fixer.rewind(0).is_ok()
-                && fixer.put(&originals).is_ok()
-                && let Some(j) = fixer.journal.take()
-            {
-                j.finish();
-            }
+            // Leave the tree as it was rather than half-verified. If that
+            // can't be done either, the journal stays for `--restart`.
+            let _ = fixer.restore();
             return Err(e);
         }
     }
@@ -710,7 +758,11 @@ pub fn text(r: &Report) -> String {
     } else {
         let _ = writeln!(s, "{kept} change(s) kept, {rejected} rejected");
         for c in &r.checks {
-            let _ = writeln!(s, "  {}: `{}` passed ({} run(s))", c.name, c.command, c.runs);
+            if c.runs == 0 {
+                let _ = writeln!(s, "  {}: `{}` didn't run (nothing to check)", c.name, c.command);
+            } else {
+                let _ = writeln!(s, "  {}: `{}` passed ({} run(s))", c.name, c.command, c.runs);
+            }
         }
         if r.checks.is_empty() && kept > 0 {
             let _ = writeln!(s, "  no type-check or test command ran: only the dependency rules vouch for these changes");

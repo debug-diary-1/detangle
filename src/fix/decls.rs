@@ -98,6 +98,9 @@ pub struct ReExport {
 pub struct Decls {
     pub source: String,
     pub typescript: bool,
+    /// TypeScript whose compiler drops an import only used for types (see
+    /// `type_only::keeps_unused_imports`): such a use is no runtime dependency.
+    pub erases: bool,
     pub model: FileModel,
     pub items: Vec<Item>,
     /// Name → the statements that declare it (several for overloads and
@@ -379,6 +382,7 @@ impl Decls {
         let mut out = Decls {
             source: source.to_string(),
             typescript: is_typescript(path),
+            erases: is_typescript(path) && !super::type_only::keeps_imports(path),
             model: FileModel::parse(path, source),
             ..Default::default()
         };

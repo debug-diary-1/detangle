@@ -122,7 +122,11 @@ pub fn detect_typecheck(root: &Path) -> Option<String> {
 pub fn detect_test(root: &Path) -> Option<String> {
     let s = scripts(root);
     let test = s.get("test")?.as_str()?;
-    (!test.contains("no test specified")).then(|| format!("{} test", package_manager(root)))
+    // `bun test` is bun's own runner, not the script.
+    (!test.contains("no test specified")).then(|| match package_manager(root) {
+        "bun" => "bun run test".to_string(),
+        pm => format!("{pm} test"),
+    })
 }
 
 pub fn resolve(name: &'static str, wanted: &Wanted, root: &Path) -> Result<Option<Check>> {

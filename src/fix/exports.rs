@@ -172,7 +172,10 @@ fn inert_declaration(d: &Declaration) -> bool {
     match d {
         Declaration::FunctionDeclaration(_) => true,
         Declaration::ClassDeclaration(c) => inert_class(c),
-        Declaration::VariableDeclaration(v) => v.declarations.iter().all(|d| d.init.as_ref().is_none_or(inert)),
+        // Destructuring can run a default or a getter.
+        Declaration::VariableDeclaration(v) => {
+            v.declarations.iter().all(|d| d.id.get_binding_identifier().is_some() && d.init.as_ref().is_none_or(inert))
+        }
         Declaration::TSEnumDeclaration(e) => e.body.members.iter().all(|m| m.initializer.as_ref().is_none_or(inert)),
         _ => false,
     }
@@ -313,7 +316,10 @@ impl ModuleExports {
                 }
                 Statement::ExportDefaultDeclaration(d) => {
                     let from = match &d.declaration {
-                        ExportDefaultDeclarationKind::Identifier(id) => imports.get(id.name.as_str()),
+                        // `export default value` exports what `value` held as
+                        // the module loaded, not the binding: only a type
+                        // is the same thing imported directly.
+                        ExportDefaultDeclarationKind::Identifier(id) => imports.get(id.name.as_str()).filter(|(_, _, ty)| *ty),
                         _ => None,
                     };
                     match from {
@@ -544,16 +550,20 @@ mod tests {
         assert_eq!(src("c"), from("./x", Imported::Named("a".into())));
         assert_eq!(src("d"), from("./x", Imported::Default));
         assert_eq!(src("ns"), from("./n", Imported::Namespace));
-        assert_eq!(src("default"), from("./x", Imported::Default));
+        // `export default d` is what `d` held as the module loaded: its own export.
+        assert_eq!(src("default"), Source::Local);
         assert_eq!(m.reexports.len(), 2);
     }
 
     #[test]
     fn tells_local_declarations_and_purity() {
-        let m = exports("export const { a, b: [c] } = o;\nexport function f() {}\nexport interface I {}\nexport class I {}\nexport type T = 1;");
+        let d = exports("export const { a, b: [c] } = o;");
+        assert!(!d.pure, "destructuring can run a default or a getter");
+        assert_eq!((&d.named["a"].source, &d.named["c"].source), (&Source::Local, &Source::Local));
+        let m = exports("export const a = 1, c = [2];\nexport function f() {}\nexport interface I {}\nexport class I {}\nexport type T = 1;");
         assert!(m.pure, "declarations that run nothing");
         assert!(exports("import * as a from './a';\nexport const all = [a, { a, n: -1, s: `x` }];\nexport default class extends Base { static n = 1; m() { go(); } }\nenum E { A = 1 }").pure);
-        for code in ["export const x = make();", "export const x = [...xs];", "export class C { static x = make(); }", "@dec class C {}", "export class C extends mixin(B) {}", "export let x = a.b;", "x = 1;", "if (a) b();", "export default make();"] {
+        for code in ["export const x = make();", "export const x = [...xs];", "export class C { static x = make(); }", "@dec class C {}", "export class C extends mixin(B) {}", "export let x = a.b;", "x = 1;", "if (a) b();", "export default make();", "export const { x = make() } = {};"] {
             assert!(!exports(code).pure, "{code}");
         }
         for n in ["a", "c", "f", "I", "T"] {

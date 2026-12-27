@@ -19,6 +19,9 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Header {
     pub version: u32,
+    /// A dry run journals only to put the files back if it is interrupted.
+    #[serde(default)]
+    pub dry_run: bool,
     pub only: Vec<String>,
     /// The check commands, in order.
     pub checks: Vec<String>,
@@ -91,14 +94,33 @@ pub struct Journal {
 }
 
 /// Where the journal of the project at `root` lives: with the parse cache
-/// when the project has a `node_modules`, else in the temp directory.
+/// when the project has a `node_modules`, else in the user's cache
+/// directory, else in the project. Never somewhere another user can write:
+/// the journal says which files to write on the next run.
 pub fn location(root: &Path) -> PathBuf {
     if root.join("node_modules").is_dir() {
         return root.join("node_modules/.cache/detangle/fix-progress.jsonl");
     }
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    root.hash(&mut h);
-    std::env::temp_dir().join(format!("detangle-fix-{:016x}.jsonl", h.finish()))
+    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from).filter(|p| p.is_absolute());
+    let cache = if cfg!(windows) {
+        var("LOCALAPPDATA")
+    } else {
+        var("XDG_CACHE_HOME").or_else(|| var("HOME").map(|h| h.join(".cache")))
+    };
+    match cache {
+        Some(dir) => {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            root.hash(&mut h);
+            dir.join("detangle").join(format!("fix-progress-{:016x}.jsonl", h.finish()))
+        }
+        None => root.join(".detangle-fix-progress.jsonl"),
+    }
+}
+
+/// A journalled path stays inside the project.
+pub fn inside(path: &str) -> bool {
+    use std::path::Component;
+    !path.is_empty() && Path::new(path).components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
 }
 
 pub fn load(path: &Path) -> Result<Option<Loaded>> {
@@ -109,9 +131,12 @@ pub fn load(path: &Path) -> Result<Option<Loaded>> {
     };
     let mut l = Loaded::default();
     for line in text.lines() {
-        // A run killed mid-write leaves a torn last line: what it described
+        if line.trim().is_empty() {
+            continue;
+        }
+        // A run killed mid-write leaves a torn line: what it described
         // hadn't happened yet.
-        let Ok(e) = serde_json::from_str::<Event>(line) else { break };
+        let Ok(e) = serde_json::from_str::<Event>(line) else { continue };
         match e {
             Event::Header(h) => l.header = Some(h),
             Event::Original { path, contents } => {
@@ -149,18 +174,23 @@ impl Journal {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .truncate(false)
-            .open(path)
-            .with_context(|| format!("opening {}", path.display()))?;
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true).truncate(false);
+        // It holds source: for the owner only.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(path).with_context(|| format!("opening {}", path.display()))?;
         let mut j = Journal { path: path.to_path_buf(), file, recorded: HashSet::new() };
         match resumed {
             Some(l) => {
                 j.recorded = l.originals.iter().map(|(p, _)| p.clone()).collect();
                 // Ends a torn last line, if there is one.
-                j.file.write_all(b"\n")?;
+                if std::fs::read(path).is_ok_and(|b| b.last().is_some_and(|c| *c != b'\n')) {
+                    j.file.write_all(b"\n")?;
+                }
             }
             None => j.append(&Event::Header(header.clone()))?,
         }

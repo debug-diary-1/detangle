@@ -26,7 +26,7 @@ detangle graph --collapse '^packages/[^/]+/' -f mermaid             # one node p
 detangle graph --from 'src/main\.ts$' --max-depth 2                 # what the entry imports, 2 steps deep
 detangle graph -f d2 > deps.d2; detangle graph -f csv > matrix.csv    # D2 diagram, adjacency matrix
 detangle fix                    # rewrite imports to remove cycles; kept only if type-check and tests pass
-detangle fix --dry-run --diff   # show what it would change, write nothing
+detangle fix --dry-run --diff   # show what it would change and leave the files as they were
 detangle init                   # write a starter detangle.toml
 ```
 
@@ -385,7 +385,7 @@ Problems with the project itself (a config that doesn't load, an add-on that can
 
 ```sh
 detangle fix                                        # the project's type-check and `test` script judge every change
-detangle fix --dry-run --diff                       # what would change; nothing is written, no check runs
+detangle fix --dry-run --diff                       # what would change; the files end as they were, no check runs
 detangle fix --typecheck 'pnpm check' --test 'pnpm vitest run'   # name the commands yourself
 detangle fix --only type-only                       # one kind of rewrite
 detangle fix -f json                                # the report as JSON
@@ -403,11 +403,11 @@ The rewrites, from the safest on:
 
 What the rewrites leave alone:
 
-- Anything but import and export statements. The diff contains changed import and export lines and nothing else.
+- `type-only` and `direct-import` change import and export statements and nothing else. `move` also takes declarations out of a file and can create a file for them; their text is unchanged. Read the whole diff.
 - Side-effect imports (`import './x'`), namespace imports, `require` and `import()`.
 - A name the file uses as a value, and an unused name (it may be a JSX factory, or there for the module's side effects). A statement with some names used as types and some as values stays as it is: splitting it wouldn't remove the dependency.
 - A type annotation inside a class that uses decorators. With `emitDecoratorMetadata` the compiler emits it as a value, and dependency injection reads it.
-- Projects whose tsconfig keeps unused imports (`importsNotUsedAsValues`, `preserveValueImports`): there the import still loads the module.
+- Projects whose tsconfig keeps unused imports (`verbatimModuleSyntax`, `importsNotUsedAsValues`, `preserveValueImports`, set in the nearest `tsconfig.json` or one it extends): there the import still loads the module, so no rewrite turns it into a type import.
 - `.vue` and `.svelte` files, declaration files, and files that don't parse.
 - `direct-import` never reaches into another package: the importing file, the index file and the defining module share their nearest `package.json`. What the index file itself takes from another package (`export * from '@scope/utils'`) is imported the same way, by that name. It only passes over a module that loads without doing anything: imports, re-exports, types, functions, classes and variables set to plain values, with no call, no assignment and no side-effect import. It skips an import with a comment inside it or a suppression (`@ts-ignore`, `eslint-disable`, …) on it.
 - `move` only moves what loads without doing anything: functions, types, interfaces, enums, classes without decorators or static blocks, and variables set to plain values. It leaves a name that is exported under another name or as the default, anything assigned or used at load time by the code left behind, and files with decorators, dynamic relative imports or a namespace import of the module.
@@ -435,7 +435,7 @@ The JSON report:
 | Field | Contents |
 | --- | --- |
 | `root` | The project root |
-| `dry_run` | Whether nothing was written |
+| `dry_run` | Whether this was a dry run (the files end as they were) |
 | `before`, `after` | `cycle_groups` (groups of modules that all reach each other), `modules_in_cycles`, `circular_edges` (imports that are part of a cycle) and `violations` (other rule violations between two local modules) |
 | `cycle_groups_removed` | Groups of `before` none of whose modules is in a cycle any more |
 | `checks` | Per check: `name` (`typecheck` or `test`), `command`, `runs` and `baseline_ms` (its time on the untouched code) |
@@ -444,7 +444,7 @@ The JSON report:
 
 An index file in a cycle is taken out of it in one step, all its importers at once, when that leaves fewer imports in cycles; otherwise each importer is tried on its own. When the modules behind the index file import each other for real, going direct would only trade one import through the index file for several between them, and nothing is changed.
 
-**Interrupted runs.** `fix` records its progress as it goes (in `node_modules/.cache/detangle/fix-progress.jsonl`, or the temp directory when the project has no `node_modules`). If it is killed or times out, the tree may hold changes the checks have not passed yet; run `detangle fix` again with the same options and it continues: it puts the files back in a known state, does not repeat the checks on the untouched tree or on changes that already passed, and picks up a search for a failing change where it stopped. While it plans for more than ten minutes with unchecked changes it runs the checks on what it has, so a long run always has checked work to return to. It refuses to continue over a file edited since the interruption. `--restart` puts every file back and starts from nothing.
+**Interrupted runs.** `fix` records its progress as it goes (in `node_modules/.cache/detangle/fix-progress.jsonl`, or your cache directory when the project has no `node_modules`). If it is killed or times out, the tree may hold changes the checks have not passed yet; run `detangle fix` again with the same options and it continues: it puts the files back in a known state, does not repeat the checks on the untouched tree, runs them once more on what had passed before it adds to it or ends, and picks up a search for a failing change where it stopped. While it plans for more than ten minutes with unchecked changes it runs the checks on what it has, so a long run always has checked work to return to. It refuses to continue over a file edited since the interruption. `--restart` puts every file back and starts from nothing.
 
 `fix` exits 0 when it ran, whether or not cycles remain; run `detangle check` afterwards for the verdict. Run it on a clean working tree: it edits files in place, also during `--dry-run` (which puts them back), and `git diff` is the review.
 

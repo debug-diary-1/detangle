@@ -462,7 +462,7 @@ impl<'a> World<'a> {
                     ModuleKind::Unresolved => false,
                 })
             });
-            library && !d.items[..i].iter().any(|x| x.kind == Kind::Other)
+            library && !d.items[..i].iter().any(|x| x.kind == Kind::Other || !x.inert || !x.calls.is_empty())
         })
     }
 
@@ -482,7 +482,7 @@ impl<'a> World<'a> {
                 from_b.extend(decl.names.iter().filter(|n| !n.inline_type).map(|n| n.local.as_str()));
             }
         }
-        let value = |u: &Use| u.value || !d.typescript;
+        let value = |u: &Use| u.value || !d.erases;
         let mut set: BTreeSet<usize> =
             (0..d.items.len()).filter(|&i| d.items[i].uses.iter().any(|(n, u)| from_b.contains(n.as_str()) && value(u))).collect();
         if set.is_empty() {
@@ -617,7 +617,7 @@ impl<'a> World<'a> {
                             }
                         } else if let Some(&(di, ni)) = d.bindings.get(used) {
                             let decl = &d.model.imports[di];
-                            let value = (u.value || !d.typescript) && !decl.type_only && !decl.names[ni].inline_type;
+                            let value = (u.value || !d.erases) && !decl.type_only && !decl.names[ni].inline_type;
                             if let Some(&t) = resolved.get(&decl.specifier)
                                 && value
                                 && self.same_cycle(m, t)
@@ -756,7 +756,7 @@ impl<'a> World<'a> {
                 for (n, u) in &d.items[i].uses {
                     let Some(&(di, ni)) = d.bindings.get(n) else { continue };
                     let decl = &d.model.imports[di];
-                    if !((u.value || !d.typescript) && !decl.type_only && !decl.names[ni].inline_type) || (eager_only && !u.eager) {
+                    if !((u.value || !d.erases) && !decl.type_only && !decl.names[ni].inline_type) || (eager_only && !u.eager) {
                         continue;
                     }
                     if let (Some(&t), Imported::Named(name)) = (resolved.get(&decl.specifier), &decl.names[ni].imported)
@@ -854,7 +854,7 @@ impl<'a> World<'a> {
             }
             for n in &decl.names {
                 let u = uses.get(&n.local).copied().unwrap_or_default();
-                let type_use = n.inline_type || (d.typescript && u.ty && !u.value);
+                let type_use = n.inline_type || (d.erases && u.ty && !u.value);
                 if type_use {
                     continue;
                 }
@@ -1022,7 +1022,7 @@ impl<'a> World<'a> {
                 let decl = &d.model.imports[di];
                 let name = &decl.names[ni];
                 let to = resolved.get(&decl.specifier).copied();
-                let type_only = decl.type_only || name.inline_type || (d.typescript && !u.value);
+                let type_only = decl.type_only || name.inline_type || (d.erases && !u.value);
                 let mut spec = rebase(&decl.specifier, &src_dir, &dst_dir);
                 if let (Some(t), Imported::Named(i)) = (to, &name.imported)
                     && let Some(tp) = moved.get(&(t, i.clone()))
@@ -1102,7 +1102,7 @@ impl<'a> World<'a> {
                             let have = &x.model.imports[di];
                             let same = have.names[ni].imported == n.imported
                                 && (have.specifier == n.spec
-                                    || resolved.get(&d.model.imports[d.bindings[&n.local].0].specifier).is_some_and(|t| xr.get(&have.specifier) == Some(t)));
+                                    || d.bindings.get(&n.local).and_then(|b| resolved.get(&d.model.imports[b.0].specifier)).is_some_and(|t| xr.get(&have.specifier) == Some(t)));
                             // A type import can't serve a value use.
                             let enough = n.type_only || !(have.type_only || have.names[ni].inline_type);
                             if same && enough {
@@ -1260,7 +1260,7 @@ impl<'a> World<'a> {
                 for n in &decl.names {
                     let u = rest.get(&n.local).copied().unwrap_or_default();
                     let dropped = !u.value && !u.ty && in_part.contains(&n.local);
-                    let type_use = n.inline_type || (d.typescript && u.ty && !u.value);
+                    let type_use = n.inline_type || (d.erases && u.ty && !u.value);
                     let is_moved = matches!(&n.imported, Imported::Named(i) if moved.contains_key(&(t, i.clone())));
                     if !dropped && !type_use && !is_moved {
                         *ok = false;
@@ -1319,12 +1319,12 @@ impl<'a> World<'a> {
                 if gone == 0 && by_target.is_empty() && extra.is_empty() {
                     // Nothing moved, but with the values gone elsewhere the
                     // rest of a redirected import is types only.
-                    if !(redirected && !lifted && !decl.type_only && d.typescript) {
+                    if !(redirected && !lifted && !decl.type_only && d.erases) {
                         continue;
                     }
                 }
                 let type_names = |names: &[&ImportName]| {
-                    d.typescript
+                    d.erases
                         && !names.is_empty()
                         && names.iter().all(|n| {
                             let u = rest.get(&n.local).copied().unwrap_or_default();
@@ -1483,7 +1483,7 @@ fn dump_symbols(w: &World) {
             }
             let mut uses = vec![];
             for (n, u) in &item.uses {
-                if !(u.value || !d.typescript) || item.names.contains(n) {
+                if !(u.value || !d.erases) || item.names.contains(n) {
                     continue;
                 }
                 if d.declared.contains_key(n) {

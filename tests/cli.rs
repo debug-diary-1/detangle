@@ -2436,3 +2436,68 @@ fn fix_checks_what_it_has_when_planning_takes_long() {
     assert_eq!(code, Some(0), "{err}");
     assert_eq!(fix_file(&dir, "count").trim(), "2");
 }
+
+#[cfg(unix)]
+#[test]
+fn fix_continues_a_run_interrupted_more_than_once() {
+    let dir = fix_tree("interrupted-twice", THREE_CYCLES);
+    let each = [("DETANGLE_FIX_CHECKPOINT_SECS", "0")];
+    // Checked one change at a time: killed on the first change, then on the
+    // second, which the continued run was the first to touch.
+    fix_counting_check(&dir, 2, "false");
+    assert_eq!(fix_raw(&dir, CHECKED, &each).2, None);
+    fix_counting_check(&dir, 3, "false");
+    assert_eq!(fix_raw(&dir, CHECKED, &each).2, None);
+    fix_counting_check(&dir, 0, "false");
+    let (r, err, code) = fix_raw(&dir, CHECKED, &each);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(err.contains("continuing an interrupted fix"), "{err}");
+    assert_eq!(r["before"]["cycle_groups"], 3, "every file the earlier runs touched is known as it was");
+    assert_eq!(r["after"]["cycle_groups"], 0);
+    assert_eq!(r["changes"].as_array().unwrap().iter().filter(|c| c["status"] == "kept").count(), 3);
+    assert_eq!(r["diff"].as_str().unwrap().matches("+import type").count(), 3);
+}
+
+#[cfg(unix)]
+#[test]
+fn fix_checks_again_what_passed_before_it_was_interrupted() {
+    let dir = fix_tree("interrupted-recheck", THREE_CYCLES);
+    let args = [CHECKED, &["--only", "type-only"]].concat();
+    let each = [("DETANGLE_FIX_CHECKPOINT_SECS", "0")];
+    // The first change passes; the run is killed checking the second.
+    fix_counting_check(&dir, 3, "false");
+    assert_eq!(fix_raw(&dir, &args, &each).2, None);
+    // Meanwhile the suite has come to reject every such change.
+    fix_counting_check(&dir, 0, "grep -rq 'import type' one two three");
+    let (r, err, code) = fix_raw(&dir, &args, &each);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(err.contains("1 of them checked"), "{err}");
+    assert_eq!(r["after"]["cycle_groups"], 3, "{r}");
+    assert_eq!(r["changes"].as_array().unwrap().iter().filter(|c| c["status"] == "kept").count(), 0);
+    for (path, contents) in THREE_CYCLES {
+        assert_eq!(&fix_file(&dir, path), contents);
+    }
+}
+
+#[test]
+fn fix_keeps_imports_a_tsconfig_keeps_whichever_rewrite_and_wherever_it_says_so() {
+    let dir = fix_project("verbatim", TYPE_CYCLE);
+    std::fs::write(dir.join("tsconfig.base.json"), "{ \"compilerOptions\": { \"verbatimModuleSyntax\": true } }").unwrap();
+    std::fs::write(dir.join("tsconfig.json"), "{ // the options are inherited\n \"extends\": \"./tsconfig.base.json\" }").unwrap();
+    let (r, err, code) = fix_run(&dir, &["--dry-run", "--only", "type-only"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(r["changes"].as_array().unwrap().len(), 0, "{r}");
+    std::fs::write(dir.join("tsconfig.base.json"), "{ \"compilerOptions\": { \"verbatimModuleSyntax\": false } }").unwrap();
+    let (r, err, code) = fix_run(&dir, &["--dry-run", "--only", "type-only"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(r["changes"][0]["status"], "proposed");
+}
+
+#[test]
+fn fix_says_when_the_checks_had_nothing_to_check() {
+    let dir = fix_project("nothing-to-check", &[("src/a.ts", "export const a = 1;\n")]);
+    let out = Command::new(env!("CARGO_BIN_EXE_detangle"))
+        .args(["fix", "--no-typecheck", "--test", "node -e 0"]).current_dir(&dir).env("NO_COLOR", "1").output().unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("test: `node -e 0` didn't run (nothing to check)"), "{text}");
+}

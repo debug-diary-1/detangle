@@ -92,23 +92,33 @@ pub fn propose(ctx: &Ctx) -> Vec<Candidate> {
 }
 
 /// Whether the tsconfig nearest to the file keeps an import whose names are
-/// only used as types (`importsNotUsedAsValues`, `preserveValueImports`):
-/// there the import still loads its module, and `import type` would stop that.
-fn keeps_unused_imports(file: &Path, root: &Path, memo: &mut HashMap<PathBuf, bool>) -> bool {
+/// only used as types (`verbatimModuleSyntax`, `importsNotUsedAsValues`,
+/// `preserveValueImports`, set there or in a config it extends): there the
+/// import still loads its module, and `import type` would stop that.
+pub(crate) fn keeps_unused_imports(file: &Path, root: &Path, memo: &mut HashMap<PathBuf, bool>) -> bool {
     let Some(dir) = file.parent() else { return false };
     if let Some(&known) = memo.get(dir) {
         return known;
     }
     let config = dir.ancestors().take_while(|d| d.starts_with(root)).map(|d| d.join("tsconfig.json")).find(|p| p.is_file());
-    let keeps = config.and_then(|p| std::fs::read_to_string(p).ok()).is_some_and(|text| {
-        let setting = |name: &str| {
-            text.find(&format!("\"{name}\"")).map(|i| text[i + name.len() + 2..].trim_start().trim_start_matches(':').trim_start())
-        };
-        setting("importsNotUsedAsValues").is_some_and(|v| v.starts_with("\"preserve\"") || v.starts_with("\"error\""))
-            || setting("preserveValueImports").is_some_and(|v| v.starts_with("true"))
+    let keeps = config.is_some_and(|p| {
+        let option = |name: &str| crate::tsconfig_fallback::compiler_option(&p, name);
+        option("verbatimModuleSyntax").is_some_and(|v| v == true)
+            || option("preserveValueImports").is_some_and(|v| v == true)
+            || option("importsNotUsedAsValues").is_some_and(|v| v == "preserve" || v == "error")
     });
     memo.insert(dir.to_path_buf(), keeps);
     keeps
+}
+
+/// `keeps_unused_imports` for the other rewrites: wherever the nearest
+/// tsconfig is, remembered for the run.
+pub(crate) fn keeps_imports(file: &Path) -> bool {
+    thread_local! {
+        static MEMO: std::cell::RefCell<HashMap<PathBuf, bool>> = std::cell::RefCell::new(HashMap::new());
+    }
+    let top = file.ancestors().last().unwrap_or(Path::new(""));
+    MEMO.with(|m| keeps_unused_imports(file, top, &mut m.borrow_mut()))
 }
 
 /// The major version of the project's TypeScript (`export type *` needs 5).
