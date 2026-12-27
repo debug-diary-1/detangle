@@ -79,18 +79,21 @@ fn options(path: &Path, depth: usize) -> Found {
 /// A compiler option as the tsconfig sets it, else as the first base (last
 /// `extends` entry first) that sets it does.
 pub fn compiler_option(path: &Path, name: &str) -> Option<Value> {
-    fn go(path: &Path, name: &str, depth: usize) -> Option<Value> {
+    // However long the chain; a config already on it isn't read again.
+    fn go(path: &Path, name: &str, chain: &mut Vec<PathBuf>) -> Option<Value> {
         let json = read(path)?;
         if let Some(v) = json.get("compilerOptions").and_then(|c| c.get(name)) {
             return Some(v.clone());
         }
-        if depth >= 8 {
-            return None;
-        }
         let dir = path.parent().unwrap_or(Path::new("."));
-        extends_of(&json).into_iter().rev().filter_map(|s| resolve_extends(dir, s)).filter(|p| p.is_file()).find_map(|b| go(&b, name, depth + 1))
+        chain.push(path.to_path_buf());
+        let bases: Vec<PathBuf> =
+            extends_of(&json).into_iter().rev().filter_map(|s| resolve_extends(dir, s)).filter(|p| p.is_file() && !chain.contains(p)).collect();
+        let found = bases.iter().find_map(|b| go(b, name, chain));
+        chain.pop();
+        found
     }
-    go(path, name, 0)
+    go(&dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()), name, &mut Vec::new())
 }
 
 /// `compilerOptions.customConditions` of the tsconfig, else of the first base
@@ -229,6 +232,21 @@ pub fn notes<'a>(root: &Path, fallbacks: impl Iterator<Item = &'a Fallback>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_compiler_option_is_found_however_long_the_chain_and_a_loop_ends() {
+        let dir = std::env::temp_dir().join(format!("detangle-tsconfig-chain-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in 0..12 {
+            std::fs::write(dir.join(format!("c{n}.json")), format!("{{ \"extends\": \"./c{}.json\" }}", n + 1)).unwrap();
+        }
+        std::fs::write(dir.join("c12.json"), "{ \"compilerOptions\": { \"verbatimModuleSyntax\": true } }").unwrap();
+        assert_eq!(compiler_option(&dir.join("c0.json"), "verbatimModuleSyntax"), Some(Value::Bool(true)));
+        // Configs that extend each other: the search ends without an answer.
+        std::fs::write(dir.join("c12.json"), "{ \"extends\": \"./c0.json\" }").unwrap();
+        assert_eq!(compiler_option(&dir.join("c0.json"), "verbatimModuleSyntax"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn candidates_follow_typescript_matching() {
