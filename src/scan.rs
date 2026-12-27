@@ -2725,9 +2725,12 @@ fn resolve_unbuilt_workspace(resolver: &Resolvers, from: &Path, spec: &str, fall
 /// when empty), which resolves without the package's `exports`.
 fn source_request(base: &Path, sub: &str) -> String {
     // The package itself is a directory request (a trailing separator), so a
-    // sibling file named like it (packages/lib.ts) can't match first.
+    // sibling file named like it (packages/lib.ts) can't match first. The
+    // separator is `/` on every platform: the resolver knows a directory
+    // request by that one alone, and after a `\` on Windows it reads the
+    // directory without its package.json (no `main`, no `types`).
     if sub.is_empty() {
-        format!("{}{}", base.display(), std::path::MAIN_SEPARATOR)
+        format!("{}/", base.display())
     } else {
         base.join(sub).to_string_lossy().into_owned()
     }
@@ -4296,6 +4299,17 @@ export const f = (x) => [module.require("./g"), process.getBuiltinModule("fs"), 
         s.update(std::slice::from_ref(&entry)).unwrap();
         assert_eq!(target(&s), alt);
         assert_matches_disk_plus(&s, &t, &[]);
+    }
+
+    /// The request for a package's own directory ends in `/` whatever the
+    /// platform's separator is: after a `\` the resolver doesn't read the
+    /// directory's package.json, and `main` or `types` go unseen.
+    #[test]
+    fn a_package_directory_request_ends_in_a_slash() {
+        for base in [r"C:\repo\packages\plain", "/repo/packages/plain"] {
+            assert_eq!(source_request(Path::new(base), ""), format!("{base}/"));
+            assert!(source_request(Path::new(base), "extra").ends_with("extra"));
+        }
     }
 
     /// A workspace package linked into node_modules whose entry points are
