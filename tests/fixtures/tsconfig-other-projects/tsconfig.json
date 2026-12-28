@@ -1,0 +1,7 @@
+{
+  // The root project: its alias isn't in the tsconfig.json of packages/app.
+  "compilerOptions": { "module": "esnext", "moduleResolution": "bundler", "noEmit": true, "paths": { "@root/*": ["./packages/*"] } },
+  // `apps/*` is the files in apps, not the ones below its folders.
+  "include": ["packages/*/src", "apps/*"],
+  "exclude": ["**/*.spec.ts", "packages/app/src/native"]
+}

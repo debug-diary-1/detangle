@@ -1,0 +1,20 @@
+{
+  "name": "@x/core",
+  "version": "1.0.0",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "typesVersions": { "*": { "no-react": ["dist/no-react.d.ts"] } },
+  "exports": {
+    ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
+    "./no-react": { "types": "./dist/no-react.d.ts", "default": "./dist/no-react.js" },
+    "./plain-js": "./dist/plain-js.js",
+    "./esm": "./dist/esm/index.mjs",
+    "./left-out": { "types": "./dist/left-out.d.ts" },
+    "./folder": "./dist/folder/index.js",
+    "./built": "./built.js",
+    "./by-kind": { "import": "./dist/esm/by-kind.mjs", "require": "./dist/by-kind.js" },
+    "./next-entry": { "types": "./dist/esm/next-entry.d.ts", "require": "./dist/esm/next-entry.cjs", "import": "./src/next-entry.ts" },
+    "./aliased": { "source": "./src/index.js", "default": "./dist/aliased.js" },
+    "./icons/*": { "source": "./icons-src/*.svg", "types": ["./icons/*.d.ts", "./icon.d.ts"] }
+  }
+}

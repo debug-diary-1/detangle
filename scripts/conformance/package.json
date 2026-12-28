@@ -1,0 +1,9 @@
+{
+  "name": "detangle-conformance",
+  "private": true,
+  "type": "module",
+  "description": "Compares detangle's import resolution with the TypeScript compiler's on real projects.",
+  "dependencies": {
+    "typescript": "^5.9.3"
+  }
+}

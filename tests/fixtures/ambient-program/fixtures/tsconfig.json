@@ -1,0 +1,5 @@
+{
+  "compilerOptions": { "allowJs": true },
+  "files": ["./index.ts"],
+  "include": ["./cases/*/input.*"]
+}

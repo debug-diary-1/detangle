@@ -1,0 +1,6 @@
+{
+  // Entry points only, as an Angular or Stencil project lists them: the
+  // rest of the program is what they import.
+  "extends": "./tsconfig.base.json",
+  "files": ["src/main.ts"]
+}

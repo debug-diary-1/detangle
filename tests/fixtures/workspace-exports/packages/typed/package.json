@@ -1,0 +1,1 @@
+{ "name": "@x/typed", "version": "1.0.0", "exports": { ".": { "types": "./types/index.d.ts", "default": "./dist/index.js" }, "./js": "./dist/index.js" } }

@@ -1,0 +1,14 @@
+import '@x/core';
+import '@x/core/no-react';
+import '@x/core/plain-js';
+import '@x/core/built';
+import '@x/typed';
+import '@x/core/esm';
+import '@x/core/left-out';
+import '@x/core/folder';
+import '@x/core/deep/constants';
+import '@x/core/src/index';
+import '@x/typed/js';
+import 'plain';
+import 'plain/extra';
+import 'unbuilt-main';

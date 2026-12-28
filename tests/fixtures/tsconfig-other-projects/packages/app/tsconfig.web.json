@@ -1,0 +1,6 @@
+{
+  // The web build: `./Button` is Button.web.ts.
+  "extends": "./tsconfig.json",
+  "compilerOptions": { "moduleSuffixes": [".web", ""], "paths": { "~/*": ["./src/*"] } },
+  "exclude": ["src/**/*.spec.ts", "src/native"]
+}

@@ -1,0 +1,12 @@
+{
+  // Type-checks the tests of every package against the packages' sources.
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "paths": {
+      "@acme/ui": ["./packages/ui/src/index.ts"],
+      "@acme/gone": ["./packages/gone/src/index.ts"],
+      "@acme/settings": ["./packages/ui/src/settings"]
+    }
+  },
+  "include": ["packages/*/src/**/*.spec.ts"]
+}

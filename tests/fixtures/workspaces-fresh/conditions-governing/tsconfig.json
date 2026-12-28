@@ -1,0 +1,5 @@
+{
+  "compilerOptions": { "checkJs": true, "customConditions": ["development"], "module": "node16", "noEmit": true },
+  "include": ["**/*.js", "**/*.ts"],
+  "exclude": ["packages/lib/index.js", "scripts"]
+}

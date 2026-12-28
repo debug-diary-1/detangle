@@ -504,6 +504,7 @@ dependencies = [
  "globset",
  "ignore",
  "json-strip-comments",
+ "libc",
  "mimalloc",
  "notify",
  "oxc_allocator",

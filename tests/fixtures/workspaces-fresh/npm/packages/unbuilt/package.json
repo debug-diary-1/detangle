@@ -1,0 +1,1 @@
+{ "name": "@w/unbuilt", "main": "./dist/index.js", "exports": { ".": "./dist/index.js" } }

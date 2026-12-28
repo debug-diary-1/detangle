@@ -1,0 +1,1 @@
+{ "name": "fresh-outside", "private": true, "workspaces": ["packages/*"] }

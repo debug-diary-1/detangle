@@ -80,10 +80,12 @@ pub struct Watcher {
 }
 
 /// Whether a file with this name configures resolution or the rules
-/// (tsconfig, package.json, detangle.toml, bundler configs, .env files).
+/// (tsconfig, package.json, the workspace files, detangle.toml, bundler
+/// configs, .env files).
 pub fn is_config(name: &str) -> bool {
     name == "detangle.toml"
         || name == "package.json"
+        || crate::stamps::WORKSPACE_FILES.contains(&name)
         || (name.starts_with("tsconfig") && name.ends_with(".json"))
         || name.starts_with("webpack.config.")
         || name.starts_with("vite.config.")

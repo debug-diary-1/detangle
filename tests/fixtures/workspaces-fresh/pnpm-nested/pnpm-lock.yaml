@@ -1,0 +1,18 @@
+lockfileVersion: '9.0'
+
+importers:
+
+  .: {}
+
+  integration:
+    dependencies:
+      '@n/core':
+        specifier: workspace:*
+        version: link:../packages/core
+      '@n/router':
+        specifier: workspace:*
+        version: link:../packages/router
+
+  packages/core: {}
+
+  packages/router: {}

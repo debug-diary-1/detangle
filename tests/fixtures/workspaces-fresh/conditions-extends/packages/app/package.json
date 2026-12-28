@@ -1,0 +1,1 @@
+{ "name": "@w/app", "version": "1.0.0", "dependencies": { "@w/lib": "1.0.0" }, "devDependencies": { "@w/tsconfig": "1.0.0" } }

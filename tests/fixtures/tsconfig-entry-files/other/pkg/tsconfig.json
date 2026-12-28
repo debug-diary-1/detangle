@@ -1,0 +1,1 @@
+{"files": ["entry.ts"], "compilerOptions": {"paths": {"~/*": ["./*"]}}}

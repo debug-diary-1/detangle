@@ -1,0 +1,1 @@
+{ "name": "old", "exports": { ".": "./dist/index.js" } }

@@ -1,0 +1,9 @@
+{
+  "name": "@own/core",
+  "main": "./lib/index.js",
+  "types": "./types/index.d.ts",
+  "exports": {
+    ".": { "import": { "types": "./types/index.d.mts", "default": "./lib/index.mjs" }, "require": { "types": "./types/index.d.ts", "default": "./lib/index.js" } },
+    "./utils/*": { "types": "./types/utils/*.d.ts", "default": "./lib/utils/*.js" }
+  }
+}

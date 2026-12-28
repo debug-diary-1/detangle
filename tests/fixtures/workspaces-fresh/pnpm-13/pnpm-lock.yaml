@@ -1,0 +1,31 @@
+---
+lockfileVersion: '9.0'
+
+importers:
+
+  .:
+    configDependencies: {}
+
+---
+{
+	"lockfileVersion": "13.0",
+
+	"projects": {
+		".": {
+			"devDependencies": {
+				"@p/other": {
+					"specifier": "workspace:*",
+					"version": "workspace:*",
+				},
+			},
+		},
+
+		"packages/app": {
+			"dependencies": {
+				"@p/lib": "link:../lib",
+			},
+		},
+
+		"packages/lib": {},
+	},
+}

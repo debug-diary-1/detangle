@@ -1,0 +1,12 @@
+{
+  "name": "@i/app",
+  "version": "1.0.0",
+  "dependencies": { "@i/lib": "1.0.0", "left-pad": "1.0.0" },
+  "imports": {
+    "#lib": "@i/lib",
+    "#lib/*": "@i/lib/*",
+    "#by-condition": { "worker": "./src/local.ts", "default": "@i/lib/third" },
+    "#npm": "left-pad",
+    "#local": "./src/local.ts"
+  }
+}

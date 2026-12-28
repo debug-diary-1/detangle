@@ -1,0 +1,1 @@
+{ "compilerOptions": { "paths": { "#side": ["./side/index.ts"] } }, "include": ["src", "side"] }

@@ -10,7 +10,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use detangle::config::{self, Config};
 use detangle::graph::ModuleKind;
 use detangle::report::{self, Paint};
-use detangle::{Analysis, CacheArgs, Project, migrate, rules, timing, tui, watch};
+use detangle::{Analysis, CacheArgs, Project, infer, migrate, rules, timing, tui, watch};
 
 // Parsing and graph building allocate heavily from many threads, where
 // mimalloc is much faster than the system allocator (notably on macOS).
@@ -230,6 +230,12 @@ enum Cmd {
         from: Option<PathBuf>,
         #[arg(long)]
         force: bool,
+        /// Add rules for the layers the code already follows, read from its imports
+        #[arg(long, conflicts_with = "from")]
+        infer: bool,
+        /// With --infer: print the detangle.toml instead of writing it
+        #[arg(long, requires = "infer")]
+        dry_run: bool,
     },
 }
 
@@ -333,6 +339,69 @@ fn changed_since(root: &Path, since: &str, strict_paths: bool) -> Result<GitChan
     Ok(GitChanges { present, deleted, base, head })
 }
 
+/// `detangle init --infer`: the starter config plus the rules the project's
+/// imports already follow.
+fn init_infer(path: &Path, file: &Path, force: bool, dry_run: bool, cache: &CacheArgs, p: &Paint) -> Result<ExitCode> {
+    let dir = dunce::canonicalize(path).with_context(|| format!("{} not found", path.display()))?;
+    let root = config::find_root(&dir);
+    if root != dir {
+        bail!("--infer reads the whole project: run it in the project root, {}", root.display());
+    }
+    if !force {
+        let existing = migrate::discover(&root);
+        if !existing.is_empty() {
+            let names = existing.iter().map(|s| s.label(path)).collect::<Vec<_>>().join(", ");
+            if !dry_run {
+                println!("Nothing written: found existing dependency rules in {names}");
+                println!("Run `detangle migrate` to convert them (or `detangle init --infer --force` to infer rules from the imports instead).");
+                return Ok(ExitCode::SUCCESS);
+            }
+            eprintln!("note: found existing dependency rules in {names}: `detangle init --infer` writes this file only with --force (`detangle migrate` converts them)");
+        }
+    }
+    let baseline = root.join(infer::BASELINE_FILE);
+    if baseline.exists() && !force && !dry_run {
+        bail!("{} already exists (use --force to overwrite)", baseline.display());
+    }
+    // With the built-in options, which are the ones the file will have.
+    let a = one_shot(one_shot(announce(Project::open_with_defaults(&dir, cache)?)).analyze_with(false)?);
+    let packages: Vec<(String, String)> =
+        detangle::groups::discover_nx(&root)?.into_iter().filter(|p| !p.root.is_empty()).map(|p| (p.name, p.root)).collect();
+    let found = infer::infer(&a.graph, &packages)?;
+    let e = |s: String| if dry_run { eprintln!("{s}") } else { println!("{s}") };
+    if dry_run {
+        print!("{}", found.text);
+    } else {
+        std::fs::write(file, &found.text)?;
+        if !found.baseline.is_empty() {
+            std::fs::write(&baseline, serde_json::to_string_pretty(&found.baseline)? + "\n")?;
+        }
+        e(format!("{} {}", p.green("created"), file.display()));
+    }
+    if found.rules.is_empty() {
+        e("No layers inferred: the starter rules only (the file says what was looked at).".to_string());
+    } else {
+        e(p.bold(&format!("Inferred {}", report::plural(found.rules.len(), "rule"))));
+        for (name, comment) in &found.rules {
+            e(format!("  {} {name}  {}", p.green("✓"), p.dim(comment)));
+        }
+    }
+    if !found.suggested.is_empty() {
+        e(format!(
+            "Many unresolvable imports are in template or fixture folders: the file suggests an `exclude` for {} (commented out).",
+            found.suggested.join(", ")
+        ));
+    }
+    if !found.baseline.is_empty() {
+        e(format!(
+            "Already against these rules today: {}, {}. New ones fail `detangle check`.",
+            report::plural(found.baseline.len(), "import"),
+            if dry_run { format!("which `init --infer` records in {}", infer::BASELINE_FILE) } else { format!("recorded in {}", baseline.display()) }
+        ));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 /// Keeps `v` until the process exits. One-shot commands use it for the
 /// project and its analysis: freeing a large graph piece by piece takes
 /// longer than the rest of the output (20 ms on VS Code), and the OS
@@ -350,7 +419,49 @@ fn announce(project: Project) -> Project {
     project
 }
 
+/// Rust starts every program with SIGPIPE ignored, so writing to a pipe whose
+/// reader has gone (`detangle check | head`) fails with an error, which
+/// `println!` turns into a panic. Restore the default action, as for any
+/// Unix filter: the process ends there, quietly, killed by the signal.
+/// Only the CLI does this; the library also runs inside Node.js.
+#[cfg(unix)]
+fn end_on_closed_pipe() {
+    // SAFETY: `signal` with `SIG_DFL` installs no handler, and this runs
+    // first in `main`, before any other thread exists.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+}
+
+/// Whether a panic message is `println!` failing because the reader of a
+/// pipe went away. Windows has no SIGPIPE: the write fails with "the pipe
+/// is being closed" (232) or "the pipe has been ended" (109).
+#[cfg_attr(unix, allow(dead_code))]
+fn is_closed_pipe(panic_message: &str) -> bool {
+    panic_message.starts_with("failed printing to stdout") && (panic_message.contains("(os error 232)") || panic_message.contains("(os error 109)"))
+}
+
+/// Where there is no SIGPIPE, `println!` panics when the reader of a pipe
+/// has gone (`detangle check | more`, then `q`). End quietly there too;
+/// every other panic is reported as before.
+#[cfg_attr(unix, allow(dead_code))]
+fn end_quietly_on_closed_pipe_panic() {
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let payload = info.payload();
+        let message = payload.downcast_ref::<String>().map(String::as_str).or_else(|| payload.downcast_ref::<&str>().copied());
+        if message.is_some_and(is_closed_pipe) {
+            std::process::exit(0);
+        }
+        report(info);
+    }));
+}
+
 fn main() -> ExitCode {
+    #[cfg(unix)]
+    end_on_closed_pipe();
+    #[cfg(not(unix))]
+    end_quietly_on_closed_pipe_panic();
     let t = std::time::Instant::now();
     let code = main_inner();
     timing("total", t);
@@ -776,10 +887,13 @@ fn run() -> Result<ExitCode> {
                 );
             }
         }
-        Cmd::Init { path, from, force } => {
+        Cmd::Init { path, from, force, infer, dry_run } => {
             let file = path.join(config::CONFIG_FILE);
-            if file.exists() && !force {
+            if file.exists() && !force && !dry_run {
                 bail!("{} already exists (use --force to overwrite)", file.display());
+            }
+            if infer {
+                return init_infer(&path, &file, force, dry_run, &cache, &p);
             }
             match from {
                 Some(src) => {
@@ -803,7 +917,7 @@ fn run() -> Result<ExitCode> {
                     let existing = migrate::discover(&config::find_root(&dunce::canonicalize(&path)?));
                     if !existing.is_empty() && !force {
                         let names: Vec<String> = existing.iter().map(|s| s.label(&path)).collect();
-                        println!("Found existing dependency rules: {}", names.join(", "));
+                        println!("Nothing written: found existing dependency rules in {}", names.join(", "));
                         println!("Run `detangle migrate` to convert them (or `detangle init --force` for the defaults).");
                         return Ok(ExitCode::SUCCESS);
                     }
@@ -814,4 +928,19 @@ fn run() -> Result<ExitCode> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_closed_pipe;
+
+    #[test]
+    fn only_a_closed_pipe_ends_quietly() {
+        // What `println!` panics with on Windows when the reader has gone.
+        assert!(is_closed_pipe("failed printing to stdout: The pipe is being closed. (os error 232)"));
+        assert!(is_closed_pipe("failed printing to stdout: The pipe has been ended. (os error 109)"));
+        // A full disk under a redirect, and panics that aren't about output.
+        assert!(!is_closed_pipe("failed printing to stdout: There is not enough space on the disk. (os error 112)"));
+        assert!(!is_closed_pipe("index out of bounds: the len is 0 but the index is 0 (os error 232)"));
+    }
 }

@@ -729,6 +729,33 @@ to = { path = '^src/legacy/' }
     }
 
     #[test]
+    fn workspace_file_changes_refresh_the_workspace_packages() {
+        // Before an install, what `lib` resolves to depends on the workspace
+        // file and the lockfile: a change to either is picked up.
+        let t = project("workspace-files");
+        t.write("package.json", r#"{ "name": "root", "dependencies": { "lib": "workspace:*" } }"#);
+        t.write("packages/lib/package.json", r#"{ "name": "lib", "main": "index.ts" }"#);
+        t.write("packages/lib/index.ts", "");
+        let text = "import 'lib';";
+        t.write("src/a.ts", text);
+        let mut l = open(&t);
+        let unresolved = |l: &mut Live| {
+            l.violations_for(&t.path("src/a.ts"), text);
+            let found = l.loaded().unwrap().analysis.graph.find(crate::graph::ModuleKind::Unresolved, "lib").is_some();
+            (found, l.stats.opens, l.stats.refreshes)
+        };
+        // Not a workspace yet.
+        assert_eq!(unresolved(&mut l), (true, 1, 0));
+        t.write("pnpm-workspace.yaml", "packages:\n  - packages/*\n");
+        assert_eq!(unresolved(&mut l), (false, 2, 0));
+        // A lockfile that links nothing into the root: `pnpm install` wouldn't either.
+        t.write("pnpm-lock.yaml", "lockfileVersion: '9.0'\n\nimporters:\n\n  .: {}\n");
+        assert_eq!(unresolved(&mut l), (true, 2, 1));
+        t.write("pnpm-lock.yaml", "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      lib:\n        specifier: workspace:*\n        version: link:packages/lib\n");
+        assert_eq!(unresolved(&mut l), (false, 2, 2));
+    }
+
+    #[test]
     fn a_panic_fails_and_retries_only_after_a_change_and_the_floor() {
         let t = project("panic");
         let mut l = open(&t);

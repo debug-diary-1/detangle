@@ -1,0 +1,10 @@
+{
+  "name": "@w/lib",
+  "version": "1.0.0",
+  "main": "build/index.js",
+  "exports": {
+    ".": { "types": { "source": "./src/index.ts", "default": "./build/index.d.ts" }, "source": "./src/index.ts", "default": "./build/index.js" },
+    "./sub": { "source": "./src/sub.ts", "default": "./build/sub.js" }
+  },
+  "devDependencies": { "@w/tsconfig": "1.0.0" }
+}

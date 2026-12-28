@@ -1,0 +1,1 @@
+{ "name": "fresh-npm", "private": true, "workspaces": ["packages/*"] }

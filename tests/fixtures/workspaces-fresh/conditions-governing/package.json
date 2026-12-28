@@ -1,0 +1,1 @@
+{ "name": "conditions-governing", "private": true, "type": "module", "workspaces": ["packages/*"] }

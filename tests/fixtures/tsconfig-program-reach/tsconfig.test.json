@@ -1,0 +1,15 @@
+{
+  // Options for the test projects to extend: it names no files itself.
+  "compilerOptions": {
+    "paths": {
+      "@acme/core": ["./packages/core/src/index.ts"],
+      "@acme/kit": ["./packages/kit/src/index.ts"],
+      "@acme/leaf": ["./packages/leaf/src/index.ts"],
+      "@acme/split": ["./packages/leaf/src/index.ts"],
+      "@acme/gone": ["./packages/gone/src/index.ts"],
+      // TypeScript puts what the `*` matched into the target only when it
+      // matched something: "@acme/more" stays "./packages/leaf/src*".
+      "@acme/more*": ["./packages/leaf/src*"]
+    }
+  }
+}

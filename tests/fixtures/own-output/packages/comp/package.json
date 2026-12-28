@@ -1,0 +1,1 @@
+{ "name": "comp", "exports": { ".": "./dist/src/index.js" } }

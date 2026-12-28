@@ -1,0 +1,1 @@
+{ "name": "@w/main-only", "main": "./dist/index.js" }

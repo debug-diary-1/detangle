@@ -1,0 +1,1 @@
+{ "name": "lib", "type": "module", "exports": { "development": "./dev/index.js", "default": "./index.js" } }

@@ -1,0 +1,1 @@
+{ "name": "conditions-reached", "private": true, "workspaces": ["packages/*", "apps/*"] }

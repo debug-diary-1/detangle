@@ -58,13 +58,17 @@ name = "not-to-dev-dep"
 severity = "error"
 comment = "Production code must not depend on devDependencies (type-only imports are fine)."
 from = { path = '^(src|lib|app|packages/[^/]+/src)/', path_not = '\.(spec|test|stories)\.[cm]?[jt]sx?$|(^|/)__(tests|mocks)__/' }
-to = { dependency_types = ["npm-dev"], type_only = false }
+# A package that is also a dependency, peer dependency or optional dependency is
+# installed for whoever uses this code, so it is not development-only.
+to = { dependency_types = ["npm-dev"], dependency_types_not = ["npm", "npm-peer", "npm-optional"], type_only = false }
 
 [[forbidden]]
 name = "not-to-test"
 severity = "error"
 comment = "Production code should not import test files."
-from = { path_not = '\.(spec|test)\.[cm]?[jt]sx?$|(^|/)__(tests|mocks)__/|(^|/)(test|tests|e2e)/' }
+# Test code may: tests, stories, test utilities (`x.test.utils.ts`,
+# `testUtils.ts`), Vitest setup files, and test folders.
+from = { path_not = '(\.(spec|test|stories)|\.(spec|test)[.-]utils|\.integration-test|(^|/)test[-_.]?[uU]tils)\.[cm]?[jt]sx?$|(^|/)vitest[.-][^/]+$|(^|/)__(tests?|mocks)__/|(^|/)(test|tests|testing|e2e)/' }
 to = { path = '\.(spec|test)\.[cm]?[jt]sx?$|(^|/)__(tests|mocks)__/' }
 
 # Example — features must not reach into each other:

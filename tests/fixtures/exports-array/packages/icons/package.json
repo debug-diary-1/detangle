@@ -1,0 +1,16 @@
+{
+  "name": "@w/icons",
+  "version": "1.0.0",
+  "exports": {
+    "./icons/*": {
+      "source": "./svg/*.svg",
+      "types": ["./icons/*.d.ts", "./icon.d.ts"],
+      "import": "./icons/*.mjs",
+      "require": "./icons/*.cjs"
+    },
+    "./none/*": {
+      "types": ["./none/*.d.ts", "./missing.d.ts"],
+      "import": "./none/*.mjs"
+    }
+  }
+}

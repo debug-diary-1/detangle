@@ -23,6 +23,10 @@ pub enum Kind {
 /// The lockfiles package managers write at the root.
 pub const LOCKFILES: &[&str] = &["package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb"];
 
+/// The files beside package.json that say what a workspace's packages are
+/// and how the package manager links them.
+pub const WORKSPACE_FILES: &[&str] = &["pnpm-workspace.yaml", ".yarnrc.yml", ".npmrc"];
+
 /// (modified time, size), or `None` for a missing file.
 type Stamp = Option<(SystemTime, u64)>;
 
@@ -43,8 +47,9 @@ impl Stamps {
     /// The polled set for a project at `root`, opened with the `config`
     /// file (the explicit one, or the one found), and, when its config
     /// loaded, its options:
-    /// - detangle.toml, package.json and tsconfig*.json at the root, and
-    ///   any of those names appearing at the root later;
+    /// - detangle.toml, package.json, tsconfig*.json and the workspace
+    ///   files at the root, and any of those names appearing at the root
+    ///   later;
     /// - the config file, wherever it is;
     /// - the Vite, webpack and Babel configs and the .env files the options
     ///   name, and the explicit tsconfig;
@@ -127,7 +132,7 @@ fn root_names(root: &Path) -> Vec<(String, Kind)> {
         .filter_map(|n| {
             if LOCKFILES.contains(&n.as_str()) {
                 Some((n, Kind::Lockfile))
-            } else if n == CONFIG_FILE || n == "package.json" || is_tsconfig(&n) {
+            } else if n == CONFIG_FILE || n == "package.json" || is_tsconfig(&n) || WORKSPACE_FILES.contains(&n.as_str()) {
                 Some((n, Kind::Config))
             } else {
                 None
@@ -140,8 +145,11 @@ fn root_names(root: &Path) -> Vec<(String, Kind)> {
 
 /// Every tsconfig reached from `start` through `extends` (string or array),
 /// `start` included, following relative paths and packages in node_modules
-/// as TypeScript does. Unreadable or unresolvable entries end their branch.
+/// as TypeScript does, and packages of the project's own workspaces that
+/// aren't installed, as the resolver reads them. Unreadable or unresolvable
+/// entries end their branch.
 fn tsconfig_chain(start: &[PathBuf]) -> BTreeSet<PathBuf> {
+    let workspaces = crate::workspaces::Workspaces::default();
     let mut seen = BTreeSet::new();
     let mut todo: Vec<PathBuf> = start.to_vec();
     while let Some(p) = todo.pop() {
@@ -159,7 +167,9 @@ fn tsconfig_chain(start: &[PathBuf]) -> BTreeSet<PathBuf> {
             Some(serde_json::Value::Array(a)) => a.iter().filter_map(|v| v.as_str()).collect(),
             _ => vec![],
         };
-        todo.extend(extends.into_iter().filter_map(|spec| resolve_extends(dir, spec)));
+        todo.extend(extends.into_iter().filter_map(|spec| {
+            resolve_extends(dir, spec).or_else(|| crate::tsconfig_fallback::workspace_base(dir, spec, &|name: &str| workspaces.linked(&p, name)))
+        }));
     }
     seen
 }
@@ -179,7 +189,7 @@ pub(crate) fn resolve_extends(dir: &Path, spec: &str) -> Option<PathBuf> {
         let found = [Some(p.clone()), Some(json), named, Some(p.join("tsconfig.json"))].into_iter().flatten().find(|c| c.is_file())?;
         Some(dunce::canonicalize(&found).unwrap_or(found))
     };
-    if spec.starts_with('.') || Path::new(spec).is_absolute() {
+    if !crate::tsconfig_fallback::is_name(spec) {
         // A missing base is still polled: creating it changes the config.
         return Some(file(dir.join(spec)).unwrap_or_else(|| dir.join(spec)));
     }
@@ -211,6 +221,15 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// A rooted base is a path on every platform, polled though it is
+    /// missing: never a package to look for in node_modules.
+    #[test]
+    fn a_rooted_base_is_a_path() {
+        let rooted = resolve_extends(Path::new("/p/app"), "/p/missing/base.json");
+        assert_eq!(rooted, Some(PathBuf::from("/p/missing/base.json")));
+        assert_eq!(resolve_extends(Path::new("/p/app"), "missing-package/base.json"), None);
     }
 
     #[test]
@@ -253,7 +272,19 @@ mod tests {
         let s = Stamps::collect(&t.0, Some(&config), Some(&opts));
         t.write("package-lock.json", r#"{"lockfileVersion":3}"#);
         assert_eq!(s.check(), Some(Kind::Lockfile));
+        // A workspace file appearing at the root, or changing: what the
+        // workspace's packages are, and how they are linked.
+        for name in ["pnpm-workspace.yaml", ".yarnrc.yml"] {
+            let s = Stamps::collect(&t.0, Some(&config), Some(&opts));
+            t.write(name, "");
+            assert_eq!(s.check(), Some(Kind::Config), "{name}");
+            let s = Stamps::collect(&t.0, Some(&config), Some(&opts));
+            t.write(name, "packages: [a]");
+            assert_eq!(s.check(), Some(Kind::Config), "{name}");
+        }
+        let s = Stamps::collect(&t.0, Some(&config), Some(&opts));
         // A config change outweighs a lockfile change.
+        t.write("package-lock.json", "{}");
         t.write("elsewhere/rules.toml", "[options]");
         assert_eq!(s.check(), Some(Kind::Config));
         // Files that don't exist yet are polled too.
@@ -267,5 +298,26 @@ mod tests {
         let s = Stamps::collect(&t.0, Some(&config), Some(&opts));
         t.write("README.md", "hi");
         assert_eq!(s.check(), None);
+    }
+
+    /// A base in one of the project's own workspace packages is read from
+    /// the package's directory before an install links it: it is polled
+    /// there, with the bases it extends in turn.
+    #[test]
+    fn follows_an_extends_chain_through_an_uninstalled_workspace_package() {
+        let t = Tmp::new("extends-workspace");
+        t.write("package.json", r#"{ "workspaces": ["packages/*"] }"#);
+        t.write("tsconfig.json", r#"{ "extends": "@acme/tsconfig/base.json" }"#);
+        t.write("packages/tsconfig/package.json", r#"{ "name": "@acme/tsconfig" }"#);
+        t.write("packages/tsconfig/base.json", r#"{ "extends": "./paths" }"#);
+        t.write("packages/tsconfig/paths.json", r#"{ "compilerOptions": { "paths": { "~/*": ["./src/*"] } } }"#);
+        for file in ["packages/tsconfig/base.json", "packages/tsconfig/paths.json"] {
+            let s = Stamps::collect(&t.0, None, None);
+            assert_eq!(s.check(), None);
+            assert!(s.paths().any(|p| p == t.0.join(file)), "{file}: {:?}", s.paths().collect::<Vec<_>>());
+            t.write(file, r#"{ "compilerOptions": { "paths": { "~/*": ["./lib/*"] }, "strict": true } }"#);
+            assert_eq!(s.check(), Some(Kind::Config), "{file}");
+            t.write("packages/tsconfig/base.json", r#"{ "extends": "./paths" }"#);
+        }
     }
 }

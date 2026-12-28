@@ -1,0 +1,8 @@
+{
+  "compilerOptions": {
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "baseUrl": ".",
+    "paths": { "@lib/*": ["./lib/*"], "tiny": ["./lib/tiny.ts"], "twice": ["./lib/twice", "./lib/twice/index.ts"], "linked": ["./packages/linked/src"] }
+  }
+}

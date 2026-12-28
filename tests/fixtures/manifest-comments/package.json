@@ -1,0 +1,7 @@
+// #docregion collection
+{
+  "name": "manifest-comments",
+  "version": "0.0.1",
+  // #enddocregion collection
+  "private": true,
+}

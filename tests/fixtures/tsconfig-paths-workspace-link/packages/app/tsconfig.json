@@ -1,0 +1,13 @@
+{
+  "compilerOptions": {
+    "paths": {
+      // The vendored copy, through the link an install makes for the dependency.
+      "vue": ["./node_modules/@acme/vendors/vue"],
+      "gone": ["./node_modules/@acme/vendors/gone"],
+      // Not a dependency of this package: nothing links it here.
+      "other": ["./node_modules/@acme/other/index"]
+    }
+  },
+  "include": ["src"],
+  "exclude": ["src/**/*.spec.ts"]
+}

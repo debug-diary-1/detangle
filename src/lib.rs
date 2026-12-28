@@ -10,6 +10,7 @@ pub mod dotenv;
 pub mod fix;
 pub mod graph;
 pub mod groups;
+pub mod infer;
 pub mod live;
 pub mod migrate;
 mod project;
@@ -21,6 +22,7 @@ pub mod stamps;
 pub mod tsconfig_fallback;
 pub mod tui;
 pub mod watch;
+mod workspaces;
 
 pub use project::{Analysis, CacheArgs, FileViolation, Project};
 
