@@ -952,6 +952,9 @@ fn pnpm_catalogs(yaml: &str) -> HashMap<String, HashMap<String, String>> {
 #[derive(Default)]
 struct Catalogs {
     by_root: HashMap<OsString, HashMap<String, HashMap<String, String>>>,
+    /// The workspace root of each directory asked about: a package.json
+    /// can take every one of its dependencies from a catalog.
+    root_of: HashMap<OsString, Option<PathBuf>>,
 }
 
 impl Catalogs {
@@ -959,7 +962,11 @@ impl Catalogs {
     /// `catalog:`) stands for, for the dependency `name` of a package.json
     /// in `dir`: read from the nearest pnpm-workspace.yaml at or above it.
     fn range(&mut self, dir: &Path, catalog: &str, name: &str) -> Option<String> {
-        let root = dir.ancestors().find(|d| d.join("pnpm-workspace.yaml").is_file())?;
+        let root = self
+            .root_of
+            .entry(dir.as_os_str().to_os_string())
+            .or_insert_with(|| dir.ancestors().find(|d| d.join("pnpm-workspace.yaml").is_file()).map(Path::to_path_buf))
+            .as_deref()?;
         let catalogs = self.by_root.entry(root.as_os_str().to_os_string()).or_insert_with(|| {
             pnpm_catalogs(&std::fs::read_to_string(root.join("pnpm-workspace.yaml")).unwrap_or_default())
         });
