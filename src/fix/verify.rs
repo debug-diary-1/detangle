@@ -308,15 +308,29 @@ mod tests {
     /// to the system: the check and what it started end.
     #[test]
     fn a_job_that_closes_ends_the_check_and_what_it_started() {
-        let run = |seconds: u32| {
-            let mut cmd = shell(&format!("ping -n {seconds} 127.0.0.1"));
+        // `cmd` idles until the flag file is there, which is written once
+        // `cmd` is in its job: the long `ping` it then starts is in the job
+        // for certain. That `ping` has started when it is heard from; the
+        // idling ones before it write nowhere and don't hold the pipe.
+        let flag = |n: u32| std::env::temp_dir().join(format!("detangle-job-flag-{}-{n}", std::process::id()));
+        let run = |seconds: u32, flag: &Path| {
+            let _ = std::fs::remove_file(flag);
+            let wait = format!("(for /L %i in (1,1,60) do @if not exist \"{}\" ping -n 2 127.0.0.1 >NUL)", flag.display());
+            let mut cmd = shell(&format!("{wait} & ping -n {seconds} 127.0.0.1"));
             cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
             cmd.spawn().unwrap()
         };
-        let t = Instant::now();
-        let mut check = run(30);
+        let hear = |check: &mut std::process::Child| {
+            let mut first = [0u8; 1];
+            check.stdout.as_mut().unwrap().read_exact(&mut first).unwrap();
+        };
+
+        let at = flag(0);
+        let mut check = run(30, &at);
         let job = Job::over(&check).expect("a job");
-        std::thread::sleep(std::time::Duration::from_secs(1));
+        std::fs::write(&at, "").unwrap();
+        hear(&mut check);
+        let t = Instant::now();
         drop(job);
         // The pipe ends when `cmd` and its `ping` are both gone: long
         // before the half minute the pings would take. (How the processes
@@ -325,13 +339,18 @@ mod tests {
         check.stdout.take().unwrap().read_to_end(&mut said).unwrap();
         let _ = check.wait();
         assert!(t.elapsed() < std::time::Duration::from_secs(15), "took {:?}", t.elapsed());
+        let _ = std::fs::remove_file(&at);
 
         // Released, the job ends nothing.
-        let mut check = run(5);
+        let at = flag(1);
+        let mut check = run(8, &at);
         Job::over(&check).expect("a job").release();
+        std::fs::write(&at, "").unwrap();
+        hear(&mut check);
         std::thread::sleep(std::time::Duration::from_secs(1));
         assert!(check.try_wait().unwrap().is_none(), "the check was ended");
         check.kill().unwrap();
         let _ = check.wait();
+        let _ = std::fs::remove_file(&at);
     }
 }
