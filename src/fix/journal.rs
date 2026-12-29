@@ -93,27 +93,124 @@ pub struct Journal {
     recorded: HashSet<String>,
 }
 
-/// Where the journal of the project at `root` lives: in the user's cache
-/// directory, else in the project. Never somewhere another user can write:
-/// the journal says which files to write on the next run.
-pub fn location(root: &Path) -> PathBuf {
-    // The same place whatever the project holds at the moment: not in
-    // node_modules, which an install replaces and which comes and goes.
-    let root = &dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+/// Where the journal of a project lives.
+pub struct Place {
+    pub path: PathBuf,
+    /// In `fix`'s own directory under the user's cache directory, rather
+    /// than in the project.
+    pub private: bool,
+}
+
+/// `fix`'s directory in the user's cache directory, if there is one.
+pub fn cache_dir() -> Option<PathBuf> {
     let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from).filter(|p| p.is_absolute());
     let cache = if cfg!(windows) {
         var("LOCALAPPDATA")
     } else {
         var("XDG_CACHE_HOME").or_else(|| var("HOME").map(|h| h.join(".cache")))
     };
-    match cache {
+    cache.map(|dir| dir.join("detangle"))
+}
+
+/// Where the journal of the project at `root` lives: in the user's cache
+/// directory, else in the project. Never somewhere another user can write
+/// (`trusted_dir`, `trusted_file`): the journal says which files to write
+/// on the next run.
+pub fn location(root: &Path) -> Place {
+    // The same place whatever the project holds at the moment: not in
+    // node_modules, which an install replaces and which comes and goes.
+    let root = &dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    match cache_dir() {
         Some(dir) => {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             root.hash(&mut h);
-            dir.join("detangle").join(format!("fix-progress-{:016x}.jsonl", h.finish()))
+            Place { path: dir.join(format!("fix-progress-{:016x}.jsonl", h.finish())), private: true }
         }
-        None => root.join(".detangle-fix-progress.jsonl"),
+        None => Place { path: root.join(".detangle-fix-progress.jsonl"), private: false },
     }
+}
+
+/// What is wrong with the owner or the mode of something only the current
+/// user should be able to write, if anything.
+#[cfg(unix)]
+fn not_mine(m: &std::fs::Metadata) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: `geteuid` only reads the process's credentials; it cannot fail.
+    let me = unsafe { libc::geteuid() };
+    if m.uid() != me {
+        return Some(format!("it belongs to another user (uid {})", m.uid()));
+    }
+    (m.mode() & 0o022 != 0).then(|| format!("other users can write to it (mode {:o})", m.mode() & 0o7777))
+}
+
+/// Makes the directory `fix` keeps its progress in, for the owner only, and
+/// refuses one that someone else owns or can write to: they could put a
+/// journal there, and a journal says which files to write. A symlink to a
+/// directory is as good as what it points to.
+///
+/// Windows: no check. `%LOCALAPPDATA%` is inside the user's profile, which
+/// other users can't write to unless its permissions were changed by hand.
+pub fn trusted_dir(dir: &Path) -> Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir).with_context(|| format!("creating {}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        let m = std::fs::metadata(dir).with_context(|| format!("reading {}", dir.display()))?;
+        if let Some(why) = not_mine(&m) {
+            anyhow::bail!(
+                "`detangle fix` keeps its progress in {}, but {why}, so what is in it can't be trusted.
+                 Make the directory yours alone (`chmod go-w` on a directory you own), or set XDG_CACHE_HOME to one that is",
+                dir.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Opens an existing journal for reading, refusing one that someone else
+/// could have written: a symlink, a file of another user, or one others can
+/// write to. Checked on the open file, so it can't be swapped in between.
+fn open_trusted(path: &Path) -> Result<Option<std::fs::File>> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let refuse = |why: &str| {
+        anyhow::anyhow!(
+            "{} is the progress of an interrupted `detangle fix` and says which files to write, but {why}, so it can't be trusted.
+             Delete it and run `detangle fix` again",
+            path.display()
+        )
+    };
+    let file = match options.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        // What O_NOFOLLOW says about a symlink.
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) || e.raw_os_error() == Some(libc::EMLINK) => return Err(refuse("it is a symbolic link")),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    #[cfg(unix)]
+    {
+        let m = file.metadata().with_context(|| format!("reading {}", path.display()))?;
+        if !m.is_file() {
+            return Err(refuse("it is not a regular file"));
+        }
+        if let Some(why) = not_mine(&m) {
+            return Err(refuse(&why));
+        }
+    }
+    let _ = refuse;
+    Ok(Some(file))
 }
 
 /// A journalled path stays inside the project.
@@ -124,11 +221,10 @@ pub fn inside(path: &str) -> bool {
 
 pub fn load(path: &Path) -> Result<Option<Loaded>> {
     // Bytes, not a string: a write cut short can end inside a character.
-    let text = match std::fs::read(path) {
-        Ok(t) => String::from_utf8_lossy(&t).into_owned(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
-    };
+    let Some(mut file) = open_trusted(path)? else { return Ok(None) };
+    let mut bytes = vec![];
+    std::io::Read::read_to_end(&mut file, &mut bytes).with_context(|| format!("reading {}", path.display()))?;
+    let text = String::from_utf8_lossy(&bytes).into_owned();
     let mut l = Loaded::default();
     for line in text.lines() {
         if line.trim().is_empty() {
@@ -170,14 +266,28 @@ pub fn load(path: &Path) -> Result<Option<Loaded>> {
 
 /// Holds the project for one run: a lock on a file beside the journal,
 /// which the system releases when the run ends, however it ends.
-pub fn lock(journal: &Path) -> Result<std::fs::File> {
+pub fn lock(place: &Place) -> Result<std::fs::File> {
+    let journal = &place.path;
     if let Some(dir) = journal.parent() {
-        std::fs::create_dir_all(dir)?;
+        if place.private {
+            trusted_dir(dir)?;
+        } else {
+            // The project itself: who can write there can change the code
+            // the checks run, journal or no journal.
+            std::fs::create_dir_all(dir)?;
+        }
     }
     let mut name = journal.file_name().unwrap_or_default().to_os_string();
     name.push(".lock");
     let path = journal.with_file_name(name);
-    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).with_context(|| format!("opening {}", path.display()))?;
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(&path).with_context(|| format!("opening {}", path.display()))?;
     match file.try_lock() {
         Ok(()) => Ok(file),
         Err(std::fs::TryLockError::WouldBlock) => anyhow::bail!("another `detangle fix` is running on this project; wait for it to finish"),
@@ -207,7 +317,7 @@ impl Journal {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
         let file = options.open(path).with_context(|| format!("opening {}", path.display()))?;
         // One that was already there too.
@@ -288,16 +398,73 @@ mod tests {
     fn the_journal_is_in_one_place_whether_or_not_packages_are_installed() {
         let dir = std::env::temp_dir().join(format!("detangle-journal-place-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let before = location(&dir);
+        let before = location(&dir).path;
         std::fs::create_dir_all(dir.join("node_modules/.cache/detangle")).unwrap();
-        assert_eq!(location(&dir), before);
+        assert_eq!(location(&dir).path, before);
         assert!(!before.starts_with(dir.join("node_modules")));
         // Holding the lock, a second one for the project is refused.
-        let journal = dir.join("lock-test/j.jsonl");
+        let journal = Place { path: dir.join("lock-test/j.jsonl"), private: true };
         let held = lock(&journal).unwrap();
         assert!(lock(&journal).unwrap_err().to_string().contains("another `detangle fix`"));
         drop(held);
         lock(&journal).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A journal says which files to write: one that another user could
+    /// have put there, or changed, is refused rather than followed.
+    #[cfg(unix)]
+    #[test]
+    fn refuses_a_journal_or_a_directory_others_can_write() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path, m: u32| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        let dir = std::env::temp_dir().join(format!("detangle-journal-trust-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let place = Place { path: dir.join("cache/detangle/j.jsonl"), private: true };
+        let own = place.path.parent().unwrap().to_path_buf();
+        // The directory is made for the owner only, whatever the umask.
+        drop(lock(&place).unwrap());
+        assert_eq!(std::fs::metadata(&own).unwrap().permissions().mode() & 0o777, 0o700);
+        let header = Header { version: 1, dry_run: false, only: vec![], checks: vec![] };
+        drop(Journal::open(&place.path, &header, None).unwrap());
+        assert!(load(&place.path).unwrap().is_some());
+
+        // A directory others can write to.
+        for open in [0o777, 0o770, 0o720] {
+            mode(&own, open);
+            let e = lock(&place).unwrap_err().to_string();
+            assert!(e.contains("other users can write to it") && e.contains("can't be trusted"), "{e}");
+        }
+        mode(&own, 0o700);
+        // Reached through a symlink, it is still the directory it is.
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&own, &link).unwrap();
+        let through = Place { path: link.join("j.jsonl"), private: true };
+        drop(lock(&through).unwrap());
+        mode(&own, 0o777);
+        assert!(lock(&through).is_err());
+        mode(&own, 0o700);
+
+        // A journal others can write to.
+        mode(&place.path, 0o666);
+        let e = load(&place.path).err().expect("refused").to_string();
+        assert!(e.contains("other users can write to it") && e.contains("Delete it"), "{e}");
+        mode(&place.path, 0o600);
+        // A journal that is a symlink, even to a file of one's own.
+        let real = own.join("real.jsonl");
+        std::fs::rename(&place.path, &real).unwrap();
+        std::os::unix::fs::symlink(&real, &place.path).unwrap();
+        let e = load(&place.path).err().expect("refused").to_string();
+        assert!(e.contains("symbolic link"), "{e}");
+        // And it is not written through either.
+        assert!(Journal::open(&place.path, &header, Some(&Loaded::default())).is_err());
+        // The project's own directory isn't held to that: only the file is.
+        let shared = dir.join("project");
+        std::fs::create_dir_all(&shared).unwrap();
+        mode(&shared, 0o777);
+        let inside = Place { path: shared.join("j.jsonl"), private: false };
+        drop(lock(&inside).unwrap());
+        mode(&shared, 0o755);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

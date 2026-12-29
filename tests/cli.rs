@@ -4166,14 +4166,83 @@ fn fix_undoes_a_change_the_projects_checks_reject() {
     assert_eq!(std::fs::read_to_string(dir.join("src/a.ts")).unwrap(), TYPE_CYCLE[0].1);
 }
 
+/// Every file and directory under `dir` with what tells a write: contents
+/// and modification time.
+fn fix_snapshot(dir: &std::path::Path) -> Vec<(std::path::PathBuf, Option<Vec<u8>>, std::time::SystemTime)> {
+    let mut found = vec![];
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let e = e.unwrap();
+            let m = e.metadata().unwrap();
+            if m.is_dir() {
+                todo.push(e.path());
+            }
+            found.push((e.path(), m.is_file().then(|| std::fs::read(e.path()).unwrap()), m.modified().unwrap()));
+        }
+    }
+    found.sort();
+    found
+}
+
+/// A dry run plans in a copy: it reports the type-only change and the move,
+/// and the project is byte for byte and timestamp for timestamp what it
+/// was, even with every file read-only.
 #[test]
 fn fix_dry_run_writes_nothing_and_shows_the_diff() {
-    let dir = fix_project("dry-run", TYPE_CYCLE);
-    let (r, err, code) = fix_run(&dir, &["--dry-run"]);
-    assert_eq!(code, 0, "{err}");
-    assert_eq!(r["changes"][0]["status"], "proposed");
-    assert!(r["diff"].as_str().unwrap().contains("+import type { B } from './b';"));
-    assert_eq!(std::fs::read_to_string(dir.join("src/a.ts")).unwrap(), TYPE_CYCLE[0].1);
+    let dir = fix_tree(
+        "dry-run",
+        &[
+            ("src/a.ts", TYPE_CYCLE[0].1),
+            ("src/b.ts", TYPE_CYCLE[1].1),
+            ("lib/a.ts", MOVE_A),
+            ("lib/b.ts", "import { a } from './a';\nimport { pad } from 'pad';\n\nexport const LIMIT = 3;\nexport type Opts = { n: number };\nexport function helper() {\n  return LIMIT;\n}\nexport const b = () => a({ n: pad });\n"),
+            ("node_modules/pad/package.json", r#"{"name":"pad","version":"1.0.0","main":"index.js"}"#),
+            ("node_modules/pad/index.js", "exports.pad = 1;\n"),
+            (".gitignore", "node_modules\n"),
+        ],
+    );
+    let cache = std::env::temp_dir().join(format!("detangle-fix-dry-run-cache-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&cache);
+    #[cfg(unix)]
+    let lock_down = |on: bool| {
+        use std::os::unix::fs::PermissionsExt;
+        for (p, contents, _) in fix_snapshot(&dir) {
+            let mode = match (on, contents.is_some()) {
+                (true, true) => 0o444,
+                (true, false) => 0o555,
+                (false, true) => 0o644,
+                (false, false) => 0o755,
+            };
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+    };
+    #[cfg(unix)]
+    lock_down(true);
+    let before = fix_snapshot(&dir);
+    let out = Command::new(env!("CARGO_BIN_EXE_detangle"))
+        .args(["fix", "--dry-run", "-f", "json"]).current_dir(&dir).env("NO_COLOR", "1")
+        .env("XDG_CACHE_HOME", &cache).env("LOCALAPPDATA", &cache)
+        .env_remove("NODE_ENV").env_remove("BABEL_ENV").output().unwrap();
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    let r: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(before == fix_snapshot(&dir), "the dry run changed the project");
+    #[cfg(unix)]
+    lock_down(false);
+    let changes = r["changes"].as_array().unwrap();
+    assert!(changes.iter().all(|c| c["status"] == "proposed"), "{r}");
+    let kinds: Vec<&str> = changes.iter().map(|c| c["kind"].as_str().unwrap()).collect();
+    assert!(kinds.contains(&"type-only") && kinds.contains(&"move"), "{r}");
+    assert_eq!((r["before"]["cycle_groups"].as_u64(), r["after"]["cycle_groups"].as_u64()), (Some(2), Some(0)), "{r}");
+    let diff = r["diff"].as_str().unwrap();
+    assert!(diff.contains("+import type { B } from './b';"), "{diff}");
+    assert!(diff.contains("+++ b/lib/a.ts") && diff.contains("+export const LIMIT = 3;"), "{diff}");
+    // The report is about the project, not about the copy, and the copy is gone.
+    assert_eq!(std::path::Path::new(r["root"].as_str().unwrap()), dunce::canonicalize(&dir).unwrap());
+    let left: Vec<_> = std::fs::read_dir(cache.join("detangle")).unwrap().map(|e| e.unwrap().file_name()).filter(|n| n.to_string_lossy().starts_with("dry-run-")).collect();
+    assert!(left.is_empty(), "{left:?}");
+    let _ = std::fs::remove_dir_all(&cache);
 }
 
 #[test]
@@ -4778,6 +4847,50 @@ fn fix_restart_puts_an_interrupted_runs_files_back() {
     assert_eq!(fix_file(&dir, "src/a.ts"), TYPE_CYCLE[0].1);
     let (_, err, code) = fix_raw(&dir, &["--dry-run"], &[]);
     assert_eq!(code, Some(0), "{err}");
+}
+
+/// Putting the files back needs no check command: `--restart` does it
+/// before it looks for one.
+#[cfg(unix)]
+#[test]
+fn fix_restart_puts_the_files_back_before_it_looks_for_the_checks() {
+    let dir = fix_project("restart-no-checks", TYPE_CYCLE);
+    fix_counting_check(&dir, 2, "false");
+    assert_eq!(fix_raw(&dir, CHECKED, &[]).2, None);
+    assert!(fix_file(&dir, "src/a.ts").contains("import type"));
+    let (_, err, code) = fix_raw(&dir, &["--restart"], &[]);
+    assert_ne!(code, Some(0));
+    assert!(err.contains("no typecheck command found"), "{err}");
+    assert_eq!(fix_file(&dir, "src/a.ts"), TYPE_CYCLE[0].1);
+    // And nothing is left to continue.
+    let (r, err, code) = fix_raw(&dir, CHECKED, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(!err.contains("continuing"), "{err}");
+    assert_eq!(r["changes"][0]["status"], "kept");
+}
+
+/// A continued run judges the changes it had made by the graph as it is
+/// now: one that no longer improves it (here the cycle went away by hand,
+/// in a file the run hadn't touched) is taken back out.
+#[cfg(unix)]
+#[test]
+fn fix_judges_an_interrupted_runs_changes_again() {
+    let dir = fix_project("rejudged", TYPE_CYCLE);
+    fix_counting_check(&dir, 2, "false");
+    assert_eq!(fix_raw(&dir, CHECKED, &[]).2, None);
+    assert!(fix_file(&dir, "src/a.ts").contains("import type"));
+    std::fs::write(dir.join("src/b.ts"), "export interface B { n: number }\nexport const b = 2;\n").unwrap();
+    let (r, err, code) = fix_raw(&dir, CHECKED, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(err.contains("continuing an interrupted fix: 0 change(s) so far"), "{err}");
+    assert_eq!(r["changes"].as_array().unwrap().len(), 1, "{r}");
+    assert_eq!(r["changes"][0]["status"], "rejected");
+    assert!(r["changes"][0]["reason"].as_str().unwrap().contains("no longer improves"), "{r}");
+    assert_eq!(fix_file(&dir, "src/a.ts"), TYPE_CYCLE[0].1);
+    assert_eq!(r["diff"], serde_json::Value::Null);
+    let (_, err, code) = fix_raw(&dir, CHECKED, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(!err.contains("continuing"), "{err}");
 }
 
 #[cfg(unix)]

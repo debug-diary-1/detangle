@@ -10,12 +10,14 @@
 //! bisection, undone and never proposed again.
 //!
 //! Progress is journalled (`journal`), so an interrupted run continues
-//! where it stopped the next time `detangle fix` runs.
+//! where it stopped the next time `detangle fix` runs. A dry run plans in a
+//! copy of the project (`mirror`) and writes nothing to the project.
 
 pub mod barrel;
 pub mod decls;
 pub mod exports;
 pub mod journal;
+pub mod mirror;
 pub mod model;
 pub mod move_decl;
 pub mod type_only;
@@ -72,7 +74,7 @@ pub struct Options {
     pub cache: CacheArgs,
     pub typecheck: Wanted,
     pub test: Wanted,
-    /// Report what would change and leave the files alone.
+    /// Report what would change, planning in a copy: the project is only read.
     pub dry_run: bool,
     /// Strategies to use (empty: all).
     pub only: Vec<String>,
@@ -120,6 +122,7 @@ pub struct Report {
 }
 
 /// The state of the graph a rewrite is judged by.
+#[derive(Clone)]
 struct State {
     metrics: Metrics,
     /// (rule, from, to) of every violation that isn't a cycle.
@@ -214,6 +217,9 @@ struct Fixer {
     /// pass once more before this run ends, in case something they read
     /// changed in between.
     unconfirmed: bool,
+    /// A change of the interrupted run that the graph no longer accepts:
+    /// rejected once the journal is open.
+    stale: Option<Candidate>,
     applied: Vec<Applied>,
     rejected: HashSet<String>,
     changes: Vec<Change>,
@@ -561,15 +567,10 @@ impl Fixer {
     }
 }
 
-/// Puts back what an interrupted run left and loads its progress into
-/// `fixer`. With `restart`, only puts the files back.
-fn resume(fixer: &mut Fixer, l: journal::Loaded, header: &journal::Header, at: &Path, restart: bool) -> Result<Option<State>> {
-    let root = fixer.root.clone();
-    let again = "run `detangle fix --restart` to put the files back as they were and start over";
-    let restart = restart || l.header.as_ref().is_some_and(|h| h.dry_run);
-    if !restart && l.header.as_ref() != Some(header) {
-        bail!("an interrupted `detangle fix` ran with other rewrites or check commands; run it the same way to continue, or {again}");
-    }
+/// The files an interrupted run touched, as they were before it, after
+/// making sure that putting them back overwrites nothing but what `fix`
+/// itself wrote.
+fn originals(root: &Path, l: &journal::Loaded, at: &Path) -> Result<Vec<(PathBuf, Option<String>)>> {
     let paths = l.originals.iter().map(|(p, _)| p).chain(l.applied.iter().flat_map(|r| r.writes.iter().map(|(p, _)| p)));
     if let Some(p) = paths.into_iter().find(|p| !journal::inside(p)) {
         bail!("{} names a file outside the project ({p}); delete it and run `detangle fix` again", at.display());
@@ -584,21 +585,41 @@ fn resume(fixer: &mut Fixer, l: journal::Loaded, header: &journal::Header, at: &
             );
         }
     }
-    let originals: Vec<(PathBuf, Option<String>)> = l.originals.iter().map(|(p, c)| (root.join(p), c.clone())).collect();
+    Ok(l.originals.iter().map(|(p, c)| (root.join(p), c.clone())).collect())
+}
+
+const AGAIN: &str = "run `detangle fix --restart` to put the files back as they were and start over";
+
+/// Puts back what an interrupted run left and loads its progress into
+/// `fixer`: its changes are made again, each one judged by the graph as it
+/// is now.
+fn resume(fixer: &mut Fixer, l: journal::Loaded, at: &Path) -> Result<State> {
+    let root = fixer.root.clone();
+    let originals = originals(&root, &l, at)?;
     fixer.put(&originals)?;
-    if restart {
-        return Ok(None);
-    }
     fixer.attempted = originals.iter().cloned().collect();
     fixer.original = originals.into_iter().collect();
     fixer.unconfirmed = true;
     let before = State::of(&fixer.analyze()?);
+    let mut state = before.clone();
     for r in l.applied {
-        let kind = static_kind(&r.kind).with_context(|| format!("the interrupted run used a rewrite this version doesn't have ({}); {again}", r.kind))?;
+        let kind = static_kind(&r.kind).with_context(|| format!("the interrupted run used a rewrite this version doesn't have ({}); {AGAIN}", r.kind))?;
         let writes: Vec<(PathBuf, Option<String>)> = r.writes.into_iter().map(|(p, c)| (root.join(p), c)).collect();
-        let previous = writes.iter().map(|(p, _)| (p.clone(), std::fs::read_to_string(p).ok())).collect();
+        let previous: Vec<(PathBuf, Option<String>)> = writes.iter().map(|(p, _)| (p.clone(), std::fs::read_to_string(p).ok())).collect();
         fixer.put(&writes)?;
-        fixer.applied.push(Applied { candidate: Candidate { kind, key: r.key, summary: r.summary, writes }, previous });
+        let candidate = Candidate { kind, key: r.key, summary: r.summary, writes };
+        // The rules, or code the run didn't touch, may have changed since:
+        // a change is kept on the same terms as a new one. One that no
+        // longer passes goes, and so does what was planned on top of it.
+        let next = State::of(&fixer.analyze()?);
+        let written: BTreeSet<String> = candidate.writes.iter().map(|(p, _)| fixer.rel(p)).collect();
+        if !next.improves_on(&state, &written) {
+            fixer.put(&previous)?;
+            fixer.stale = Some(candidate);
+            break;
+        }
+        state = next;
+        fixer.applied.push(Applied { candidate, previous });
     }
     for (key, shown) in l.rejected {
         fixer.rejected.insert(key);
@@ -610,22 +631,14 @@ fn resume(fixer: &mut Fixer, l: journal::Loaded, header: &journal::Header, at: &
     }
     fixer.good = l.good.min(fixer.applied.len());
     fixer.bad = l.bad.filter(|b| b.0 <= fixer.applied.len() && b.0 > fixer.good).map(|(n, check, tail)| (n, if check == "typecheck" { "typecheck" } else { "test" }, tail));
-    Ok(Some(before))
+    Ok(before)
 }
 
-pub fn run(opts: &Options) -> Result<Report> {
-    let project = Project::open(&opts.path, opts.config.as_deref(), opts.mode.as_deref(), &opts.cache)?;
-    let root = project.root().to_path_buf();
-    for o in &opts.only {
-        if !STRATEGIES.iter().any(|(n, _)| n == o) {
-            let names: Vec<&str> = STRATEGIES.iter().map(|(n, _)| *n).collect();
-            bail!("--only {o}: no such rewrite (one of: {})", names.join(", "));
-        }
-    }
+fn fixer(project: Project, opts: &Options) -> Fixer {
     let checkpoint = std::env::var("DETANGLE_FIX_CHECKPOINT_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(600);
-    let mut fixer = Fixer {
+    Fixer {
+        root: project.root().to_path_buf(),
         project,
-        root: root.clone(),
         original: HashMap::new(),
         applied: vec![],
         rejected: HashSet::new(),
@@ -634,79 +647,142 @@ pub fn run(opts: &Options) -> Result<Report> {
         attempted: HashMap::new(),
         dry_run: opts.dry_run,
         unconfirmed: false,
+        stale: None,
         journal: None,
         good: 0,
         bad: None,
         since_check: std::time::Instant::now(),
         checkpoint: std::time::Duration::from_secs(checkpoint),
-    };
-    let at = journal::location(&root);
-    // One run a project at a time, from before the journal is read until
-    // this one is done: two would take each other's journal and files.
-    let _lock = journal::lock(&at)?;
-    let mut left = journal::load(&at)?;
-    let interrupted_dry_run = left.as_ref().is_some_and(|l| l.header.as_ref().is_some_and(|h| h.dry_run));
-    if opts.dry_run && left.is_some() && !opts.restart && !interrupted_dry_run {
-        bail!("a `detangle fix` on this project was interrupted; run `detangle fix` to continue it, or `detangle fix --restart` to put the files back and start over");
     }
-    let mut checks: Vec<Check> = vec![];
-    if !opts.dry_run {
-        checks.extend(verify::resolve("typecheck", &opts.typecheck, &root)?);
-        checks.extend(verify::resolve("test", &opts.test, &root)?);
-    }
-    let header = journal::Header { version: 1, dry_run: opts.dry_run, only: opts.only.clone(), checks: checks.iter().map(|c| c.command.clone()).collect() };
-    if (opts.restart || interrupted_dry_run)
-        && let Some(l) = left.take()
-    {
-        resume(&mut fixer, l, &header, &at, true)?;
-        let _ = std::fs::remove_file(&at);
-    }
-    // The checks run on the untouched tree in every run, a continued one
-    // too: what they read may have changed since.
-    let baselined = false;
-    let mut resumed = None;
-    if let Some(l) = left {
-        resumed = Some(journal::Loaded { originals: l.originals.clone(), ..Default::default() });
-        let before = resume(&mut fixer, l, &header, &at, false)?.expect("not a restart");
-        eprintln!(
-            "continuing an interrupted fix: {} change(s) so far, {} of them checked (--restart starts over)",
-            fixer.applied.len(),
-            fixer.good
-        );
-        fixer.since_check = std::time::Instant::now();
-        return finish(opts, fixer, before, checks, header, at, resumed, baselined);
-    }
-    let before = State::of(&fixer.analyze()?);
-    finish(opts, fixer, before, checks, header, at, resumed, baselined)
 }
 
-#[allow(clippy::too_many_arguments)]
+const INTERRUPTED: &str =
+    "a `detangle fix` on this project was interrupted; run `detangle fix` to continue it, or `detangle fix --restart` to put the files back and start over";
+
+pub fn run(opts: &Options) -> Result<Report> {
+    for o in &opts.only {
+        if !STRATEGIES.iter().any(|(n, _)| n == o) {
+            let names: Vec<&str> = STRATEGIES.iter().map(|(n, _)| *n).collect();
+            bail!("--only {o}: no such rewrite (one of: {})", names.join(", "));
+        }
+    }
+    if opts.dry_run {
+        return dry_run(opts);
+    }
+    let project = Project::open(&opts.path, opts.config.as_deref(), opts.mode.as_deref(), &opts.cache)?;
+    let root = project.root().to_path_buf();
+    let mut fixer = fixer(project, opts);
+    let place = journal::location(&root);
+    let at = place.path.clone();
+    // One run a project at a time, from before the journal is read until
+    // this one is done: two would take each other's journal and files.
+    let _lock = journal::lock(&place)?;
+    let mut left = journal::load(&at)?;
+    // What a dry run of an earlier version left is only ever put back.
+    let left_by_dry_run = left.as_ref().is_some_and(|l| l.header.as_ref().is_some_and(|h| h.dry_run));
+    if (opts.restart || left_by_dry_run)
+        && let Some(l) = left.take()
+    {
+        // Before the check commands are looked for: putting files back
+        // needs none.
+        let originals = originals(&root, &l, &at)?;
+        fixer.put(&originals)?;
+        let _ = std::fs::remove_file(&at);
+    }
+    let mut checks: Vec<Check> = vec![];
+    checks.extend(verify::resolve("typecheck", &opts.typecheck, &root)?);
+    checks.extend(verify::resolve("test", &opts.test, &root)?);
+    let header = journal::Header { version: 1, dry_run: false, only: opts.only.clone(), checks: checks.iter().map(|c| c.command.clone()).collect() };
+    // The checks run on the untouched tree in every run, a continued one
+    // too: what they read may have changed since.
+    let mut resumed = None;
+    let before = match left {
+        Some(l) => {
+            if l.header.as_ref() != Some(&header) {
+                bail!("an interrupted `detangle fix` ran with other rewrites or check commands; run it the same way to continue, or {AGAIN}");
+            }
+            resumed = Some(journal::Loaded { originals: l.originals.clone(), ..Default::default() });
+            let before = resume(&mut fixer, l, &at)?;
+            eprintln!(
+                "continuing an interrupted fix: {} change(s) so far, {} of them checked (--restart starts over)",
+                fixer.applied.len(),
+                fixer.good
+            );
+            fixer.since_check = std::time::Instant::now();
+            before
+        }
+        None => State::of(&fixer.analyze()?),
+    };
+    finish(fixer, before, checks, header, at, resumed)
+}
+
+/// Plans in a copy of the project (`mirror`) and reports what a run would
+/// try: the project's own files are only read.
+fn dry_run(opts: &Options) -> Result<Report> {
+    let dir = dunce::canonicalize(&opts.path).with_context(|| format!("{} not found", opts.path.display()))?;
+    if !dir.is_dir() {
+        bail!("{} is not a directory", opts.path.display());
+    }
+    let root = crate::config::find_root(&dir);
+    let place = journal::location(&root);
+    // Not while a run is changing the files, nor on what one left half-done.
+    let _lock = journal::lock(&place)?;
+    if let Some(l) = journal::load(&place.path)? {
+        if !opts.restart {
+            bail!("{INTERRUPTED}");
+        }
+        // `--restart` is the one thing that writes: what the interrupted run changed goes back.
+        for (p, c) in originals(&root, &l, &place.path)? {
+            write(&p, c.as_deref())?;
+        }
+        let _ = std::fs::remove_file(&place.path);
+    }
+    let scratch = match journal::cache_dir() {
+        Some(dir) => {
+            journal::trusted_dir(&dir)?;
+            dir
+        }
+        None => std::env::temp_dir(),
+    };
+    mirror::sweep(&scratch);
+    let mirror = mirror::Mirror::of(&root, &scratch)?;
+    let planned = (|| {
+        let config = match &opts.config {
+            Some(c) => Some(mirror.map(&std::path::absolute(c)?)),
+            None => None,
+        };
+        let project = Project::open(&mirror.map(&dir), config.as_deref(), opts.mode.as_deref(), &opts.cache)?;
+        let mut fixer = fixer(project, opts);
+        let before = State::of(&fixer.analyze()?);
+        fixer.plan()?;
+        let after = State::of(&fixer.analyze()?);
+        let kept: Vec<Candidate> = fixer.applied.iter().map(|a| a.candidate.clone()).collect();
+        for c in &kept {
+            fixer.record(c, "proposed", None);
+        }
+        Ok(report(&root, true, &before, &after, vec![], fixer.changes.clone(), fixer.diff()))
+    })();
+    // A message names the project's files, not their copies.
+    planned.map_err(|e: anyhow::Error| anyhow::anyhow!("{}", mirror.unmap(&format!("{e:#}"))))
+}
+
 fn finish(
-    opts: &Options,
     mut fixer: Fixer,
     before: State,
     mut checks: Vec<Check>,
     header: journal::Header,
     at: PathBuf,
     resumed: Option<journal::Loaded>,
-    baselined: bool,
 ) -> Result<Report> {
     let root = fixer.root.clone();
     fixer.journal = Some(journal::Journal::open(&at, &header, resumed.as_ref())?);
-    if opts.dry_run {
-        // A dry run writes each proposal to judge it and puts the files
-        // back; the journal is there for a run that doesn't get that far.
-        let planned = fixer.plan().and_then(|_| Ok((fixer.diff(), State::of(&fixer.analyze()?))));
-        let kept: Vec<Candidate> = fixer.applied.iter().map(|a| a.candidate.clone()).collect();
-        let restored = fixer.restore();
-        let (diff, after) = planned?;
-        restored?;
-        for c in &kept {
-            fixer.record(c, "proposed", None);
+    if let Some(c) = fixer.stale.take() {
+        if let Some(j) = &mut fixer.journal {
+            j.truncated(fixer.applied.len())?;
         }
-        return Ok(report(&root, true, &before, &after, checks, fixer.changes, diff));
+        fixer.reject(&c, Some("the dependency graph no longer improves: the rules or the code changed since the run was interrupted".to_string()))?;
     }
-    if let Err(e) = settle(&mut fixer, &mut checks, baselined) {
+    if let Err(e) = settle(&mut fixer, &mut checks) {
         // Leave the tree as it was rather than half-changed or half-checked.
         // If it can't be put back, the journal stays and says how.
         if let Err(r) = fixer.restore() {
@@ -728,34 +804,32 @@ fn finish(
 
 /// Plans the changes and has the checks judge them. On an error the caller
 /// puts the tree back.
-fn settle(fixer: &mut Fixer, checks: &mut [Check], baselined: bool) -> Result<()> {
+fn settle(fixer: &mut Fixer, checks: &mut [Check]) -> Result<()> {
     if fixer.bad.is_none() {
         fixer.plan()?;
     }
     if fixer.applied.is_empty() {
         return Ok(());
     }
-    if !baselined {
-        // The checks have to pass on the code as it was, or they can't judge a change.
-        let planned = fixer.rewind(0)?;
-        let root = fixer.root.clone();
-        for c in checks.iter_mut() {
-            let out = c.run(&root)?;
-            c.baseline_ms = out.ms;
-            if !out.ok {
-                bail!(
-                    "`{}` fails before any change, so it can't judge a fix:\n{}\n\nFix it first, or pass a --{} command that passes",
-                    c.command,
-                    out.tail,
-                    c.name
-                );
-            }
+    // The checks have to pass on the code as it was, or they can't judge a change.
+    let planned = fixer.rewind(0)?;
+    let root = fixer.root.clone();
+    for c in checks.iter_mut() {
+        let out = c.run(&root)?;
+        c.baseline_ms = out.ms;
+        if !out.ok {
+            bail!(
+                "`{}` fails before any change, so it can't judge a fix:\n{}\n\nFix it first, or pass a --{} command that passes",
+                c.command,
+                out.tail,
+                c.name
+            );
         }
-        if let Some(j) = &mut fixer.journal {
-            j.baseline(checks.iter().map(|c| c.baseline_ms).collect())?;
-        }
-        fixer.replay(planned)?;
     }
+    if let Some(j) = &mut fixer.journal {
+        j.baseline(checks.iter().map(|c| c.baseline_ms).collect())?;
+    }
+    fixer.replay(planned)?;
     fixer.verify(checks)
 }
 
