@@ -4814,8 +4814,15 @@ fn fix_continues_an_interrupted_run_where_it_stopped() {
     let (_, _, code) = fix_raw(&dir, CHECKED, &[]);
     assert_eq!(code, None, "the run was killed");
     assert!(fix_file(&dir, "src/a.ts").contains("import type"), "the unchecked change is still in the tree");
+    // Killed while it wrote a file, a run leaves the unfinished one beside
+    // it; the next run clears that away, and nothing that only looks like it.
+    std::fs::write(dir.join("src/a.ts.4242-0.detangle-tmp"), "import type { B } fr").unwrap();
+    std::fs::write(dir.join("src/a.ts.mine.detangle-tmp"), "").unwrap();
+    std::fs::write(dir.join("src/c.ts.4242-0.detangle-tmp"), "").unwrap();
     let (r, err, code) = fix_raw(&dir, CHECKED, &[]);
     assert_eq!(code, Some(0), "{err}");
+    assert!(!dir.join("src/a.ts.4242-0.detangle-tmp").exists());
+    assert!(dir.join("src/a.ts.mine.detangle-tmp").exists() && dir.join("src/c.ts.4242-0.detangle-tmp").exists());
     assert!(err.contains("continuing an interrupted fix: 1 change(s) so far, 0 of them checked"), "{err}");
     assert_eq!(r["before"]["cycle_groups"], 1, "measured on the files as they were before the first run");
     assert_eq!(r["after"]["cycle_groups"], 0);

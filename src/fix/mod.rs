@@ -240,6 +240,9 @@ fn static_kind(kind: &str) -> Option<&'static str> {
     STRATEGIES.iter().map(|(n, _)| *n).find(|n| *n == kind)
 }
 
+/// How the name of a file being written ends, until it replaces the real one.
+const TMP: &str = ".detangle-tmp";
+
 /// Writes (or, with `None`, removes) a file. The new contents replace the
 /// old in one step, so a run that is killed leaves the file whole: as it
 /// was or as it was meant to be.
@@ -253,7 +256,7 @@ fn write(path: &Path, contents: Option<&str>) -> Result<()> {
             let (tmp, mut file) = (0u32..)
                 .find_map(|n| {
                     let mut name = path.file_name().unwrap_or_default().to_os_string();
-                    name.push(format!(".{}-{n}.detangle-tmp", std::process::id()));
+                    name.push(format!(".{}-{n}{TMP}", std::process::id()));
                     let tmp = path.with_file_name(name);
                     let mut options = std::fs::OpenOptions::new();
                     options.write(true).create_new(true);
@@ -569,7 +572,7 @@ impl Fixer {
 
 /// The files an interrupted run touched, as they were before it, after
 /// making sure that putting them back overwrites nothing but what `fix`
-/// itself wrote.
+/// itself wrote, and clearing away what it left half-written.
 fn originals(root: &Path, l: &journal::Loaded, at: &Path) -> Result<Vec<(PathBuf, Option<String>)>> {
     let paths = l.originals.iter().map(|(p, _)| p).chain(l.applied.iter().flat_map(|r| r.writes.iter().map(|(p, _)| p)));
     if let Some(p) = paths.into_iter().find(|p| !journal::inside(p)) {
@@ -583,6 +586,19 @@ fn originals(root: &Path, l: &journal::Loaded, at: &Path) -> Result<Vec<(PathBuf
                  Put the file back (or delete {} to keep the tree as it is), then run `detangle fix` again",
                 at.display()
             );
+        }
+    }
+    // A run killed in the middle of a write leaves the file it was writing
+    // beside the one it was to replace (`write`): no part of the project.
+    for p in l.written.keys().filter(|p| journal::inside(p)) {
+        let path = root.join(p);
+        let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else { continue };
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let theirs = e.file_name();
+            let left = theirs.to_str().and_then(|n| n.strip_prefix(name)).and_then(|n| n.strip_prefix('.')).and_then(|n| n.strip_suffix(TMP));
+            if left.is_some_and(|id| id.split_once('-').is_some_and(|(pid, n)| [pid, n].iter().all(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())))) {
+                let _ = std::fs::remove_file(e.path());
+            }
         }
     }
     Ok(l.originals.iter().map(|(p, c)| (root.join(p), c.clone())).collect())
