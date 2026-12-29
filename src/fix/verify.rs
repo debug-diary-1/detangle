@@ -318,10 +318,12 @@ mod tests {
         let job = Job::over(&check).expect("a job");
         std::thread::sleep(std::time::Duration::from_secs(1));
         drop(job);
-        // The pipe ends when `cmd` and its `ping` are both gone.
-        let mut said = String::new();
-        check.stdout.take().unwrap().read_to_string(&mut said).unwrap();
-        assert!(!check.wait().unwrap().success());
+        // The pipe ends when `cmd` and its `ping` are both gone: long
+        // before the half minute the pings would take. (How the processes
+        // ended says nothing: a job ends them with the code of a success.)
+        let mut said = Vec::new();
+        check.stdout.take().unwrap().read_to_end(&mut said).unwrap();
+        let _ = check.wait();
         assert!(t.elapsed() < std::time::Duration::from_secs(15), "took {:?}", t.elapsed());
 
         // Released, the job ends nothing.
