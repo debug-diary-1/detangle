@@ -62,7 +62,7 @@ fn shell(command: &str) -> Command {
 /// was started in: the shell, the test runner and its workers. It asks
 /// first and kills a second later; the second round also reaches a process
 /// that was being started while the first went out, which macOS can miss.
-/// Unix only; on Windows a check outlives a killed `fix`.
+/// On Windows a job does this work (`Job`).
 #[cfg(unix)]
 struct Watch {
     watcher: std::process::Child,
@@ -100,6 +100,101 @@ impl Drop for Watch {
     }
 }
 
+/// The Windows way of ending a check with `fix`: the check's process is
+/// put in a job that kills its processes when the last handle to it
+/// closes. Only `fix` holds one, and the system closes it however `fix`
+/// ends. What the check had started in the instant before it joined the
+/// job is not in it.
+#[cfg(windows)]
+struct Job(std::os::windows::io::OwnedHandle);
+
+#[cfg(windows)]
+mod job {
+    use std::ffi::c_void;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        pub fn CreateJobObjectW(attributes: *mut c_void, name: *const u16) -> *mut c_void;
+        pub fn SetInformationJobObject(job: *mut c_void, class: i32, info: *const c_void, len: u32) -> i32;
+        pub fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+    }
+
+    pub const EXTENDED_LIMIT_INFORMATION: i32 = 9;
+    pub const KILL_ON_JOB_CLOSE: u32 = 0x2000;
+
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct BasicLimits {
+        pub per_process_user_time: i64,
+        pub per_job_user_time: i64,
+        pub limit_flags: u32,
+        pub minimum_working_set: usize,
+        pub maximum_working_set: usize,
+        pub active_processes: u32,
+        pub affinity: usize,
+        pub priority_class: u32,
+        pub scheduling_class: u32,
+    }
+
+    /// `JOBOBJECT_EXTENDED_LIMIT_INFORMATION`.
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct ExtendedLimits {
+        pub basic: BasicLimits,
+        pub io_counters: [u64; 6],
+        pub process_memory: usize,
+        pub job_memory: usize,
+        pub peak_process_memory: usize,
+        pub peak_job_memory: usize,
+    }
+}
+
+#[cfg(windows)]
+impl Job {
+    /// A job holding `check`. Without one the check runs as it did before
+    /// there were jobs here.
+    fn over(check: &std::process::Child) -> Option<Job> {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        // SAFETY: no attributes and no name are asked for; the handle that
+        // comes back, when one does, is this process's alone to close.
+        let job = unsafe {
+            let raw = job::CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+            if raw.is_null() {
+                return None;
+            }
+            Job(OwnedHandle::from_raw_handle(raw.cast()))
+        };
+        // SAFETY: both handles are open for the length of the call.
+        let joined = job.limit(job::KILL_ON_JOB_CLOSE) && unsafe { job::AssignProcessToJobObject(job.0.as_raw_handle().cast(), check.as_raw_handle().cast()) } != 0;
+        if !joined {
+            job.limit(0);
+            return None;
+        }
+        Some(job)
+    }
+
+    fn limit(&self, flags: u32) -> bool {
+        use std::os::windows::io::AsRawHandle;
+        let info = job::ExtendedLimits { basic: job::BasicLimits { limit_flags: flags, ..Default::default() }, ..Default::default() };
+        // SAFETY: the handle is open, and `info` is a whole structure of
+        // the kind and size the call is told it gets.
+        unsafe {
+            job::SetInformationJobObject(
+                self.0.as_raw_handle().cast(),
+                job::EXTENDED_LIMIT_INFORMATION,
+                (&raw const info).cast(),
+                std::mem::size_of::<job::ExtendedLimits>() as u32,
+            ) != 0
+        }
+    }
+
+    /// The check is over: what it left running is left running, as on
+    /// other systems, when the handle closes.
+    fn release(self) {
+        self.limit(0);
+    }
+}
+
 impl Check {
     pub fn run(&mut self, root: &Path) -> Result<Outcome> {
         let t = Instant::now();
@@ -114,7 +209,14 @@ impl Check {
             cmd.process_group(w.watcher.id() as i32);
         });
         let child = cmd.spawn().with_context(|| format!("running {}", self.command))?;
-        let out = child.wait_with_output().with_context(|| format!("running {}", self.command))?;
+        #[cfg(windows)]
+        let job = Job::over(&child);
+        let out = child.wait_with_output().with_context(|| format!("running {}", self.command));
+        #[cfg(windows)]
+        if let Some(job) = job {
+            job.release();
+        }
+        let out = out?;
         self.runs += 1;
         let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
         text.push_str(&String::from_utf8_lossy(&out.stderr));
@@ -195,4 +297,62 @@ pub fn resolve(name: &'static str, wanted: &Wanted, root: &Path) -> Result<Optio
         }
     };
     Ok(Some(Check { name, command, runs: 0, baseline_ms: 0 }))
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    /// The handle closing without a release is what `fix` dying looks like
+    /// to the system: the check and what it started end.
+    #[test]
+    fn a_job_that_closes_ends_the_check_and_what_it_started() {
+        // `cmd` idles until the flag file is there, which is written once
+        // `cmd` is in its job: the long `ping` it then starts is in the job
+        // for certain. That `ping` has started when it is heard from; the
+        // idling ones before it write nowhere and don't hold the pipe.
+        let flag = |n: u32| std::env::temp_dir().join(format!("detangle-job-flag-{}-{n}", std::process::id()));
+        let run = |seconds: u32, flag: &Path| {
+            let _ = std::fs::remove_file(flag);
+            let wait = format!("(for /L %i in (1,1,60) do @if not exist \"{}\" ping -n 2 127.0.0.1 >NUL)", flag.display());
+            // Without the flag by then, no long `ping` at all: the test fails
+            // waiting to hear from it rather than pass on one outside the job.
+            let mut cmd = shell(&format!("{wait} & if exist \"{}\" ping -n {seconds} 127.0.0.1", flag.display()));
+            cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+            cmd.spawn().unwrap()
+        };
+        let hear = |check: &mut std::process::Child| {
+            let mut first = [0u8; 1];
+            check.stdout.as_mut().unwrap().read_exact(&mut first).unwrap();
+        };
+
+        let at = flag(0);
+        let mut check = run(30, &at);
+        let job = Job::over(&check).expect("a job");
+        std::fs::write(&at, "").unwrap();
+        hear(&mut check);
+        let t = Instant::now();
+        drop(job);
+        // The pipe ends when `cmd` and its `ping` are both gone: long
+        // before the half minute the pings would take. (How the processes
+        // ended says nothing: a job ends them with the code of a success.)
+        let mut said = Vec::new();
+        check.stdout.take().unwrap().read_to_end(&mut said).unwrap();
+        let _ = check.wait();
+        assert!(t.elapsed() < std::time::Duration::from_secs(15), "took {:?}", t.elapsed());
+        let _ = std::fs::remove_file(&at);
+
+        // Released, the job ends nothing.
+        let at = flag(1);
+        let mut check = run(8, &at);
+        Job::over(&check).expect("a job").release();
+        std::fs::write(&at, "").unwrap();
+        hear(&mut check);
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        assert!(check.try_wait().unwrap().is_none(), "the check was ended");
+        check.kill().unwrap();
+        let _ = check.wait();
+        let _ = std::fs::remove_file(&at);
+    }
 }
