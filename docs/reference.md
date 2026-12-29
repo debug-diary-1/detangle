@@ -26,7 +26,7 @@ detangle graph --collapse '^packages/[^/]+/' -f mermaid             # one node p
 detangle graph --from 'src/main\.ts$' --max-depth 2                 # what the entry imports, 2 steps deep
 detangle graph -f d2 > deps.d2; detangle graph -f csv > matrix.csv    # D2 diagram, adjacency matrix
 detangle fix                    # rewrite imports to remove cycles; kept only if type-check and tests pass
-detangle fix --dry-run --diff   # show what it would change and leave the files as they were
+detangle fix --dry-run --diff   # show what it would change; the project's files are only read
 detangle init                   # write a starter detangle.toml
 detangle init --infer           # the starter, plus rules for the layers the code already follows
 ```
@@ -437,7 +437,7 @@ Problems with the project itself (a config that doesn't load, an add-on that can
 
 ```sh
 detangle fix                                        # the project's type-check and `test` script judge every change
-detangle fix --dry-run --diff                       # what would change; the files end as they were, no check runs
+detangle fix --dry-run --diff                       # what would change; nothing is written, no check runs
 detangle fix --typecheck 'pnpm check' --test 'pnpm vitest run'   # name the commands yourself
 detangle fix --only type-only                       # one kind of rewrite
 detangle fix -f json                                # the report as JSON
@@ -474,7 +474,7 @@ Importing past an index file changes which modules a file loads and in what orde
 | `--no-typecheck` | Keep changes without a type-check |
 | `--test <command>` | The tests. Default: the package.json `test` script |
 | `--no-test` | Keep changes without running tests |
-| `--dry-run` | Report what would change; no check runs, and the files end as they were |
+| `--dry-run` | Report what would change, planning in a private copy; the project's files are only read, and no check runs |
 | `--only <rewrite>` | Use only this rewrite (repeatable) |
 | `--restart` | Discard the progress of an interrupted run: put its files back as they were and start over |
 | `--diff` | Print the unified diff of what was changed (with `--dry-run`: would be) |
@@ -487,7 +487,7 @@ The JSON report:
 | Field | Contents |
 | --- | --- |
 | `root` | The project root |
-| `dry_run` | Whether this was a dry run (the files end as they were) |
+| `dry_run` | Whether this was a dry run (nothing was written) |
 | `before`, `after` | `cycle_groups` (groups of modules that all reach each other), `modules_in_cycles`, `circular_edges` (imports that are part of a cycle) and `violations` (other rule violations between two local modules) |
 | `cycle_groups_removed` | Groups of `before` none of whose modules is in a cycle any more |
 | `checks` | Per check: `name` (`typecheck` or `test`), `command`, `runs` and `baseline_ms` (its time on the untouched code) |
@@ -496,9 +496,13 @@ The JSON report:
 
 An index file in a cycle is taken out of it in one step, all its importers at once, when that leaves fewer imports in cycles; otherwise each importer is tried on its own. When the modules behind the index file import each other for real, going direct would only trade one import through the index file for several between them, and nothing is changed.
 
-**Interrupted runs.** `fix` records its progress as it goes (in your cache directory: `$XDG_CACHE_HOME/detangle` or `~/.cache/detangle`, `%LOCALAPPDATA%\detangle` on Windows; not in `node_modules`, which an install replaces). If it is killed or times out, the tree may hold changes the checks have not passed yet; run `detangle fix` again with the same options and it continues: it puts the files back in a known state, runs the checks on the untouched tree and on what had passed once more (what they read may have changed), and picks up a search for a failing change where it stopped. While it plans for more than ten minutes with unchecked changes it runs the checks on what it has, so a long run always has checked work to return to. It refuses to continue over a file edited since the interruption. `--restart` puts every file back and starts from nothing. One `fix` runs on a project at a time: a second one started meanwhile stops with a message (it holds a lock on a `.lock` file beside the progress file, which the system releases when the run ends).
+**Dry runs.** `--dry-run` never writes to the project. It plans in a copy kept in the cache directory below while it runs: the repository the project is in (up to the directory with `.git`; the project directory when there is none), with files hard-linked where the file system allows it and copied otherwise, and with each entry of a `node_modules` directory linked to the original rather than copied. What the project reads from outside that repository isn't in the copy, so for such a project a dry run can propose something else than a run would do. With `--restart` after an interrupted run, the files that run changed are put back first: that is the one case in which a dry run writes.
 
-`fix` exits 0 when it ran, whether or not cycles remain; run `detangle check` afterwards for the verdict. Run it on a clean working tree: it edits files in place, also during `--dry-run` (which puts them back), and `git diff` is the review.
+**Interrupted runs.** `fix` records its progress as it goes (in your cache directory: `$XDG_CACHE_HOME/detangle` or `~/.cache/detangle`, `%LOCALAPPDATA%\detangle` on Windows; not in `node_modules`, which an install replaces). If it is killed or times out, the checks it was running are stopped with it (on Linux and macOS; on Windows they run to their end), and the tree may hold changes the checks have not passed yet; run `detangle fix` again with the same options and it continues: it puts the files back in a known state, runs the checks on the untouched tree and on what had passed once more (what they read may have changed), and picks up a search for a failing change where it stopped. While it plans for more than ten minutes with unchecked changes it runs the checks on what it has, so a long run always has checked work to return to. It refuses to continue over a file edited since the interruption. The changes it had made are judged by the dependency graph once more, as it is now: one that no longer improves it (the rules or other code changed in between) is undone and reported as rejected, with the changes planned after it. `--restart` puts every file back and starts from nothing; it does that before it looks for the check commands, so it works without them. One `fix` runs on a project at a time: a second one started meanwhile stops with a message (it holds a lock on a `.lock` file beside the progress file, which the system releases when the run ends).
+
+The progress file says which files the next run writes, so `fix` only reads one it can trust. On Linux and macOS the directory in the cache directory is made for you alone (mode 700), and `fix` stops with a message when that directory, or the progress file, belongs to another user or can be written by others, or when the progress file is a symbolic link: delete the file, or make the directory yours alone. On Windows nothing is checked: `%LOCALAPPDATA%` is inside your profile, which other users can't write to unless its permissions were changed. Without a cache directory (neither `XDG_CACHE_HOME` nor `HOME` is set) the progress file is `.detangle-fix-progress.jsonl` in the project root, and only the file is checked: whoever can write to the project can change the code the checks run anyway.
+
+`fix` exits 0 when it ran, whether or not cycles remain; run `detangle check` afterwards for the verdict. Run it on a clean working tree: it edits files in place, and `git diff` is the review.
 
 ## HTML report
 

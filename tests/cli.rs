@@ -4166,14 +4166,88 @@ fn fix_undoes_a_change_the_projects_checks_reject() {
     assert_eq!(std::fs::read_to_string(dir.join("src/a.ts")).unwrap(), TYPE_CYCLE[0].1);
 }
 
+/// Every file and directory under `dir` with what tells a write: contents
+/// and modification time.
+fn fix_snapshot(dir: &std::path::Path) -> Vec<(std::path::PathBuf, Option<Vec<u8>>, std::time::SystemTime)> {
+    let mut found = vec![];
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let e = e.unwrap();
+            // Asked of the file, not of the directory's entry for it: on
+            // Windows the entry's times lag behind the file's.
+            let m = std::fs::metadata(e.path()).unwrap();
+            if m.is_dir() {
+                todo.push(e.path());
+            }
+            found.push((e.path(), m.is_file().then(|| std::fs::read(e.path()).unwrap()), m.modified().unwrap()));
+        }
+    }
+    found.sort();
+    found
+}
+
+/// A dry run plans in a copy: it reports the type-only change and the move,
+/// and the project is byte for byte and timestamp for timestamp what it
+/// was, even with every file read-only.
 #[test]
 fn fix_dry_run_writes_nothing_and_shows_the_diff() {
-    let dir = fix_project("dry-run", TYPE_CYCLE);
-    let (r, err, code) = fix_run(&dir, &["--dry-run"]);
-    assert_eq!(code, 0, "{err}");
-    assert_eq!(r["changes"][0]["status"], "proposed");
-    assert!(r["diff"].as_str().unwrap().contains("+import type { B } from './b';"));
-    assert_eq!(std::fs::read_to_string(dir.join("src/a.ts")).unwrap(), TYPE_CYCLE[0].1);
+    let dir = fix_tree(
+        "dry-run",
+        &[
+            ("src/a.ts", TYPE_CYCLE[0].1),
+            ("src/b.ts", TYPE_CYCLE[1].1),
+            ("lib/a.ts", MOVE_A),
+            ("lib/b.ts", "import { a } from './a';\nimport { pad } from 'pad';\n\nexport const LIMIT = 3;\nexport type Opts = { n: number };\nexport function helper() {\n  return LIMIT;\n}\nexport const b = () => a({ n: pad });\n"),
+            ("node_modules/pad/package.json", r#"{"name":"pad","version":"1.0.0","main":"index.js"}"#),
+            ("node_modules/pad/index.js", "exports.pad = 1;\n"),
+            (".gitignore", "node_modules\n"),
+        ],
+    );
+    let cache = std::env::temp_dir().join(format!("detangle-fix-dry-run-cache-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&cache);
+    #[cfg(unix)]
+    let lock_down = |on: bool| {
+        use std::os::unix::fs::PermissionsExt;
+        for (p, contents, _) in fix_snapshot(&dir) {
+            let mode = match (on, contents.is_some()) {
+                (true, true) => 0o444,
+                (true, false) => 0o555,
+                (false, true) => 0o644,
+                (false, false) => 0o755,
+            };
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+    };
+    #[cfg(unix)]
+    lock_down(true);
+    let before = fix_snapshot(&dir);
+    let out = Command::new(env!("CARGO_BIN_EXE_detangle"))
+        // A parse cache asked for in the project is the copy's to write.
+        .args(["fix", "--dry-run", "-f", "json", "--cache", ".cache"]).current_dir(&dir).env("NO_COLOR", "1")
+        .env("XDG_CACHE_HOME", &cache).env("LOCALAPPDATA", &cache)
+        .env_remove("NODE_ENV").env_remove("BABEL_ENV").output().unwrap();
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    let r: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let after = fix_snapshot(&dir);
+    let changed: Vec<_> = before.iter().filter(|e| !after.contains(e)).chain(after.iter().filter(|e| !before.contains(e))).map(|e| (&e.0, e.2)).collect();
+    assert!(changed.is_empty(), "the dry run changed the project: {changed:?}");
+    #[cfg(unix)]
+    lock_down(false);
+    let changes = r["changes"].as_array().unwrap();
+    assert!(changes.iter().all(|c| c["status"] == "proposed"), "{r}");
+    let kinds: Vec<&str> = changes.iter().map(|c| c["kind"].as_str().unwrap()).collect();
+    assert!(kinds.contains(&"type-only") && kinds.contains(&"move"), "{r}");
+    assert_eq!((r["before"]["cycle_groups"].as_u64(), r["after"]["cycle_groups"].as_u64()), (Some(2), Some(0)), "{r}");
+    let diff = r["diff"].as_str().unwrap();
+    assert!(diff.contains("+import type { B } from './b';"), "{diff}");
+    assert!(diff.contains("+++ b/lib/a.ts") && diff.contains("+export const LIMIT = 3;"), "{diff}");
+    // The report is about the project, not about the copy, and the copy is gone.
+    assert_eq!(std::path::Path::new(r["root"].as_str().unwrap()), dunce::canonicalize(&dir).unwrap());
+    let left: Vec<_> = std::fs::read_dir(cache.join("detangle")).unwrap().map(|e| e.unwrap().file_name()).filter(|n| n.to_string_lossy().starts_with("dry-run-")).collect();
+    assert!(left.is_empty(), "{left:?}");
+    let _ = std::fs::remove_dir_all(&cache);
 }
 
 #[test]
@@ -4189,6 +4263,39 @@ fn fix_refuses_to_run_without_checks_or_on_a_failing_baseline() {
 }
 
 /// Like `fix_project`, with files in any directory.
+/// A parse cache the configuration keeps in the project, by an absolute
+/// path, is written in the dry run's copy and not in the project.
+#[test]
+fn fix_dry_run_keeps_a_configured_cache_out_of_the_project() {
+    // Named by another spelling of the project's path than the canonical
+    // one: through a link, or as the temporary directory spells it.
+    let spelled = fix_tree("dry-run-configured-cache", TYPE_CYCLE);
+    let dir = dunce::canonicalize(&spelled).unwrap();
+    #[cfg(unix)]
+    let spelled = {
+        let link = std::env::temp_dir().join(format!("detangle-fix-link-to-configured-{}", std::process::id()));
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        link
+    };
+    let cache = std::env::temp_dir().join(format!("detangle-fix-cache-for-configured-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&cache);
+    std::fs::write(dir.join("detangle.toml"), format!("[options]\ncache = '{}'\n", spelled.join("parse").display())).unwrap();
+    let before = fix_snapshot(&dir);
+    let out = Command::new(env!("CARGO_BIN_EXE_detangle"))
+        .args(["fix", "--dry-run", "-f", "json"]).current_dir(&dir).env("NO_COLOR", "1")
+        .env("XDG_CACHE_HOME", &cache).env("LOCALAPPDATA", &cache)
+        .env_remove("NODE_ENV").env_remove("BABEL_ENV").output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let r: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(r["changes"][0]["status"], "proposed");
+    assert!(!dir.join("parse").exists(), "the cache was written in the project");
+    assert!(before == fix_snapshot(&dir), "the dry run changed the project");
+    let _ = std::fs::remove_dir_all(&cache);
+    #[cfg(unix)]
+    let _ = std::fs::remove_file(&spelled);
+}
+
 fn fix_tree(name: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
     let dir = fix_project(name, &[]);
     for (path, contents) in files {
@@ -4718,7 +4825,8 @@ fn fix_counting_check(dir: &std::path::Path, kill_on: u32, fail_if: &str) {
     std::fs::write(
         dir.join("check.sh"),
         format!(
-            "n=$(cat count 2>/dev/null || echo 0); n=$((n+1)); echo $n > count\n\
+            "ps -o pgid= -p $$ | tr -d ' ' > pgid\n\
+             n=$(cat count 2>/dev/null || echo 0); n=$((n+1)); echo $n > count\n\
              if [ $n -eq {kill_on} ]; then\n\
                p=$PPID\n\
                while :; do\n\
@@ -4745,8 +4853,15 @@ fn fix_continues_an_interrupted_run_where_it_stopped() {
     let (_, _, code) = fix_raw(&dir, CHECKED, &[]);
     assert_eq!(code, None, "the run was killed");
     assert!(fix_file(&dir, "src/a.ts").contains("import type"), "the unchecked change is still in the tree");
+    // Killed while it wrote a file, a run leaves the unfinished one beside
+    // it; the next run clears that away, and nothing that only looks like it.
+    std::fs::write(dir.join("src/a.ts.4242-0.detangle-tmp"), "import type { B } fr").unwrap();
+    std::fs::write(dir.join("src/a.ts.mine.detangle-tmp"), "").unwrap();
+    std::fs::write(dir.join("src/c.ts.4242-0.detangle-tmp"), "").unwrap();
     let (r, err, code) = fix_raw(&dir, CHECKED, &[]);
     assert_eq!(code, Some(0), "{err}");
+    assert!(!dir.join("src/a.ts.4242-0.detangle-tmp").exists());
+    assert!(dir.join("src/a.ts.mine.detangle-tmp").exists() && dir.join("src/c.ts.4242-0.detangle-tmp").exists());
     assert!(err.contains("continuing an interrupted fix: 1 change(s) so far, 0 of them checked"), "{err}");
     assert_eq!(r["before"]["cycle_groups"], 1, "measured on the files as they were before the first run");
     assert_eq!(r["after"]["cycle_groups"], 0);
@@ -4760,6 +4875,41 @@ fn fix_continues_an_interrupted_run_where_it_stopped() {
     assert_eq!(code, Some(0), "{err}");
     assert!(!err.contains("continuing"), "{err}");
     assert_eq!(r["changes"].as_array().unwrap().len(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn fix_killed_takes_its_checks_with_it() {
+    let dir = fix_project("orphans", TYPE_CYCLE);
+    // The check kills fix and then sleeps for five seconds.
+    fix_counting_check(&dir, 2, "false");
+    assert_eq!(fix_raw(&dir, CHECKED, &[]).2, None, "the run was killed");
+    // The check ran in a process group of its own, which it wrote down;
+    // the shell and its `sleep` are both in it.
+    let group = fix_file(&dir, "pgid").trim().to_string();
+    assert!(!group.is_empty() && group.bytes().all(|b| b.is_ascii_digit()), "{group:?}");
+    // Its processes that still run: killed but not yet collected by their
+    // new parent, one is still listed, as a zombie.
+    let running = || {
+        let ps = Command::new("ps").args(["-A", "-o", "pgid=,stat=,pid=,ppid=,command="]).output().unwrap();
+        String::from_utf8_lossy(&ps.stdout)
+            .lines()
+            .filter(|l| {
+                let mut f = l.split_whitespace();
+                f.next() == Some(group.as_str()) && !f.next().unwrap_or("Z").starts_with('Z')
+            })
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    let t = std::time::Instant::now();
+    loop {
+        let left = running();
+        if left.is_empty() {
+            break;
+        }
+        assert!(t.elapsed() < std::time::Duration::from_secs(3), "the check is still running:\n{}", left.join("\n"));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 }
 
 #[cfg(unix)]
@@ -4778,6 +4928,50 @@ fn fix_restart_puts_an_interrupted_runs_files_back() {
     assert_eq!(fix_file(&dir, "src/a.ts"), TYPE_CYCLE[0].1);
     let (_, err, code) = fix_raw(&dir, &["--dry-run"], &[]);
     assert_eq!(code, Some(0), "{err}");
+}
+
+/// Putting the files back needs no check command: `--restart` does it
+/// before it looks for one.
+#[cfg(unix)]
+#[test]
+fn fix_restart_puts_the_files_back_before_it_looks_for_the_checks() {
+    let dir = fix_project("restart-no-checks", TYPE_CYCLE);
+    fix_counting_check(&dir, 2, "false");
+    assert_eq!(fix_raw(&dir, CHECKED, &[]).2, None);
+    assert!(fix_file(&dir, "src/a.ts").contains("import type"));
+    let (_, err, code) = fix_raw(&dir, &["--restart"], &[]);
+    assert_ne!(code, Some(0));
+    assert!(err.contains("no typecheck command found"), "{err}");
+    assert_eq!(fix_file(&dir, "src/a.ts"), TYPE_CYCLE[0].1);
+    // And nothing is left to continue.
+    let (r, err, code) = fix_raw(&dir, CHECKED, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(!err.contains("continuing"), "{err}");
+    assert_eq!(r["changes"][0]["status"], "kept");
+}
+
+/// A continued run judges the changes it had made by the graph as it is
+/// now: one that no longer improves it (here the cycle went away by hand,
+/// in a file the run hadn't touched) is taken back out.
+#[cfg(unix)]
+#[test]
+fn fix_judges_an_interrupted_runs_changes_again() {
+    let dir = fix_project("rejudged", TYPE_CYCLE);
+    fix_counting_check(&dir, 2, "false");
+    assert_eq!(fix_raw(&dir, CHECKED, &[]).2, None);
+    assert!(fix_file(&dir, "src/a.ts").contains("import type"));
+    std::fs::write(dir.join("src/b.ts"), "export interface B { n: number }\nexport const b = 2;\n").unwrap();
+    let (r, err, code) = fix_raw(&dir, CHECKED, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(err.contains("continuing an interrupted fix: 0 change(s) so far"), "{err}");
+    assert_eq!(r["changes"].as_array().unwrap().len(), 1, "{r}");
+    assert_eq!(r["changes"][0]["status"], "rejected");
+    assert!(r["changes"][0]["reason"].as_str().unwrap().contains("no longer improves"), "{r}");
+    assert_eq!(fix_file(&dir, "src/a.ts"), TYPE_CYCLE[0].1);
+    assert_eq!(r["diff"], serde_json::Value::Null);
+    let (_, err, code) = fix_raw(&dir, CHECKED, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(!err.contains("continuing"), "{err}");
 }
 
 #[cfg(unix)]

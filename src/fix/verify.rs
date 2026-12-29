@@ -54,17 +54,67 @@ fn shell(command: &str) -> Command {
     c
 }
 
+/// Ends the check's processes if this one dies before the check is over.
+///
+/// A killed `fix` can't stop what it started, so a second process waits on
+/// a pipe only `fix` holds the other end of. However `fix` ends, the pipe
+/// closes, and the watcher ends its own process group, which the check
+/// was started in: the shell, the test runner and its workers. It asks
+/// first and kills a second later; the second round also reaches a process
+/// that was being started while the first went out, which macOS can miss.
+/// Unix only; on Windows a check outlives a killed `fix`.
+#[cfg(unix)]
+struct Watch {
+    watcher: std::process::Child,
+    _held: std::io::PipeWriter,
+}
+
+#[cfg(unix)]
+impl Watch {
+    /// Started before the check, so that there is no moment at which the
+    /// check runs unwatched.
+    fn start() -> Option<Watch> {
+        use std::os::unix::process::CommandExt;
+        let (read, held) = std::io::pipe().ok()?;
+        // A group of its own: Ctrl-C in the terminal must not end the
+        // watcher before it has done its work.
+        let watcher = Command::new("sh")
+            .args(["-c", "read _; trap '' TERM; kill -s TERM 0; sleep 1; kill -s KILL 0"])
+            .stdin(read)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .ok()?;
+        Some(Watch { watcher, _held: held })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Watch {
+    fn drop(&mut self) {
+        // The check is over: the watcher goes first, so that the pipe
+        // closing after it finds nobody to act on it.
+        let _ = self.watcher.kill();
+        let _ = self.watcher.wait();
+    }
+}
+
 impl Check {
     pub fn run(&mut self, root: &Path) -> Result<Outcome> {
         let t = Instant::now();
         let mut cmd = shell(&self.command);
         // CI=true makes test runners run once instead of watching.
-        let out = cmd
-            .current_dir(root)
-            .env("CI", "true")
-            .stdin(Stdio::null())
-            .output()
-            .with_context(|| format!("running {}", self.command))?;
+        cmd.current_dir(root).env("CI", "true").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        // Without a watcher the check stays in this process's group, where
+        // at least what the terminal sends reaches both.
+        #[cfg(unix)]
+        let _watch = Watch::start().inspect(|w| {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(w.watcher.id() as i32);
+        });
+        let child = cmd.spawn().with_context(|| format!("running {}", self.command))?;
+        let out = child.wait_with_output().with_context(|| format!("running {}", self.command))?;
         self.runs += 1;
         let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
         text.push_str(&String::from_utf8_lossy(&out.stderr));
