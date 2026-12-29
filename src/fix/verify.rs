@@ -58,9 +58,11 @@ fn shell(command: &str) -> Command {
 ///
 /// A killed `fix` can't stop what it started, so a second process waits on
 /// a pipe only `fix` holds the other end of. However `fix` ends, the pipe
-/// closes, and the watcher kills its own process group, which the check
-/// was started in: the shell, the test runner and its workers. Unix only;
-/// on Windows a check outlives a killed `fix`.
+/// closes, and the watcher ends its own process group, which the check
+/// was started in: the shell, the test runner and its workers. It asks
+/// first and kills a second later; the second round also reaches a process
+/// that was being started while the first went out, which macOS can miss.
+/// Unix only; on Windows a check outlives a killed `fix`.
 #[cfg(unix)]
 struct Watch {
     watcher: std::process::Child,
@@ -77,7 +79,7 @@ impl Watch {
         // A group of its own: Ctrl-C in the terminal must not end the
         // watcher before it has done its work.
         let watcher = Command::new("sh")
-            .args(["-c", "read _; kill -s KILL 0"])
+            .args(["-c", "read _; trap '' TERM; kill -s TERM 0; sleep 1; kill -s KILL 0"])
             .stdin(read)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
