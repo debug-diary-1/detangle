@@ -909,8 +909,66 @@ struct PackageDeps {
     aliases: HashMap<String, String>,
 }
 
+/// The catalogs of a pnpm-workspace.yaml: `catalog` (named `default`) and
+/// each entry of `catalogs`, as dependency name → range. A dependency
+/// written `"catalog:"` or `"catalog:<name>"` in a package.json has its
+/// range here.
+fn pnpm_catalogs(yaml: &str) -> HashMap<String, HashMap<String, String>> {
+    let unquote = |s: &str| s.trim().trim_matches(|c| c == '\'' || c == '"').to_string();
+    // `key: value`, `key:` or `'key': value`; a range such as `npm:x@1`
+    // holds a colon too, but none followed by a space.
+    let entry = |code: &str| -> Option<(String, String)> {
+        let code = code.trim();
+        let split = match code.chars().next()? {
+            q @ ('\'' | '"') => code[1..].find(q)? + 2,
+            _ => code.find(": ").or_else(|| code.strip_suffix(':').map(str::len))?,
+        };
+        let value = code.get(split..)?.strip_prefix(':')?;
+        Some((unquote(&code[..split]), unquote(value)))
+    };
+    let mut out: HashMap<String, HashMap<String, String>> = HashMap::default();
+    // The catalog the lines below belong to, and whether `catalogs:` is open.
+    let (mut current, mut named) = (None::<String>, false);
+    for line in yaml.lines() {
+        let code = line.split(" #").next().unwrap_or("").trim_end();
+        if code.trim().is_empty() || code.trim_start().starts_with('#') {
+            continue;
+        }
+        let indent = code.len() - code.trim_start().len();
+        let Some((key, value)) = entry(code) else { continue };
+        if indent == 0 {
+            named = key == "catalogs" && value.is_empty();
+            current = (key == "catalog" && value.is_empty()).then(|| "default".to_string());
+        } else if named && value.is_empty() {
+            current = Some(key);
+        } else if let Some(catalog) = &current {
+            out.entry(catalog.clone()).or_default().insert(key, value);
+        }
+    }
+    out
+}
+
+/// The catalogs of the pnpm workspaces met so far, by workspace root.
+#[derive(Default)]
+struct Catalogs {
+    by_root: HashMap<OsString, HashMap<String, HashMap<String, String>>>,
+}
+
+impl Catalogs {
+    /// What the range `catalog:` or `catalog:<name>` (given without
+    /// `catalog:`) stands for, for the dependency `name` of a package.json
+    /// in `dir`: read from the nearest pnpm-workspace.yaml at or above it.
+    fn range(&mut self, dir: &Path, catalog: &str, name: &str) -> Option<String> {
+        let root = dir.ancestors().find(|d| d.join("pnpm-workspace.yaml").is_file())?;
+        let catalogs = self.by_root.entry(root.as_os_str().to_os_string()).or_insert_with(|| {
+            pnpm_catalogs(&std::fs::read_to_string(root.join("pnpm-workspace.yaml")).unwrap_or_default())
+        });
+        catalogs.get(if catalog.is_empty() { "default" } else { catalog })?.get(name).cloned()
+    }
+}
+
 impl PackageDeps {
-    fn read(path: &Path) -> Option<Self> {
+    fn read(path: &Path, catalogs: &mut Catalogs) -> Option<Self> {
         let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
         let keys = |field: &str| -> HashSet<String> {
             v.get(field)
@@ -923,7 +981,13 @@ impl PackageDeps {
             .filter_map(|field| v.get(*field)?.as_object())
             .flatten()
             .filter_map(|(name, range)| {
-                let target = range.as_str()?.strip_prefix("npm:")?;
+                // With a pnpm catalog, the range is in pnpm-workspace.yaml.
+                let range = range.as_str()?;
+                let from_catalog = match range.strip_prefix("catalog:") {
+                    Some(catalog) => Some(catalogs.range(path.parent()?, catalog.trim(), name)?),
+                    None => None,
+                };
+                let target = from_catalog.as_deref().unwrap_or(range).strip_prefix("npm:")?;
                 // The version follows the last `@`; a leading one is a scope.
                 let end = target.rfind('@').filter(|i| *i > 0).unwrap_or(target.len());
                 Some((name.clone(), target[..end].to_string()))
@@ -1283,6 +1347,7 @@ impl Unbuilt {
 #[derive(Default)]
 struct PackageJsons {
     by_dir: HashMap<OsString, Option<PackageDeps>>,
+    catalogs: Catalogs,
 }
 
 impl PackageJsons {
@@ -1304,7 +1369,8 @@ impl PackageJsons {
         for dir in file.ancestors().skip(1) {
             let key = dir.as_os_str();
             if !self.by_dir.contains_key(key) {
-                self.by_dir.insert(key.to_os_string(), PackageDeps::read(&dir.join("package.json")));
+                let read = PackageDeps::read(&dir.join("package.json"), &mut self.catalogs);
+                self.by_dir.insert(key.to_os_string(), read);
             }
             let deps = &self.by_dir[key];
             if let Some(d) = deps {
@@ -1406,4 +1472,24 @@ fn ancestors(dir: &str) -> impl Iterator<Item = &str> {
 /// Is `id` somewhere below `folder`?
 fn inside(id: &str, folder: &str) -> bool {
     id.len() > folder.len() && id.starts_with(folder) && id.as_bytes()[folder.len()] == b'/'
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pnpm_catalogs_by_name() {
+        let yaml = "packages:\n  - 'packages/*'\n\n# shared\ncatalog:\n  typescript: npm:@typescript/typescript6@6.0.2 # next\n  '@types/node': \"^22\"\n  react: ^19.0.0\nonlyBuiltDependencies:\n  - esbuild\ncatalogs:\n  react18:\n    react: ^18.3.1\n    \"react-dom\": ^18.3.1\n  old:\n    pad: 'npm:left-pad@1.3.0'\noverrides:\n  react: ^19.0.0\n";
+        let c = pnpm_catalogs(yaml);
+        let at = |catalog: &str, name: &str| c.get(catalog).and_then(|m| m.get(name)).map(String::as_str);
+        assert_eq!(at("default", "typescript"), Some("npm:@typescript/typescript6@6.0.2"));
+        assert_eq!(at("default", "@types/node"), Some("^22"));
+        assert_eq!(at("react18", "react-dom"), Some("^18.3.1"));
+        assert_eq!(at("old", "pad"), Some("npm:left-pad@1.3.0"));
+        // Other sections are not catalogs.
+        assert_eq!(c.len(), 3);
+        assert_eq!(c["default"].len(), 3);
+        assert!(pnpm_catalogs("catalog: {}\npackages: []\n").is_empty());
+    }
 }
