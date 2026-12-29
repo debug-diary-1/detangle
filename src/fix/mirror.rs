@@ -235,7 +235,7 @@ mod tests {
         super::super::write(&app.join("src/new.ts"), Some("new")).unwrap();
         assert_eq!(std::fs::read_to_string(repo.join("packages/app/src/a.ts")).unwrap(), "export const a = 1;");
         assert!(!repo.join("packages/app/src/new.ts").exists());
-        assert_eq!(m.unmap(&format!("in {}", app.join("x.ts").display())), format!("in {}", repo.join("packages/app/x.ts").display()));
+        assert_eq!(m.unmap(&format!("in {}", app.join("x.ts").display())), format!("in {}", repo.join("packages/app").join("x.ts").display()));
         // Dropped, the copy is gone and the packages it linked to are not.
         let dir = m.dir.clone();
         drop(m);

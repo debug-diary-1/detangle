@@ -4174,7 +4174,9 @@ fn fix_snapshot(dir: &std::path::Path) -> Vec<(std::path::PathBuf, Option<Vec<u8
     while let Some(d) = todo.pop() {
         for e in std::fs::read_dir(&d).unwrap() {
             let e = e.unwrap();
-            let m = e.metadata().unwrap();
+            // Asked of the file, not of the directory's entry for it: on
+            // Windows the entry's times lag behind the file's.
+            let m = std::fs::metadata(e.path()).unwrap();
             if m.is_dir() {
                 todo.push(e.path());
             }
@@ -4227,7 +4229,9 @@ fn fix_dry_run_writes_nothing_and_shows_the_diff() {
     let err = String::from_utf8(out.stderr).unwrap();
     assert_eq!(out.status.code(), Some(0), "{err}");
     let r: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert!(before == fix_snapshot(&dir), "the dry run changed the project");
+    let after = fix_snapshot(&dir);
+    let changed: Vec<_> = before.iter().filter(|e| !after.contains(e)).chain(after.iter().filter(|e| !before.contains(e))).map(|e| (&e.0, e.2)).collect();
+    assert!(changed.is_empty(), "the dry run changed the project: {changed:?}");
     #[cfg(unix)]
     lock_down(false);
     let changes = r["changes"].as_array().unwrap();
@@ -4848,10 +4852,26 @@ fn fix_killed_takes_its_checks_with_it() {
     assert_eq!(fix_raw(&dir, CHECKED, &[]).2, None, "the run was killed");
     // The check led a process group; the shell and its `sleep` are both in it.
     let group = fix_file(&dir, "pid").trim().to_string();
-    let alive = || Command::new("sh").args(["-c", "kill -s 0 -- \"-$0\"", &group]).stderr(std::process::Stdio::null()).status().unwrap().success();
+    // Its processes that still run: killed but not yet collected by their
+    // new parent, one is still listed, as a zombie.
+    let running = || {
+        let ps = Command::new("ps").args(["-A", "-o", "pgid=,stat=,pid=,ppid=,command="]).output().unwrap();
+        String::from_utf8_lossy(&ps.stdout)
+            .lines()
+            .filter(|l| {
+                let mut f = l.split_whitespace();
+                f.next() == Some(group.as_str()) && !f.next().unwrap_or("Z").starts_with('Z')
+            })
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
     let t = std::time::Instant::now();
-    while alive() {
-        assert!(t.elapsed() < std::time::Duration::from_secs(3), "the check is still running");
+    loop {
+        let left = running();
+        if left.is_empty() {
+            break;
+        }
+        assert!(t.elapsed() < std::time::Duration::from_secs(3), "the check is still running:\n{}", left.join("\n"));
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
 }
