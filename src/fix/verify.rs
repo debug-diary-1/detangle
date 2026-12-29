@@ -58,9 +58,9 @@ fn shell(command: &str) -> Command {
 ///
 /// A killed `fix` can't stop what it started, so a second process waits on
 /// a pipe only `fix` holds the other end of. However `fix` ends, the pipe
-/// closes, and the watcher kills the check's process group: the shell, the
-/// test runner and its workers. Unix only; on Windows a check outlives a
-/// killed `fix`.
+/// closes, and the watcher kills its own process group, which the check
+/// was started in: the shell, the test runner and its workers. Unix only;
+/// on Windows a check outlives a killed `fix`.
 #[cfg(unix)]
 struct Watch {
     watcher: std::process::Child,
@@ -69,15 +69,15 @@ struct Watch {
 
 #[cfg(unix)]
 impl Watch {
-    /// `group` is the process group the check leads. Without a watcher the
-    /// check still runs, as it did before there was one.
-    fn over(group: u32) -> Option<Watch> {
+    /// Started before the check, so that there is no moment at which the
+    /// check runs unwatched.
+    fn start() -> Option<Watch> {
         use std::os::unix::process::CommandExt;
         let (read, held) = std::io::pipe().ok()?;
         // A group of its own: Ctrl-C in the terminal must not end the
         // watcher before it has done its work.
         let watcher = Command::new("sh")
-            .args(["-c", "read _; kill -s KILL -- \"-$0\"", &group.to_string()])
+            .args(["-c", "read _; kill -s KILL 0"])
             .stdin(read)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -104,14 +104,14 @@ impl Check {
         let mut cmd = shell(&self.command);
         // CI=true makes test runners run once instead of watching.
         cmd.current_dir(root).env("CI", "true").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        // Without a watcher the check stays in this process's group, where
+        // at least what the terminal sends reaches both.
         #[cfg(unix)]
-        {
+        let _watch = Watch::start().inspect(|w| {
             use std::os::unix::process::CommandExt;
-            cmd.process_group(0);
-        }
+            cmd.process_group(w.watcher.id() as i32);
+        });
         let child = cmd.spawn().with_context(|| format!("running {}", self.command))?;
-        #[cfg(unix)]
-        let _watch = Watch::over(child.id());
         let out = child.wait_with_output().with_context(|| format!("running {}", self.command))?;
         self.runs += 1;
         let mut text = String::from_utf8_lossy(&out.stdout).into_owned();

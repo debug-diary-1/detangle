@@ -756,18 +756,25 @@ fn dry_run(opts: &Options) -> Result<Report> {
     let scratch = match journal::cache_dir() {
         Some(dir) => {
             journal::trusted_dir(&dir)?;
+            mirror::sweep(&dir);
             dir
         }
+        // Shared with other programs: nothing there is cleared away.
         None => std::env::temp_dir(),
     };
-    mirror::sweep(&scratch);
     let mirror = mirror::Mirror::of(&root, &scratch)?;
     let planned = (|| {
         let config = match &opts.config {
             Some(c) => Some(mirror.map(&std::path::absolute(c)?)),
             None => None,
         };
-        let project = Project::open(&mirror.map(&dir), config.as_deref(), opts.mode.as_deref(), &opts.cache)?;
+        // A cache directory named on the command line is read from where
+        // the command ran; in the project, it is the copy's to write.
+        let mut cache = opts.cache.clone();
+        if let Some(Some(d)) = &mut cache.cache {
+            *d = mirror.map(&std::path::absolute(&*d)?);
+        }
+        let project = Project::open(&mirror.map(&dir), config.as_deref(), opts.mode.as_deref(), &cache)?;
         let mut fixer = fixer(project, opts);
         let before = State::of(&fixer.analyze()?);
         fixer.plan()?;

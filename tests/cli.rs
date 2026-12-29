@@ -4223,7 +4223,8 @@ fn fix_dry_run_writes_nothing_and_shows_the_diff() {
     lock_down(true);
     let before = fix_snapshot(&dir);
     let out = Command::new(env!("CARGO_BIN_EXE_detangle"))
-        .args(["fix", "--dry-run", "-f", "json"]).current_dir(&dir).env("NO_COLOR", "1")
+        // A parse cache asked for in the project is the copy's to write.
+        .args(["fix", "--dry-run", "-f", "json", "--cache", ".cache"]).current_dir(&dir).env("NO_COLOR", "1")
         .env("XDG_CACHE_HOME", &cache).env("LOCALAPPDATA", &cache)
         .env_remove("NODE_ENV").env_remove("BABEL_ENV").output().unwrap();
     let err = String::from_utf8(out.stderr).unwrap();
@@ -4791,7 +4792,7 @@ fn fix_counting_check(dir: &std::path::Path, kill_on: u32, fail_if: &str) {
     std::fs::write(
         dir.join("check.sh"),
         format!(
-            "echo $$ > pid\n\
+            "ps -o pgid= -p $$ | tr -d ' ' > pgid\n\
              n=$(cat count 2>/dev/null || echo 0); n=$((n+1)); echo $n > count\n\
              if [ $n -eq {kill_on} ]; then\n\
                p=$PPID\n\
@@ -4850,8 +4851,10 @@ fn fix_killed_takes_its_checks_with_it() {
     // The check kills fix and then sleeps for five seconds.
     fix_counting_check(&dir, 2, "false");
     assert_eq!(fix_raw(&dir, CHECKED, &[]).2, None, "the run was killed");
-    // The check led a process group; the shell and its `sleep` are both in it.
-    let group = fix_file(&dir, "pid").trim().to_string();
+    // The check ran in a process group of its own, which it wrote down;
+    // the shell and its `sleep` are both in it.
+    let group = fix_file(&dir, "pgid").trim().to_string();
+    assert!(!group.is_empty() && group.bytes().all(|b| b.is_ascii_digit()), "{group:?}");
     // Its processes that still run: killed but not yet collected by their
     // new parent, one is still listed, as a zombie.
     let running = || {
