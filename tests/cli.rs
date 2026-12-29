@@ -4263,6 +4263,28 @@ fn fix_refuses_to_run_without_checks_or_on_a_failing_baseline() {
 }
 
 /// Like `fix_project`, with files in any directory.
+/// A parse cache the configuration keeps in the project, by an absolute
+/// path, is written in the dry run's copy and not in the project.
+#[test]
+fn fix_dry_run_keeps_a_configured_cache_out_of_the_project() {
+    let dir = fix_tree("dry-run-configured-cache", TYPE_CYCLE);
+    let dir = dunce::canonicalize(&dir).unwrap();
+    let cache = std::env::temp_dir().join(format!("detangle-fix-cache-for-configured-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&cache);
+    std::fs::write(dir.join("detangle.toml"), format!("[options]\ncache = '{}'\n", dir.join("parse").display())).unwrap();
+    let before = fix_snapshot(&dir);
+    let out = Command::new(env!("CARGO_BIN_EXE_detangle"))
+        .args(["fix", "--dry-run", "-f", "json"]).current_dir(&dir).env("NO_COLOR", "1")
+        .env("XDG_CACHE_HOME", &cache).env("LOCALAPPDATA", &cache)
+        .env_remove("NODE_ENV").env_remove("BABEL_ENV").output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let r: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(r["changes"][0]["status"], "proposed");
+    assert!(!dir.join("parse").exists(), "the cache was written in the project");
+    assert!(before == fix_snapshot(&dir), "the dry run changed the project");
+    let _ = std::fs::remove_dir_all(&cache);
+}
+
 fn fix_tree(name: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
     let dir = fix_project(name, &[]);
     for (path, contents) in files {

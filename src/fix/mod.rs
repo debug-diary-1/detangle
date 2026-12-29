@@ -768,12 +768,14 @@ fn dry_run(opts: &Options) -> Result<Report> {
             Some(c) => Some(mirror.map(&std::path::absolute(c)?)),
             None => None,
         };
-        // A cache directory named on the command line is read from where
-        // the command ran; in the project, it is the copy's to write.
+        // A parse cache kept in the project is the copy's to write,
+        // whether the command line named it (from where the command ran)
+        // or the configuration did.
         let mut cache = opts.cache.clone();
         if let Some(Some(d)) = &mut cache.cache {
-            *d = mirror.map(&std::path::absolute(&*d)?);
+            *d = std::path::absolute(&*d)?;
         }
+        cache.moved = Some(mirror.moved());
         let project = Project::open(&mirror.map(&dir), config.as_deref(), opts.mode.as_deref(), &cache)?;
         let mut fixer = fixer(project, opts);
         let before = State::of(&fixer.analyze()?);

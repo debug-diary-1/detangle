@@ -480,7 +480,7 @@ fn main_inner() -> ExitCode {
 
 fn run() -> Result<ExitCode> {
     let cli = Cli::parse();
-    let cache = CacheArgs { cache: cli.cache, strategy: cli.cache_strategy };
+    let cache = CacheArgs { cache: cli.cache, strategy: cli.cache_strategy, moved: None };
     let p = Paint::stdout();
     match cli.cmd.unwrap_or(Cmd::Tui { target: cli.target, no_watch: false }) {
         Cmd::Tui { target: t, no_watch } => {

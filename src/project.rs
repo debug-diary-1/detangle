@@ -138,6 +138,10 @@ pub struct CacheArgs {
     /// `--cache` alone is `Some(None)`; `--cache DIR` is `Some(Some(DIR))`.
     pub cache: Option<Option<PathBuf>>,
     pub strategy: Option<CacheStrategy>,
+    /// `(original, copy)`: a cache directory inside `original`, wherever
+    /// it was named, is the one at the same place in `copy`. For a project
+    /// opened in a copy that must not write to what it was copied from.
+    pub moved: Option<(PathBuf, PathBuf)>,
 }
 
 /// A loaded project whose scan can be kept up to date incrementally.
@@ -193,6 +197,11 @@ impl Project {
         }
         if let Some(s) = cache_args.strategy {
             cfg.options.cache_strategy = s;
+        }
+        if let (Some((original, copy)), config::CacheSetting::Dir(d)) = (&cache_args.moved, &cfg.options.cache)
+            && let Ok(rel) = root.join(d).strip_prefix(original)
+        {
+            cfg.options.cache = config::CacheSetting::Dir(copy.join(rel).to_string_lossy().into_owned());
         }
         rules::validate(&cfg).with_context(|| match &loaded.path {
             Some(p) => format!("in {}", p.display()),

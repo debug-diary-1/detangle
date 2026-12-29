@@ -76,6 +76,11 @@ impl Mirror {
         }
     }
 
+    /// What was copied, and where its copy is.
+    pub fn moved(&self) -> (PathBuf, PathBuf) {
+        (self.base.clone(), self.copy.clone())
+    }
+
     /// `text` with paths in the copy written as the originals.
     pub fn unmap(&self, text: &str) -> String {
         text.replace(&*self.copy.to_string_lossy(), &self.base.to_string_lossy())
