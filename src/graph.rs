@@ -916,22 +916,38 @@ struct PackageDeps {
 fn pnpm_catalogs(yaml: &str) -> HashMap<String, HashMap<String, String>> {
     let unquote = |s: &str| s.trim().trim_matches(|c| c == '\'' || c == '"').to_string();
     // `key: value`, `key:` or `'key': value`; a range such as `npm:x@1`
-    // holds a colon too, but none followed by a space.
+    // holds a colon too, but none followed by a blank.
     let entry = |code: &str| -> Option<(String, String)> {
         let code = code.trim();
-        let split = match code.chars().next()? {
-            q @ ('\'' | '"') => code[1..].find(q)? + 2,
-            _ => code.find(": ").or_else(|| code.strip_suffix(':').map(str::len))?,
+        let (key, rest) = match code.chars().next()? {
+            q @ ('\'' | '"') => {
+                let end = code[1..].find(q)? + 2;
+                (&code[..end], code[end..].trim_start().strip_prefix(':')?)
+            }
+            _ => {
+                let at = code.char_indices().find(|&(i, c)| c == ':' && code[i + 1..].chars().next().is_none_or(char::is_whitespace))?.0;
+                (&code[..at], &code[at + 1..])
+            }
         };
-        let value = code.get(split..)?.strip_prefix(':')?;
-        Some((unquote(&code[..split]), unquote(value)))
+        Some((unquote(key), unquote(rest)))
+    };
+    // A comment starts at a `#` that begins the line or follows a blank.
+    let uncommented = |line: &'_ str| -> usize {
+        let mut blank = true;
+        for (i, c) in line.char_indices() {
+            if c == '#' && blank {
+                return i;
+            }
+            blank = c.is_whitespace();
+        }
+        line.len()
     };
     let mut out: HashMap<String, HashMap<String, String>> = HashMap::default();
     // The catalog the lines below belong to, and whether `catalogs:` is open.
     let (mut current, mut named) = (None::<String>, false);
     for line in yaml.lines() {
-        let code = line.split(" #").next().unwrap_or("").trim_end();
-        if code.trim().is_empty() || code.trim_start().starts_with('#') {
+        let code = line[..uncommented(line)].trim_end();
+        if code.is_empty() {
             continue;
         }
         let indent = code.len() - code.trim_start().len();
@@ -1498,5 +1514,10 @@ mod tests {
         assert_eq!(c.len(), 3);
         assert_eq!(c["default"].len(), 3);
         assert!(pnpm_catalogs("catalog: {}\npackages: []\n").is_empty());
+        // Blanks around the colon and before a comment are the writer's choice.
+        let c = pnpm_catalogs("catalog:\t# tools\n  \"typescript\" : npm:@typescript/typescript6@6.0.2\n  pad:\tnpm:left-pad@1.3.0\t# old\n  '@a/b'   :   ^1\n");
+        assert_eq!(c["default"]["typescript"], "npm:@typescript/typescript6@6.0.2");
+        assert_eq!(c["default"]["pad"], "npm:left-pad@1.3.0");
+        assert_eq!(c["default"]["@a/b"], "^1");
     }
 }
