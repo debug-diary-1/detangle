@@ -4267,11 +4267,20 @@ fn fix_refuses_to_run_without_checks_or_on_a_failing_baseline() {
 /// path, is written in the dry run's copy and not in the project.
 #[test]
 fn fix_dry_run_keeps_a_configured_cache_out_of_the_project() {
-    let dir = fix_tree("dry-run-configured-cache", TYPE_CYCLE);
-    let dir = dunce::canonicalize(&dir).unwrap();
+    // Named by another spelling of the project's path than the canonical
+    // one: through a link, or as the temporary directory spells it.
+    let spelled = fix_tree("dry-run-configured-cache", TYPE_CYCLE);
+    let dir = dunce::canonicalize(&spelled).unwrap();
+    #[cfg(unix)]
+    let spelled = {
+        let link = std::env::temp_dir().join(format!("detangle-fix-link-to-configured-{}", std::process::id()));
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        link
+    };
     let cache = std::env::temp_dir().join(format!("detangle-fix-cache-for-configured-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&cache);
-    std::fs::write(dir.join("detangle.toml"), format!("[options]\ncache = '{}'\n", dir.join("parse").display())).unwrap();
+    std::fs::write(dir.join("detangle.toml"), format!("[options]\ncache = '{}'\n", spelled.join("parse").display())).unwrap();
     let before = fix_snapshot(&dir);
     let out = Command::new(env!("CARGO_BIN_EXE_detangle"))
         .args(["fix", "--dry-run", "-f", "json"]).current_dir(&dir).env("NO_COLOR", "1")
@@ -4283,6 +4292,8 @@ fn fix_dry_run_keeps_a_configured_cache_out_of_the_project() {
     assert!(!dir.join("parse").exists(), "the cache was written in the project");
     assert!(before == fix_snapshot(&dir), "the dry run changed the project");
     let _ = std::fs::remove_dir_all(&cache);
+    #[cfg(unix)]
+    let _ = std::fs::remove_file(&spelled);
 }
 
 fn fix_tree(name: &str, files: &[(&str, &str)]) -> std::path::PathBuf {

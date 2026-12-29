@@ -144,6 +144,18 @@ pub struct CacheArgs {
     pub moved: Option<(PathBuf, PathBuf)>,
 }
 
+/// `path` with the part of it that exists made canonical, so that a path to
+/// something not there yet can be compared with canonical ones: through a
+/// link, or a short name on Windows, the same directory is spelled otherwise.
+fn settled(path: &Path) -> PathBuf {
+    for dir in path.ancestors() {
+        if let (Ok(real), Ok(rest)) = (dunce::canonicalize(dir), path.strip_prefix(dir)) {
+            return real.join(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
 /// A loaded project whose scan can be kept up to date incrementally.
 pub struct Project {
     dir: PathBuf,
@@ -199,7 +211,7 @@ impl Project {
             cfg.options.cache_strategy = s;
         }
         if let (Some((original, copy)), config::CacheSetting::Dir(d)) = (&cache_args.moved, &cfg.options.cache)
-            && let Ok(rel) = root.join(d).strip_prefix(original)
+            && let Ok(rel) = settled(&root.join(d)).strip_prefix(original)
         {
             cfg.options.cache = config::CacheSetting::Dir(copy.join(rel).to_string_lossy().into_owned());
         }
