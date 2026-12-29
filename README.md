@@ -86,7 +86,7 @@ With [pre-commit](https://pre-commit.com), in `.pre-commit-config.yaml`:
 ```yaml
 repos:
   - repo: https://github.com/debug-diary-1/detangle
-    rev: v0.4.0
+    rev: v0.5.0
     hooks:
       - id: detangle
 ```
