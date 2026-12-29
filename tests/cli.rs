@@ -2109,6 +2109,67 @@ fn commonjs_may_return_at_the_top_level() {
     assert_eq!(deps, ["scripts/dep.js", "scripts/late.cjs"]);
 }
 
+/// With a pnpm catalog the alias's target is in pnpm-workspace.yaml: the
+/// package.json only says `catalog:`. It is declared all the same.
+#[cfg(unix)]
+#[test]
+fn an_npm_alias_from_a_pnpm_catalog_is_a_declared_dependency() {
+    let dir = std::env::temp_dir().join(format!("detangle-npm-alias-catalog-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let write = |path: &str, text: &str| {
+        let f = dir.join(path);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, text).unwrap();
+    };
+    let link = |at: &str, store: &str| {
+        let f = dir.join(at);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(dir.join("node_modules/.pnpm").join(store), f).unwrap();
+    };
+    write(
+        "pnpm-workspace.yaml",
+        "packages:\n  - 'packages/*'\ncatalog:\n  typescript: npm:@typescript/typescript6@6.0.2 # the next one\n  \"pad\": 'npm:left-pad@1.3.0'\n  plain: ^1.0.0\ncatalogs:\n  old:\n    typescript: npm:@typescript/typescript5@5.9.0\n    other: npm:left-pad@1.3.0\n",
+    );
+    write("package.json", r#"{"name":"r","private":true,"devDependencies":{"typescript":"catalog:","pad":"catalog:default","other":"catalog:","plain":"catalog:"}}"#);
+    write("packages/app/package.json", r#"{"name":"app","dependencies":{"typescript":"catalog:old"}}"#);
+    for (store, name) in [("@typescript+typescript6@6.0.2", "@typescript/typescript6"), ("@typescript+typescript5@5.9.0", "@typescript/typescript5"), ("left-pad@1.3.0", "left-pad")] {
+        write(&format!("node_modules/.pnpm/{store}/node_modules/{name}/package.json"), &format!(r#"{{"name":"{name}","version":"1.0.0","main":"index.js"}}"#));
+        write(&format!("node_modules/.pnpm/{store}/node_modules/{name}/index.js"), "module.exports = {};\n");
+    }
+    link("node_modules/typescript", "@typescript+typescript6@6.0.2/node_modules/@typescript/typescript6");
+    link("node_modules/pad", "left-pad@1.3.0/node_modules/left-pad");
+    // `other` is in the catalog `old` only: the default one doesn't declare it.
+    link("node_modules/other", "left-pad@1.3.0/node_modules/left-pad");
+    link("packages/app/node_modules/typescript", "@typescript+typescript5@5.9.0/node_modules/@typescript/typescript5");
+    write("scripts/a.mjs", "import ts from 'typescript';\nimport pad from 'pad';\nexport default [ts, pad];\n");
+    write("scripts/other.mjs", "import pad from 'other';\nexport default pad;\n");
+    write("packages/app/index.js", "import ts from 'typescript';\nexport default ts;\n");
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_detangle")).args(args).current_dir(&dir).env("NO_COLOR", "1").output().unwrap();
+        serde_json::from_str::<serde_json::Value>(&String::from_utf8(out.stdout).unwrap()).unwrap()
+    };
+    let check = run(&["check", "-f", "json"]);
+    let graph = run(&["graph", "-f", "json"]);
+    std::fs::remove_dir_all(&dir).unwrap();
+    let undeclared: Vec<(&str, &str)> = check
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|x| x["rule"] == "no-undeclared-deps")
+        .map(|x| (x["from"].as_str().unwrap(), x["to"].as_str().unwrap()))
+        .collect();
+    assert_eq!(undeclared, [("scripts/other.mjs", "left-pad")]);
+    let types = |module: &str, dep: &str| -> Vec<String> {
+        let m = graph["modules"].as_array().unwrap().iter().find(|m| m["id"] == module).unwrap();
+        let d = m["dependencies"].as_array().unwrap().iter().find(|d| d["module"] == dep).unwrap();
+        d["types"].as_array().unwrap().iter().map(|t| t.as_str().unwrap().to_string()).collect()
+    };
+    assert_eq!(types("scripts/a.mjs", "@typescript/typescript6"), ["npm-dev"]);
+    assert_eq!(types("scripts/a.mjs", "left-pad"), ["npm-dev"]);
+    // The named catalog, from the package that asks for it.
+    assert_eq!(types("packages/app/index.js", "@typescript/typescript5"), ["npm"]);
+}
+
 #[cfg(unix)]
 #[test]
 fn an_npm_alias_is_a_declared_dependency() {
