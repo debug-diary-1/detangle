@@ -316,7 +316,9 @@ mod tests {
         let run = |seconds: u32, flag: &Path| {
             let _ = std::fs::remove_file(flag);
             let wait = format!("(for /L %i in (1,1,60) do @if not exist \"{}\" ping -n 2 127.0.0.1 >NUL)", flag.display());
-            let mut cmd = shell(&format!("{wait} & ping -n {seconds} 127.0.0.1"));
+            // Without the flag by then, no long `ping` at all: the test fails
+            // waiting to hear from it rather than pass on one outside the job.
+            let mut cmd = shell(&format!("{wait} & if exist \"{}\" ping -n {seconds} 127.0.0.1", flag.display()));
             cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
             cmd.spawn().unwrap()
         };
