@@ -54,17 +54,65 @@ fn shell(command: &str) -> Command {
     c
 }
 
+/// Ends the check's processes if this one dies before the check is over.
+///
+/// A killed `fix` can't stop what it started, so a second process waits on
+/// a pipe only `fix` holds the other end of. However `fix` ends, the pipe
+/// closes, and the watcher kills the check's process group: the shell, the
+/// test runner and its workers. Unix only; on Windows a check outlives a
+/// killed `fix`.
+#[cfg(unix)]
+struct Watch {
+    watcher: std::process::Child,
+    _held: std::io::PipeWriter,
+}
+
+#[cfg(unix)]
+impl Watch {
+    /// `group` is the process group the check leads. Without a watcher the
+    /// check still runs, as it did before there was one.
+    fn over(group: u32) -> Option<Watch> {
+        use std::os::unix::process::CommandExt;
+        let (read, held) = std::io::pipe().ok()?;
+        // A group of its own: Ctrl-C in the terminal must not end the
+        // watcher before it has done its work.
+        let watcher = Command::new("sh")
+            .args(["-c", "read _; kill -s KILL -- \"-$0\"", &group.to_string()])
+            .stdin(read)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .ok()?;
+        Some(Watch { watcher, _held: held })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Watch {
+    fn drop(&mut self) {
+        // The check is over: the watcher goes first, so that the pipe
+        // closing after it finds nobody to act on it.
+        let _ = self.watcher.kill();
+        let _ = self.watcher.wait();
+    }
+}
+
 impl Check {
     pub fn run(&mut self, root: &Path) -> Result<Outcome> {
         let t = Instant::now();
         let mut cmd = shell(&self.command);
         // CI=true makes test runners run once instead of watching.
-        let out = cmd
-            .current_dir(root)
-            .env("CI", "true")
-            .stdin(Stdio::null())
-            .output()
-            .with_context(|| format!("running {}", self.command))?;
+        cmd.current_dir(root).env("CI", "true").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        let child = cmd.spawn().with_context(|| format!("running {}", self.command))?;
+        #[cfg(unix)]
+        let _watch = Watch::over(child.id());
+        let out = child.wait_with_output().with_context(|| format!("running {}", self.command))?;
         self.runs += 1;
         let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
         text.push_str(&String::from_utf8_lossy(&out.stderr));

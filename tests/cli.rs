@@ -4787,7 +4787,8 @@ fn fix_counting_check(dir: &std::path::Path, kill_on: u32, fail_if: &str) {
     std::fs::write(
         dir.join("check.sh"),
         format!(
-            "n=$(cat count 2>/dev/null || echo 0); n=$((n+1)); echo $n > count\n\
+            "echo $$ > pid\n\
+             n=$(cat count 2>/dev/null || echo 0); n=$((n+1)); echo $n > count\n\
              if [ $n -eq {kill_on} ]; then\n\
                p=$PPID\n\
                while :; do\n\
@@ -4836,6 +4837,23 @@ fn fix_continues_an_interrupted_run_where_it_stopped() {
     assert_eq!(code, Some(0), "{err}");
     assert!(!err.contains("continuing"), "{err}");
     assert_eq!(r["changes"].as_array().unwrap().len(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn fix_killed_takes_its_checks_with_it() {
+    let dir = fix_project("orphans", TYPE_CYCLE);
+    // The check kills fix and then sleeps for five seconds.
+    fix_counting_check(&dir, 2, "false");
+    assert_eq!(fix_raw(&dir, CHECKED, &[]).2, None, "the run was killed");
+    // The check led a process group; the shell and its `sleep` are both in it.
+    let group = fix_file(&dir, "pid").trim().to_string();
+    let alive = || Command::new("sh").args(["-c", "kill -s 0 -- \"-$0\"", &group]).stderr(std::process::Stdio::null()).status().unwrap().success();
+    let t = std::time::Instant::now();
+    while alive() {
+        assert!(t.elapsed() < std::time::Duration::from_secs(3), "the check is still running");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 }
 
 #[cfg(unix)]
