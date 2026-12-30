@@ -50,6 +50,10 @@ pub struct Module {
 pub struct Edge {
     pub from: usize,
     pub to: usize,
+    /// `to` is built output that isn't scanned: the module it is built from
+    /// (`ScannedFile::sources`), where a cycle through the import goes on.
+    #[serde(skip)]
+    pub source: Option<usize>,
     /// Shared with the scan's import (no copy per edge).
     pub specifier: Arc<str>,
     /// When the file imports the target more than once: every import
@@ -67,6 +71,11 @@ pub struct Edge {
 }
 
 impl Edge {
+    /// Where cycles go on from the edge: `to`, or the source behind it.
+    pub fn end(&self) -> usize {
+        self.source.unwrap_or(self.to)
+    }
+
     /// The individual imports behind the edge: (specifier, kind).
     pub fn imports(&self) -> Vec<(&str, ImportFlags)> {
         if self.each.is_empty() {
@@ -174,7 +183,7 @@ impl Graph {
             if filter.unfollowed(&g.modules[from].id) {
                 continue;
             }
-            for imp in &f.imports {
+            for (at, imp) in f.imports.iter().enumerate() {
                 if (opts.ignore_type_only && imp.flags.type_only) || (opts.exclude_dynamic && imp.flags.dynamic) {
                     continue;
                 }
@@ -220,9 +229,11 @@ impl Graph {
                     None => {
                         seen.insert(to, g.edges.len());
                         bases.push(base);
+                        let source = f.sources.iter().find(|(j, _)| *j == at).filter(|_| !filter.unfollowed(&g.modules[to].id));
                         g.edges.push(Edge {
                             from,
                             to,
+                            source: source.and_then(|(_, p)| by_path.get(p.as_os_str()).copied()),
                             specifier: imp.specifier.clone(),
                             each: vec![],
                             flags: imp.flags,
@@ -332,7 +343,7 @@ impl Graph {
                     None => {
                         seen.insert((a, b), g.edges.len());
                         g.members.push(vec![mi]);
-                        g.edges.push(Edge { from: a, to: b, circular: false, each: vec![], ..e.clone() });
+                        g.edges.push(Edge { from: a, to: b, source: None, circular: false, each: vec![], ..e.clone() });
                     }
                 }
             }
@@ -516,22 +527,26 @@ impl Graph {
                 }
                 let (kind, target) = folder_target(b);
                 let t = f.intern(kind, target);
+                let source = e.source.map(|s| &self.modules[s].id);
                 for x in ancestors(dir_of(&a.id)) {
                     if b.kind == ModuleKind::Local && inside(&b.id, x) {
                         continue;
                     }
                     let xi = f.index[ModuleKind::Local as usize][x];
+                    // Output built from the folder itself leads out of it, not into a cycle.
+                    let source = source.filter(|s| !inside(s, x)).and_then(|s| f.index[ModuleKind::Local as usize].get(folder_name(s)).copied());
                     *ce.entry(xi).or_default() += 1;
                     match seen.get(&(xi, t)) {
                         Some(&i) => {
                             let fe = &mut f.edges[i];
+                            fe.source = fe.source.or(source);
                             fe.flags = fe.flags.merge(e.flags);
                             fe.multi_type |= e.multi_type;
                             fe.types = union_types(fe.types, e.types);
                         }
                         None => {
                             seen.insert((xi, t), f.edges.len());
-                            f.edges.push(Edge { from: xi, to: t, circular: false, each: vec![], ..e.clone() });
+                            f.edges.push(Edge { from: xi, to: t, source, circular: false, each: vec![], ..e.clone() });
                         }
                     }
                 }
@@ -612,7 +627,7 @@ impl Graph {
         }
         for e in &self.edges {
             if self.counts_for_cycles(e, ignore_type_only) {
-                dg.add_edge(NodeIndex::new(e.from), NodeIndex::new(e.to), ());
+                dg.add_edge(NodeIndex::new(e.from), NodeIndex::new(e.end()), ());
             }
         }
         let mut cycles: Vec<Vec<usize>> = tarjan_scc(&dg)
@@ -636,7 +651,7 @@ impl Graph {
             let e = &self.edges[i];
             let circular = self.counts_for_cycles(e, ignore_type_only)
                 && self.cycle_of[e.from].is_some()
-                && self.cycle_of[e.from] == self.cycle_of[e.to];
+                && self.cycle_of[e.from] == self.cycle_of[e.end()];
             self.edges[i].circular = circular;
         }
         self.cycles = cycles;
@@ -646,7 +661,7 @@ impl Graph {
     pub fn cycle_path(&self, edge: usize) -> Vec<usize> {
         let e = &self.edges[edge];
         let mut path = vec![e.from];
-        path.extend(self.path_between(e.to, e.from, true).unwrap_or_default());
+        path.extend(self.path_between(e.end(), e.from, true).unwrap_or_default());
         path
     }
 
@@ -662,17 +677,24 @@ impl Graph {
     }
 
     /// BFS for the shortest module path `from → … → to` (inclusive).
-    /// With `circular_only`, only edges marked circular are followed.
+    /// With `circular_only`, only edges marked circular are followed, to
+    /// where a cycle goes on from them (`Edge::end`).
     pub fn path_between(&self, from: usize, to: usize, circular_only: bool) -> Option<Vec<usize>> {
-        self.path_where(from, to, |e| !circular_only || e.circular, |_| true)
+        if circular_only { self.path_where(from, to, |e| e.circular, |_| true) } else { self.search(from, to, |e| e.to, |_| true, |_| true) }
     }
 
-    /// BFS for the shortest path `from → … → to` using only edges satisfying
-    /// `edge_ok` and intermediate/end modules satisfying `node_ok`.
-    pub fn path_where(
+    /// BFS for the shortest path `from → … → to` along cycles (each edge
+    /// leads to its `Edge::end`) using only edges satisfying `edge_ok` and
+    /// intermediate/end modules satisfying `node_ok`.
+    pub fn path_where(&self, from: usize, to: usize, edge_ok: impl Fn(&Edge) -> bool, node_ok: impl Fn(usize) -> bool) -> Option<Vec<usize>> {
+        self.search(from, to, Edge::end, edge_ok, node_ok)
+    }
+
+    fn search(
         &self,
         from: usize,
         to: usize,
+        end: impl Fn(&Edge) -> usize,
         edge_ok: impl Fn(&Edge) -> bool,
         node_ok: impl Fn(usize) -> bool,
     ) -> Option<Vec<usize>> {
@@ -705,12 +727,13 @@ impl Graph {
                 }
                 for &e in &self.out[m] {
                     let edge = &self.edges[e];
-                    if seen[edge.to] == epoch || !edge_ok(edge) || !node_ok(edge.to) {
+                    let next = end(edge);
+                    if seen[next] == epoch || !edge_ok(edge) || !node_ok(next) {
                         continue;
                     }
-                    seen[edge.to] = epoch;
-                    prev[edge.to] = m;
-                    queue.push_back(edge.to);
+                    seen[next] = epoch;
+                    prev[next] = m;
+                    queue.push_back(next);
                 }
             }
             None
@@ -727,24 +750,6 @@ impl Graph {
             for &e in adj {
                 let next = if forward { self.edges[e].to } else { self.edges[e].from };
                 if seen.insert(next) {
-                    q.push_back(next);
-                }
-            }
-        }
-        seen
-    }
-
-    /// Modules reachable from `start` (forward) or reaching it (backward),
-    /// following only edges satisfying `edge_ok`.
-    pub fn closure_where(&self, start: usize, forward: bool, edge_ok: impl Fn(&Edge) -> bool) -> HashSet<usize> {
-        let mut seen = HashSet::from([start]);
-        let mut q = VecDeque::from([start]);
-        while let Some(m) = q.pop_front() {
-            let adj = if forward { &self.out[m] } else { &self.inc[m] };
-            for &e in adj {
-                let edge = &self.edges[e];
-                let next = if forward { edge.to } else { edge.from };
-                if edge_ok(edge) && seen.insert(next) {
                     q.push_back(next);
                 }
             }
@@ -1474,9 +1479,17 @@ impl PathFilter {
 /// (`.` at the root), `node_modules/<name>` for a package, else its id.
 fn folder_target(m: &Module) -> (ModuleKind, String) {
     match m.kind {
-        ModuleKind::Local => (ModuleKind::Local, match dir_of(&m.id) { "" => ".".to_string(), d => d.to_string() }),
+        ModuleKind::Local => (ModuleKind::Local, folder_name(&m.id).to_string()),
         ModuleKind::Npm => (ModuleKind::Npm, format!("node_modules/{}", m.id)),
         k => (k, m.id.clone()),
+    }
+}
+
+/// The folder of a local file: `.` at the root.
+fn folder_name(id: &str) -> &str {
+    match dir_of(id) {
+        "" => ".",
+        dir => dir,
     }
 }
 

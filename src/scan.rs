@@ -307,7 +307,7 @@ mod cache {
                 let path = root.join(rel);
                 let raw = e.imports.iter().map(|(s, b)| (s.clone(), ImportFlags::from_bits(*b))).collect();
                 let key = path.as_os_str().to_os_string();
-                let file = ScannedFile { path, imports: vec![], parse_errors: e.errors, raw, stamp: parse_meta(&e.meta), overlaid: false, by_program: vec![] };
+                let file = ScannedFile { path, imports: vec![], parse_errors: e.errors, raw, stamp: parse_meta(&e.meta), overlaid: false, by_program: vec![], sources: vec![] };
                 let hash = (content && !e.hash.is_empty()).then(|| e.hash.clone());
                 (key, Hit { file, hash })
             })
@@ -401,6 +401,9 @@ pub struct ScannedFile {
     /// The imports, by position, that a TypeScript program holding the file
     /// resolved after they had failed (`Programs`).
     by_program: Vec<usize>,
+    /// The imports, by position, that resolved to built output which isn't
+    /// scanned, with the scanned source file it is built from.
+    pub sources: Vec<(usize, PathBuf)>,
 }
 
 /// What a rebuild had to do.
@@ -553,7 +556,30 @@ impl Session {
         let named = self.apply_paths(fresh);
         let conditioned = self.apply_conditions(fresh, before);
         let referenced = self.apply_references(fresh, redirected);
-        self.apply_ambient(fresh) || named || conditioned || referenced
+        let ambient = self.apply_ambient(fresh);
+        self.find_sources();
+        ambient || named || conditioned || referenced
+    }
+
+    /// Finds the source behind the imports that resolved to built output
+    /// which isn't scanned (git ignores `dist/`): the output is a leaf of
+    /// the graph, and a cycle between two packages goes on in the source it
+    /// is built from (`built_source`). The import keeps its target: that is
+    /// what the file imports, and what rules are about. What an output is
+    /// built from follows from the tsconfigs and the set of files alone.
+    fn find_sources(&mut self) {
+        let (r, scanned) = (&self.resolver, Reached::new(&self.files));
+        let output = |imp: &Import| match &imp.target {
+            Target::Local(p) if !imp.flags.ambient && (is_javascript(p) || is_declaration(p)) && scanned.position(p).is_none() => Some(p.clone()),
+            _ => None,
+        };
+        let outputs: Vec<Vec<(usize, PathBuf)>> = self.files.par_iter().map(|f| f.imports.iter().enumerate().filter_map(|(j, imp)| Some((j, output(imp)?))).collect()).collect();
+        let distinct: HashSet<&PathBuf> = outputs.iter().flatten().map(|(_, output)| output).collect();
+        let common = Mutex::default();
+        let sources: HashMap<&PathBuf, PathBuf> = distinct.into_par_iter().filter_map(|output| Some((output, built_source(r, &scanned, &common, output)?))).collect();
+        for (f, outputs) in self.files.iter_mut().zip(&outputs) {
+            f.sources = outputs.iter().filter_map(|(j, output)| Some((*j, sources.get(output)?.clone()))).collect();
+        }
     }
 
     /// Puts back the imports that `apply_conditions` resolved last, and
@@ -1899,7 +1925,7 @@ enum Scanned {
 /// its stamp is the same, or its contents hash to `prev_hash`. The result
 /// still needs `resolve`.
 fn parse_file(path: PathBuf, prev: Option<&ScannedFile>, prev_hash: Option<&str>, detect: &Detect) -> (ScannedFile, Scanned) {
-    let reuse = |prev: &ScannedFile, stamp: Stamp| ScannedFile { imports: vec![], by_program: vec![], stamp, ..prev.clone() };
+    let reuse = |prev: &ScannedFile, stamp: Stamp| ScannedFile { imports: vec![], by_program: vec![], sources: vec![], stamp, ..prev.clone() };
     if let Some(prev) = prev
         && prev.stamp.is_some()
         && prev.stamp == stamp(&path)
@@ -1910,7 +1936,7 @@ fn parse_file(path: PathBuf, prev: Option<&ScannedFile>, prev_hash: Option<&str>
     let (source, st) = match read_source(&path) {
         Ok(r) => r,
         Err(_) => {
-            return (ScannedFile { stamp: stamp(&path), path, imports: vec![], parse_errors: 1, raw: vec![], overlaid: false, by_program: vec![] }, Scanned::Parsed);
+            return (ScannedFile { stamp: stamp(&path), path, imports: vec![], parse_errors: 1, raw: vec![], overlaid: false, by_program: vec![], sources: vec![] }, Scanned::Parsed);
         }
     };
     if let (Some(prev), Some(h)) = (prev, prev_hash)
@@ -1923,13 +1949,13 @@ fn parse_file(path: PathBuf, prev: Option<&ScannedFile>, prev_hash: Option<&str>
         alloc.reset();
         extract(&alloc, &path, &source, detect)
     });
-    (ScannedFile { path, imports: vec![], parse_errors, raw, stamp: st, overlaid: false, by_program: vec![] }, Scanned::Parsed)
+    (ScannedFile { path, imports: vec![], parse_errors, raw, stamp: st, overlaid: false, by_program: vec![], sources: vec![] }, Scanned::Parsed)
 }
 
 impl ScannedFile {
     #[cfg(test)]
     pub fn for_test(path: PathBuf, imports: Vec<Import>) -> Self {
-        ScannedFile { path, imports, parse_errors: 0, raw: vec![], stamp: None, overlaid: false, by_program: vec![] }
+        ScannedFile { path, imports, parse_errors: 0, raw: vec![], stamp: None, overlaid: false, by_program: vec![], sources: vec![] }
     }
 
     fn resolve(&mut self, resolver: &Resolvers) {
@@ -2694,6 +2720,41 @@ fn source_of(output: &Path) -> Option<PathBuf> {
     let name = output.to_str()?;
     let (stem, sources) = FROM.iter().find_map(|(ext, sources)| Some((name.strip_suffix(ext)?, sources)))?;
     sources.iter().map(|ext| PathBuf::from(format!("{stem}{ext}"))).find(|p| p.is_file())
+}
+
+/// The scanned source file that `output`, a file that is there and isn't
+/// scanned, is built from: a tsconfig in a directory above it, nearest
+/// first, writes there and names the source. The output lies in its
+/// `declarationDir` or `outDir`, and its path from there is the source's
+/// path from `rootDir`; without `rootDir`, from the tsconfig's directory
+/// with `composite`, else from the directory the project's files have in
+/// common (kept in `common`, by tsconfig), or the tsconfig's (TypeScript 6).
+/// Without `outDir` it lies beside the source.
+fn built_source(resolver: &Resolvers, scanned: &Reached, common: &Mutex<HashMap<PathBuf, Option<PathBuf>>>, output: &Path) -> Option<PathBuf> {
+    let from = |program: &TsProgram| {
+        let source = |path: &Path| source_of(path).filter(|source| program.roots.contains(source) && scanned.position(source).is_some());
+        let emit = resolver.emit_of(program);
+        let written: Vec<&Path> = [&emit.declaration_dir, &emit.out_dir].into_iter().flatten().filter_map(|dir| output.strip_prefix(dir).ok()).collect();
+        if written.is_empty() {
+            return if emit.out_dir.is_none() { source(output) } else { None };
+        }
+        let own = program.tsconfig.parent()?;
+        let shared = || {
+            if let Some(known) = common.lock().unwrap().get(&program.tsconfig) {
+                return known.clone();
+            }
+            let shared = scanned.shared_dir(program);
+            common.lock().unwrap().entry(program.tsconfig.clone()).or_insert(shared).clone()
+        };
+        let dirs = match (&emit.root_dir, emit.composite) {
+            (Some(dir), _) => vec![dir.clone()],
+            (None, Some(true)) => vec![own.to_path_buf()],
+            _ => shared().into_iter().chain([own.to_path_buf()]).collect(),
+        };
+        dirs.iter().find_map(|dir| written.iter().find_map(|rest| source(&dir.join(rest))))
+    };
+    let above = output.ancestors().skip(1).take_while(|dir| crate::tsconfig_fallback::is_under(dir, &resolver.root));
+    above.into_iter().find_map(|dir| resolver.programs_in(dir).iter().filter(|p| !resolver.base_only(p)).find_map(|p| from(p)))
 }
 
 /// The declaration file TypeScript looks for where an `exports` entry names
@@ -3904,13 +3965,26 @@ impl<'a> Reached<'a> {
         let _ = self.edges.set(edges);
     }
 
-    fn walk(&self, resolver: &Resolvers, program: &TsProgram) -> Vec<bool> {
+    /// The scanned files that the tsconfig of `program` names, by position.
+    fn named(&self, program: &TsProgram) -> impl Iterator<Item = usize> {
         // The files are in `Path` order: the ones under a directory are together.
-        let named = program.roots.under.iter().flat_map(|dir| {
+        program.roots.under.iter().flat_map(|dir| {
             let first = self.files.partition_point(|f| f.path.as_path() < dir.as_path());
             let under = self.files[first..].iter().take_while(move |f| crate::tsconfig_fallback::is_under(&f.path, dir));
             under.enumerate().filter(|(_, f)| program.roots.contains(&f.path)).map(move |(i, _)| first + i)
-        });
+        })
+    }
+
+    /// The directory that the files `program` names have in common, which
+    /// TypeScript lays its output out from: declaration files don't count.
+    fn shared_dir(&self, program: &TsProgram) -> Option<PathBuf> {
+        let mut dirs = self.named(program).map(|i| &self.files[i].path).filter(|p| !is_declaration(p)).filter_map(|p| p.parent());
+        let first = dirs.next()?;
+        dirs.try_fold(first, |shared, dir| shared.ancestors().find(|a| dir.starts_with(a))).map(Path::to_path_buf)
+    }
+
+    fn walk(&self, resolver: &Resolvers, program: &TsProgram) -> Vec<bool> {
+        let named = self.named(program);
         let typed = resolver.types_of(program, self).local.iter().filter_map(|p| self.position(p));
         let edges = self.edges.get_or_init(|| self.files.iter().map(|f| self.imported(f)).collect());
         let mut inside = vec![false; self.files.len()];
@@ -5176,6 +5250,56 @@ export const f = (x) => [module.require("./g"), process.getBuiltinModule("fs"), 
         t.write("src/b.ts", "export {};");
         s.update(&[t.path("src/b.ts")]).unwrap();
         assert_eq!((s.resolver.id, s.work.reresolved), (resolver, 1));
+    }
+
+    /// The source behind an import of built output that is ignored is known
+    /// after every kind of change, as in a new scan.
+    #[test]
+    fn the_source_of_built_output_follows_every_kind_of_change() {
+        let tsconfig = r#"{ "compilerOptions": { "outDir": "dist", "rootDir": "src" }, "include": ["src"] }"#;
+        let t = Tmp::new(
+            "built-live",
+            &[
+                (".gitignore", "dist/\n"),
+                ("package.json", r#"{ "workspaces": ["packages/*"] }"#),
+                ("packages/a/src/index.ts", "import 'b';"),
+                ("packages/b/package.json", r#"{ "name": "b", "exports": "./dist/index.js" }"#),
+                ("packages/b/tsconfig.json", tsconfig),
+                ("packages/b/src/index.ts", ""),
+                ("packages/b/dist/index.js", ""),
+            ],
+        );
+        let (a, b) = (t.path("packages/a/src/index.ts"), t.path("packages/b/src/index.ts"));
+        let output = Target::Local(t.path("packages/b/dist/index.js"));
+        let check = |s: &Session, source: Option<(usize, &Path)>| {
+            let of = |s: &Session| s.files().iter().find(|f| f.path == a).map(|f| (f.imports.clone(), f.sources.clone())).unwrap();
+            let (imports, sources) = of(s);
+            assert_eq!(imports.iter().filter(|i| i.target == output).count(), 1);
+            assert_eq!(sources, source.map(|(at, path)| (at, path.to_path_buf())).into_iter().collect::<Vec<_>>());
+        };
+        let mut s = t.session();
+        check(&s, Some((0, &b)));
+        // The source is saved, then the importing file.
+        t.write("packages/b/src/index.ts", "export {};");
+        s.update(std::slice::from_ref(&b)).unwrap();
+        assert!(!s.work.graph_changed);
+        check(&s, Some((0, &b)));
+        t.write("packages/a/src/index.ts", "import './more'; import 'b';");
+        s.update(std::slice::from_ref(&a)).unwrap();
+        check(&s, Some((1, &b)));
+        // In an editor buffer, and with a new resolver.
+        assert!(s.overlay(&a, "import 'b'; import './more';"));
+        check(&s, Some((0, &b)));
+        s.refresh_resolution().unwrap();
+        check(&s, Some((0, &b)));
+        // The source goes away, and comes back as another file.
+        std::fs::remove_file(&b).unwrap();
+        s.update(std::slice::from_ref(&b)).unwrap();
+        check(&s, None);
+        let tsx = t.path("packages/b/src/index.tsx");
+        t.write("packages/b/src/index.tsx", "");
+        s.update(std::slice::from_ref(&tsx)).unwrap();
+        check(&s, Some((0, &tsx)));
     }
 
     /// An import that a `declare module` answered last time takes the

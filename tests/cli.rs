@@ -3478,6 +3478,126 @@ fn a_package_importing_its_own_output_gets_the_source() {
     assert_eq!(got, resolved(&[("@own/core", "unresolvable"), ("elements", "unresolvable")]));
 }
 
+/// Built and git-ignored output isn't scanned, so an import of a workspace
+/// package ends there, and a cycle between two packages would go unseen
+/// (#95). It goes on in the source file the package's own tsconfig builds
+/// that output from. The import itself stays at the output, which is what
+/// rules are about: one against deep imports into another package's `src/`
+/// has nothing to say about an import through its `exports`.
+#[test]
+fn a_cycle_through_built_output_that_is_ignored_is_found() {
+    let dir = std::env::temp_dir().join(format!("detangle-built-output-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let write = |path: &str, text: &str| {
+        let p = dir.join(path);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    };
+    write("package.json", r#"{ "name": "root", "private": true, "workspaces": ["packages/*"] }"#);
+    write(".gitignore", "dist/\ntypes/\nnode_modules/\n");
+    write(
+        "detangle.toml",
+        r#"
+[[forbidden]]
+name = "no-circular"
+severity = "error"
+to = { circular = true }
+
+[[forbidden]]
+name = "no-folder-cycles"
+severity = "error"
+scope = "folder"
+to = { circular = true }
+
+[[forbidden]]
+name = "cycles-through-b"
+severity = "error"
+to = { circular = true, via = '^packages/b/src/' }
+
+[[forbidden]]
+name = "cycles-in-sources"
+severity = "error"
+to = { circular = true, via_only = '/src/' }
+
+[[forbidden]]
+name = "no-package-internals"
+severity = "error"
+from = { path = '^packages/([^/]+)/' }
+to = { path = '^packages/[^/]+/src/', path_not = '^packages/$1/' }
+"#,
+    );
+    let import = |spec: &str| format!("import {{ x }} from \"{spec}\";\nexport const y = () => x;\n");
+    // A package with `exports`, `compilerOptions`, and what it imports; it is
+    // built, and a test imports the package by its own name.
+    let package = |name: &str, exports: &str, options: &str, imports: &str| {
+        write(&format!("packages/{name}/package.json"), &format!(r#"{{ "name": "@v/{name}", "type": "module", "dependencies": {{ "{imports}": "*" }}, "exports": {exports} }}"#));
+        write(&format!("packages/{name}/tsconfig.json"), &format!(r#"{{ "compilerOptions": {options}, "include": ["src"], "exclude": ["src/left-out.ts"] }}"#));
+        write(&format!("packages/{name}/src/index.ts"), &import(imports));
+        write(&format!("packages/{name}/src/index.test.ts"), &import(&format!("@v/{name}")));
+        for output in ["dist/index.js", "dist/index.d.ts", "types/index.d.ts"] {
+            write(&format!("packages/{name}/{output}"), &import(imports));
+        }
+    };
+    let dist = r#"{ "import": "./dist/index.js", "types": "./dist/index.d.ts" }"#;
+    let options = r#"{ "outDir": "dist", "rootDir": "src", "declaration": true }"#;
+    // The issue's two packages.
+    package("a", dist, options, "@v/b");
+    package("b", dist, options, "@v/a");
+    // Without `rootDir` TypeScript takes the directory the files have in
+    // common; `declarationDir`, and the `types` entry first.
+    package("c", r#"{ "types": "./types/index.d.ts", "default": "./dist/index.js" }"#, r#"{ "outDir": "dist", "declarationDir": "types" }"#, "@v/d");
+    package("d", dist, r#"{ "outDir": "dist" }"#, "@v/c");
+    // No cycle: nothing says what a bundler's file is made of, nor a file
+    // the tsconfig leaves out.
+    package("e", r#""./dist/bundle.js""#, options, "@v/f");
+    package("f", r#""./dist/left-out.js""#, options, "@v/e");
+    write("packages/e/dist/bundle.js", "");
+    write("packages/f/dist/left-out.js", "");
+    write("packages/f/src/left-out.ts", &import("@v/e"));
+
+    let check = |how: &str| {
+        // The dependencies are the ones written.
+        let index = |p: &str| targets_of(&dir, &format!("packages/{p}/src/index.ts"));
+        assert_eq!(index("a"), resolved(&[("@v/b", "packages/b/dist/index.js")]), "{how}");
+        assert_eq!(index("d"), resolved(&[("@v/c", "packages/c/types/index.d.ts")]), "{how}");
+        let (out, err, code) = run_in(&dir, &["check", "-f", "json"]);
+        assert_eq!(code, 1, "{how}: {out}{err}");
+        let found: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let text = |v: &serde_json::Value| v.as_str().unwrap().trim_start_matches("packages/").to_string();
+        let of = |rule: &str| -> Vec<String> {
+            let of_rule = found.as_array().unwrap().iter().filter(|v| v["rule"] == rule);
+            of_rule.map(|v| format!("{} -> {}: {}", text(&v["from"]), text(&v["to"]), v["cycle"].as_array().unwrap().iter().map(text).collect::<Vec<_>>().join(" "))).collect()
+        };
+        let ab = ["a/src/index.ts -> b/dist/index.js: a/src/index.ts b/src/index.ts a/src/index.ts", "b/src/index.ts -> a/dist/index.js: b/src/index.ts a/src/index.ts b/src/index.ts"];
+        let cd = ["c/src/index.ts -> d/dist/index.js: c/src/index.ts d/src/index.ts c/src/index.ts", "d/src/index.ts -> c/types/index.d.ts: d/src/index.ts c/src/index.ts d/src/index.ts"];
+        assert_eq!(of("no-circular"), [ab, cd].concat(), "{how}");
+        assert_eq!(of("cycles-in-sources"), [ab, cd].concat(), "{how}");
+        assert_eq!(of("cycles-through-b"), ab, "{how}");
+        // A test's import of its own package isn't a cycle of the folder.
+        let folders = ["a/src -> b/dist: a/src b/src a/src", "b/src -> a/dist: b/src a/src b/src", "c/src -> d/dist: c/src d/src c/src", "d/src -> c/types: d/src c/src d/src"];
+        assert_eq!(of("no-folder-cycles"), folders, "{how}");
+        assert_eq!(of("no-package-internals"), [""; 0], "{how}");
+        // `why` follows the imports as written.
+        let (out, _, code) = run_in(&dir, &["why", "packages/a/src/index.ts", "packages/b/dist/index.js"]);
+        assert!(code == 0 && out.contains("1 hops"), "{how}: {out}");
+    };
+    check("not linked");
+    #[cfg(unix)]
+    {
+        std::fs::create_dir_all(dir.join("node_modules/@v")).unwrap();
+        for name in ["a", "b", "c", "d", "e", "f"] {
+            std::os::unix::fs::symlink(format!("../../packages/{name}"), dir.join("node_modules/@v").join(name)).unwrap();
+        }
+        check("linked");
+    }
+    // A source that a rule doesn't follow the output into.
+    let config = std::fs::read_to_string(dir.join("detangle.toml")).unwrap();
+    write("detangle.toml", &format!("[options]\ndo_not_follow = '/dist/'\n{config}"));
+    let (out, _, _) = run_in(&dir, &["check", "-f", "json"]);
+    assert!(!out.contains("no-circular"), "{out}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// pnpm with `publicHoistPattern` or `shamefullyHoist` also links the
 /// workspace packages whose names match into the root's `node_modules`
 /// (`hoistWorkspacePackages`, on since pnpm 9), for every file below it.

@@ -410,7 +410,7 @@ impl<'g> Ctx<'g> {
         let mut out = HashSet::new();
         for e in g.edges.iter().filter(|e| e.circular) {
             if want.0.as_ref().is_none_or(|l| self.edge_has_any(e, l)) && !want.1.as_ref().is_some_and(|l| self.edge_has_any(e, l)) {
-                out.insert((e.from, e.to));
+                out.insert((e.from, e.end()));
             }
         }
         out
@@ -674,31 +674,31 @@ impl Compiled<'_> {
         if let Some(spec) = &self.via_only {
             let scc = &g.cycles[g.cycle_of[e.from]?];
             let ok: HashSet<usize> = scc.iter().copied().filter(|&m| cx.target_matches(spec, m, caps)).collect();
-            if !ok.contains(&e.from) || !ok.contains(&e.to) {
+            if !ok.contains(&e.from) || !ok.contains(&e.end()) {
                 return None;
             }
             // Every dependency of the cycle must have the wanted types too.
             let typed = self.via_only_edges.get();
-            let edge_ok = |x: &Edge| x.circular && typed.is_none_or(|t| t.contains(&(x.from, x.to)));
+            let edge_ok = |x: &Edge| x.circular && typed.is_none_or(|t| t.contains(&(x.from, x.end())));
             if !edge_ok(e) {
                 return None;
             }
-            let back = g.path_where(e.to, e.from, edge_ok, |m| ok.contains(&m))?;
+            let back = g.path_where(e.end(), e.from, edge_ok, |m| ok.contains(&m))?;
             return found(std::iter::once(e.from).chain(back).collect());
         }
         if let (Some(typed), None) = (self.via_edges.get(), self.via.as_ref().filter(|v| v.path.is_some() || v.not.is_some())) {
             // Some dependency of a simple cycle through this one has the types.
-            if typed.contains(&(e.from, e.to)) {
+            if typed.contains(&(e.from, e.end())) {
                 return found(g.cycle_path(i));
             }
             let mut hits: Vec<&(usize, usize)> = typed.iter().collect();
             hits.sort_unstable();
             for &(a, b) in hits {
-                // A simple cycle through `e` leaves e.from and enters e.to only through `e`.
-                if a == e.from || b == e.to {
+                // A simple cycle through `e` leaves e.from and enters e.end() only through `e`.
+                if a == e.from || b == e.end() {
                     continue;
                 }
-                let Some(leg1) = g.path_where(e.to, a, |x| x.circular, |m| m != e.from) else { continue };
+                let Some(leg1) = g.path_where(e.end(), a, |x| x.circular, |m| m != e.from) else { continue };
                 let used: HashSet<usize> = leg1.iter().copied().collect();
                 if used.contains(&b) {
                     continue;
@@ -713,15 +713,13 @@ impl Compiled<'_> {
             // module: the two legs may only share `hit`. (Exact search is
             // NP-hard in general; trying each candidate with shortest legs is
             // sound — it never reports a non-cycle — and finds nearly all.)
-            let fwd = g.closure_where(e.to, true, |x| x.circular);
-            let bwd = g.closure_where(e.from, false, |x| x.circular);
-            let mut members: Vec<usize> = fwd.intersection(&bwd).copied().collect();
+            let mut members = g.cycles[g.cycle_of[e.from]?].clone();
             members.sort_unstable();
             for hit in members {
                 if !cx.target_matches(spec, hit, caps) {
                     continue;
                 }
-                let Some(a) = g.path_where(e.to, hit, |x| x.circular, |m| m != e.from || hit == e.from) else {
+                let Some(a) = g.path_where(e.end(), hit, |x| x.circular, |m| m != e.from || hit == e.from) else {
                     continue;
                 };
                 let used: HashSet<usize> = a.iter().copied().filter(|&m| m != hit).collect();

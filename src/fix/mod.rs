@@ -185,10 +185,11 @@ impl State {
     }
 }
 
-/// Edges a rewrite should try to remove.
+/// Edges a rewrite should try to remove. Not a cycle's import of built
+/// output: what that holds isn't the source to work on.
 fn targets(a: &Analysis) -> Vec<usize> {
     let g = &a.graph;
-    let mut set: BTreeSet<usize> = g.edges.iter().enumerate().filter(|(_, e)| e.circular).map(|(i, _)| i).collect();
+    let mut set: BTreeSet<usize> = g.edges.iter().enumerate().filter(|(_, e)| e.circular && e.source.is_none()).map(|(i, _)| i).collect();
     for v in a.violations.iter().filter(|v| v.cycle.is_empty() && matches!(v.scope, crate::config::Scope::Module)) {
         let Some(to) = v.to.filter(|&t| g.modules[t].kind == crate::graph::ModuleKind::Local) else { continue };
         set.extend(g.out[v.from].iter().copied().filter(|&e| g.edges[e].to == to));
