@@ -1548,13 +1548,13 @@ pub fn propose(ctx: &Ctx) -> Vec<Candidate> {
         // Not while marking an import of the cycle type-only may settle it.
         let cycle = g.cycle_of[a];
         let settles = *types_only.entry(cycle).or_insert_with(|| {
-            g.edges.iter().any(|e| e.circular && g.cycle_of[e.from] == cycle && !e.flags.type_only && w.only_types(e.from, e.to))
+            g.edges.iter().any(|e| e.circular && e.source.is_none() && g.cycle_of[e.from] == cycle && !e.flags.type_only && w.only_types(e.from, e.to))
         });
         // First everything of `a` that needs the cycle at once, then what
         // needs this one module.
         let mut lifts = vec![];
         if !settles && lifted.insert(a) {
-            let all: Vec<usize> = g.out[a].iter().map(|&e| &g.edges[e]).filter(|e| e.circular && !e.flags.type_only).map(|e| e.to).collect();
+            let all: Vec<usize> = g.out[a].iter().map(|&e| &g.edges[e]).filter(|e| e.circular && e.source.is_none() && !e.flags.type_only).map(|e| e.to).collect();
             if all.len() > 1 {
                 lifts.push((1, w.plan_up(a, &all)));
             }

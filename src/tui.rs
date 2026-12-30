@@ -921,7 +921,7 @@ impl<'a> App<'a> {
             let path = &self.cycle_paths[c];
             for (i, &m) in path.iter().enumerate() {
                 if i > 0 {
-                    let edge = g.out[path[i - 1]].iter().map(|&e| &g.edges[e]).find(|e| e.to == m);
+                    let edge = g.out[path[i - 1]].iter().map(|&e| &g.edges[e]).find(|e| e.circular && e.end() == m);
                     let mut l = vec![Span::styled("  ↓ ", Style::new().fg(Color::Red))];
                     if let Some(e) = edge {
                         l.push(Span::styled(format!("{:?}", e.specifier), Style::new().dim()));

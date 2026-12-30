@@ -961,6 +961,7 @@ pub fn html(g: &Graph, vs: &[Violation], config: Option<&std::path::Path>) -> St
         "k": g.modules.iter().map(|m| kind(m.kind)).collect::<Vec<_>>(),
         "cy": g.cycle_of.iter().map(|c| c.map_or(-1, |c| c as i64)).collect::<Vec<_>>(),
         "e": edges,
+        "src": g.edges.iter().enumerate().filter_map(|(i, e)| Some((i, e.source?))).collect::<std::collections::BTreeMap<_, _>>(),
         "cycles": g.cycles,
         "loops": (0..g.cycles.len()).map(|c| g.representative_cycle(c)).collect::<Vec<_>>(),
         "v": vs.iter().map(|v| json!({

@@ -164,6 +164,8 @@ const F = { TYPE: 1, DYN: 2, REQ: 4, REEXP: 8, RES: 16, CIRC: 32, DEV: 64, PEER:
 const N = D.m.length, E = D.e.length / 3;
 const out = Array.from({ length: N }, () => []), inc = Array.from({ length: N }, () => []);
 for (let i = 0; i < E; i++) { out[D.e[i * 3]].push(i); inc[D.e[i * 3 + 1]].push(i); }
+// Where a cycle goes on from a dependency: the source behind ignored build output.
+const eEnd = (i) => D.src[i] ?? D.e[i * 3 + 1];
 const eFrom = (i) => D.e[i * 3], eTo = (i) => D.e[i * 3 + 1], eBits = (i) => D.e[i * 3 + 2];
 const byId = new Map(D.m.map((id, i) => [id + "\u0000" + D.k[i], i]));
 const local = (i) => D.k[i] === 0;
@@ -354,12 +356,12 @@ function openModule(i, stay) {
 /** Shortest loop i → … → i over circular dependencies (BFS). */
 function loopThrough(i) {
   const prev = new Map([[i, -1]]), q = [];
-  for (const e of out[i]) if (eBits(e) & F.CIRC && !prev.has(eTo(e))) { prev.set(eTo(e), i); q.push(eTo(e)); }
+  for (const e of out[i]) if (eBits(e) & F.CIRC && !prev.has(eEnd(e))) { prev.set(eEnd(e), i); q.push(eEnd(e)); }
   for (let k = 0; k < q.length; k++) {
     const m = q[k];
     for (const e of out[m]) {
       if (!(eBits(e) & F.CIRC)) continue;
-      const t = eTo(e);
+      const t = eEnd(e);
       if (t === i) { const path = [i]; for (let c = m; c !== i; c = prev.get(c)) path.push(c); path.push(i); return [path[0], ...path.slice(1, -1).reverse(), i]; }
       if (!prev.has(t)) { prev.set(t, m); q.push(t); }
     }
