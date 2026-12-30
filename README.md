@@ -1,6 +1,6 @@
 # detangle
 
-Fast dependency analysis and architecture rules for JavaScript and TypeScript: find import cycles, enforce boundaries between parts of your code, and explore the dependency graph. Works with React, Vue, Svelte and Angular. Written in Rust on top of the [oxc](https://oxc.rs) parser and resolver.
+Fast dependency analysis and architecture rules for JavaScript and TypeScript: find import cycles, enforce boundaries between parts of your code, and explore the dependency graph. Works with React, Vue, Svelte, Angular, and Lit and other web components. Written in Rust on top of the [oxc](https://oxc.rs) parser and resolver.
 
 **[Website](https://debug-diary-1.github.io/detangle/)** · **[Benchmarks](https://debug-diary-1.github.io/detangle/#benchmarks)** · **[Full reference](https://github.com/debug-diary-1/detangle/blob/main/docs/reference.md)** · **[Releases](https://github.com/debug-diary-1/detangle/releases)**
 
