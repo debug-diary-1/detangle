@@ -548,8 +548,8 @@ fn run() -> Result<ExitCode> {
             }
             let stale = report::Stale { entries: &a.stale, severity: project.config().options.baseline_stale };
             let (g, vs) = (&a.graph, &a.violations);
-            let not_installed = report::not_installed_note(g);
-            if let Some(n) = &not_installed {
+            let note = report::check_note(g, project.config());
+            if let Some(n) = &note {
                 eprintln!("{}", Paint::stderr().dim(&format!("note: {n}")));
             }
             match format {
@@ -557,9 +557,9 @@ fn run() -> Result<ExitCode> {
                 CheckFormat::Json => {
                     println!("{}", serde_json::to_string_pretty(&report::check_json(g, vs, &stale))?)
                 }
-                CheckFormat::Markdown => print!("{}", report::markdown(g, vs, &stale)),
+                CheckFormat::Markdown => print!("{}", report::markdown(g, vs, &stale, note.as_deref())),
                 CheckFormat::Github | CheckFormat::Teamcity | CheckFormat::Azure => {
-                    if let (CheckFormat::Github, Some(n)) = (format, &not_installed) {
+                    if let (CheckFormat::Github, Some(n)) = (format, &note) {
                         println!("::warning title=detangle::{n}");
                     }
                     print!(

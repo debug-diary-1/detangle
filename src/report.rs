@@ -56,6 +56,34 @@ pub fn not_installed_note(g: &Graph) -> Option<String> {
     (!notes.is_empty()).then(|| notes.join(". Also, "))
 }
 
+/// What `check` says besides its findings, in one line, or `None`:
+/// `not_installed_note`, and which imports a cycle could go on behind unseen.
+pub fn check_note(g: &Graph, cfg: &crate::config::Config) -> Option<String> {
+    let cycles = cfg.forbidden.iter().any(|r| r.severity != Severity::Off && r.to.circular == Some(true));
+    let notes: Vec<String> = [not_installed_note(g), cycles.then(|| untraced_note(g, &cfg.options)).flatten()].into_iter().flatten().collect();
+    (!notes.is_empty()).then(|| notes.join(". Also, "))
+}
+
+/// Which imports of build output could hide a cycle, and what to do about
+/// it, or `None`.
+fn untraced_note(g: &Graph, opts: &crate::config::Options) -> Option<String> {
+    let untraced = g.untraced(opts);
+    if untraced.is_empty() {
+        return None;
+    }
+    let imports: usize = untraced.iter().map(|(_, n)| n).sum();
+    let mut names: Vec<&str> = untraced.iter().map(|(name, _)| name.as_str()).take(5).collect();
+    if untraced.len() > 5 {
+        names.push("…");
+    }
+    Some(format!(
+        "{} {} at build output whose source isn't known ({}), so a cycle between packages could go unseen: set `outDir` and `rootDir` in the package's tsconfig, see https://github.com/debug-diary-1/detangle/blob/main/docs/reference.md#cycles-between-packages",
+        plural(imports, "import"),
+        if imports == 1 { "ends" } else { "end" },
+        names.join(", "),
+    ))
+}
+
 /// Why imports of the project's own build output don't resolve, when it
 /// hasn't been built (`dist/` after a fresh clone), or `None`.
 pub fn not_built_note(g: &Graph) -> Option<String> {
@@ -385,11 +413,11 @@ pub fn azure(g: &Graph, vs: &[Violation], stale: &Stale) -> String {
 }
 
 /// Markdown, e.g. for a pull-request comment or a CI job summary.
-pub fn markdown(g: &Graph, vs: &[Violation], stale: &Stale) -> String {
+pub fn markdown(g: &Graph, vs: &[Violation], stale: &Stale, note: Option<&str>) -> String {
     let cell = |s: &str| s.replace('|', "\\|").replace('\n', " ");
     let code = |s: &str| format!("`{}`", s.replace('`', "'"));
     let mut out = String::from("## Dependency check\n\n");
-    if let Some(note) = not_installed_note(g) {
+    if let Some(note) = note {
         let _ = writeln!(out, "> [!WARNING]\n> {note}\n");
     }
     let (e, w, i) = totals(vs, stale);
