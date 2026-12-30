@@ -3534,7 +3534,7 @@ to = { path = '^packages/[^/]+/src/', path_not = '^packages/$1/' }
         write(&format!("packages/{name}/tsconfig.json"), &format!(r#"{{ "compilerOptions": {options}, "include": ["src"], "exclude": ["src/left-out.ts"] }}"#));
         write(&format!("packages/{name}/src/index.ts"), &import(imports));
         write(&format!("packages/{name}/src/index.test.ts"), &import(&format!("@v/{name}")));
-        for output in ["dist/index.js", "dist/index.d.ts", "types/index.d.ts"] {
+        for output in ["dist/index.js", "dist/index.d.ts", "dist/index.mjs", "types/index.d.ts"] {
             write(&format!("packages/{name}/{output}"), &import(imports));
         }
     };
@@ -3546,7 +3546,8 @@ to = { path = '^packages/[^/]+/src/', path_not = '^packages/$1/' }
     // Without `rootDir` TypeScript takes the directory the files have in
     // common; `declarationDir`, and the `types` entry first.
     package("c", r#"{ "types": "./types/index.d.ts", "default": "./dist/index.js" }"#, r#"{ "outDir": "dist", "declarationDir": "types" }"#, "@v/d");
-    package("d", dist, r#"{ "outDir": "dist" }"#, "@v/c");
+    // A bundler writes `index.mjs` for `index.ts`, where TypeScript wouldn't.
+    package("d", r#""./dist/index.mjs""#, r#"{ "noEmit": true, "outDir": "dist" }"#, "@v/c");
     // No cycle: nothing says what a bundler's file is made of, nor a file
     // the tsconfig leaves out.
     package("e", r#""./dist/bundle.js""#, options, "@v/f");
@@ -3569,7 +3570,7 @@ to = { path = '^packages/[^/]+/src/', path_not = '^packages/$1/' }
             of_rule.map(|v| format!("{} -> {}: {}", text(&v["from"]), text(&v["to"]), v["cycle"].as_array().unwrap().iter().map(text).collect::<Vec<_>>().join(" "))).collect()
         };
         let ab = ["a/src/index.ts -> b/dist/index.js: a/src/index.ts b/src/index.ts a/src/index.ts", "b/src/index.ts -> a/dist/index.js: b/src/index.ts a/src/index.ts b/src/index.ts"];
-        let cd = ["c/src/index.ts -> d/dist/index.js: c/src/index.ts d/src/index.ts c/src/index.ts", "d/src/index.ts -> c/types/index.d.ts: d/src/index.ts c/src/index.ts d/src/index.ts"];
+        let cd = ["c/src/index.ts -> d/dist/index.mjs: c/src/index.ts d/src/index.ts c/src/index.ts", "d/src/index.ts -> c/types/index.d.ts: d/src/index.ts c/src/index.ts d/src/index.ts"];
         assert_eq!(of("no-circular"), [ab, cd].concat(), "{how}");
         assert_eq!(of("cycles-in-sources"), [ab, cd].concat(), "{how}");
         assert_eq!(of("cycles-through-b"), ab, "{how}");
@@ -3577,6 +3578,12 @@ to = { path = '^packages/[^/]+/src/', path_not = '^packages/$1/' }
         let folders = ["a/src -> b/dist: a/src b/src a/src", "b/src -> a/dist: b/src a/src b/src", "c/src -> d/dist: c/src d/src c/src", "d/src -> c/types: d/src c/src d/src"];
         assert_eq!(of("no-folder-cycles"), folders, "{how}");
         assert_eq!(of("no-package-internals"), [""; 0], "{how}");
+        // What isn't traced could be a cycle, and `check` says so (f has two files);
+        // the tests' imports of their own package couldn't.
+        let note = "3 imports end at build output whose source isn't known (packages/e/dist/, packages/f/dist/), so a cycle between packages could go unseen: set `outDir` and `rootDir` in the package's tsconfig, see https://github.com/debug-diary-1/detangle/blob/main/docs/reference.md#cycles-between-packages";
+        assert_eq!(err, format!("note: {note}\n"), "{how}");
+        assert!(run_in(&dir, &["check", "-f", "github"]).0.contains(&format!("::warning title=detangle::{note}\n")), "{how}");
+        assert!(run_in(&dir, &["check", "-f", "markdown"]).0.contains(&format!("> [!WARNING]\n> {note}\n")), "{how}");
         // `why` follows the imports as written.
         let (out, _, code) = run_in(&dir, &["why", "packages/a/src/index.ts", "packages/b/dist/index.js"]);
         assert!(code == 0 && out.contains("1 hops"), "{how}: {out}");
@@ -3593,8 +3600,21 @@ to = { path = '^packages/[^/]+/src/', path_not = '^packages/$1/' }
     // A source that a rule doesn't follow the output into.
     let config = std::fs::read_to_string(dir.join("detangle.toml")).unwrap();
     write("detangle.toml", &format!("[options]\ndo_not_follow = '/dist/'\n{config}"));
-    let (out, _, _) = run_in(&dir, &["check", "-f", "json"]);
-    assert!(!out.contains("no-circular"), "{out}");
+    let (out, err, _) = run_in(&dir, &["check", "-f", "json"]);
+    assert!(!out.contains("no-circular") && err.is_empty(), "{out}{err}");
+    // No rule about cycles: nothing to say either.
+    write("detangle.toml", "[[forbidden]]\nname = \"unresolved\"\nto = { could_not_resolve = true }\n");
+    assert_eq!(run_in(&dir, &["check"]).1, "");
+    // One of the two no longer leads back to the other: no cycle to miss.
+    write("detangle.toml", &config);
+    write("packages/f/src/index.ts", "");
+    write("packages/f/src/left-out.ts", "");
+    assert_eq!(run_in(&dir, &["check"]).1, "");
+    // Nor is a file that is left out of the scan, and no build made, output.
+    write("packages/f/src/index.ts", "import '../../e/vendor/lib.js';");
+    write("packages/e/vendor/lib.js", "");
+    write("detangle.toml", &format!("[options]\nexclude = ['**/vendor/**']\n{config}"));
+    assert_eq!(run_in(&dir, &["check"]).1, "");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

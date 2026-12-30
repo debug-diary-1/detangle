@@ -2722,6 +2722,15 @@ fn source_of(output: &Path) -> Option<PathBuf> {
     sources.iter().map(|ext| PathBuf::from(format!("{stem}{ext}"))).find(|p| p.is_file())
 }
 
+/// The source files a bundler may have built `output` from besides the ones
+/// TypeScript would have (`source_of`): it writes `index.mjs`, `index.cjs`
+/// and `index.d.mts` for a plain `index.ts` too.
+fn bundled_from(output: &Path) -> impl Iterator<Item = PathBuf> {
+    let name = output.to_str().unwrap_or_default();
+    let stem = [".d.mts", ".d.cts", ".mjs", ".cjs"].iter().find_map(|ext| name.strip_suffix(ext));
+    stem.into_iter().flat_map(|stem| [".tsx", ".ts", ".jsx", ".js"].map(|ext| PathBuf::from(format!("{stem}{ext}"))))
+}
+
 /// The scanned source file that `output`, a file that is there and isn't
 /// scanned, is built from: a tsconfig in a directory above it, nearest
 /// first, writes there and names the source. The output lies in its
@@ -2732,7 +2741,8 @@ fn source_of(output: &Path) -> Option<PathBuf> {
 /// Without `outDir` it lies beside the source.
 fn built_source(resolver: &Resolvers, scanned: &Reached, common: &Mutex<HashMap<PathBuf, Option<PathBuf>>>, output: &Path) -> Option<PathBuf> {
     let from = |program: &TsProgram| {
-        let source = |path: &Path| source_of(path).filter(|source| program.roots.contains(source) && scanned.position(source).is_some());
+        let named = |source: &PathBuf| program.roots.contains(source) && scanned.position(source).is_some();
+        let source = |path: &Path| source_of(path).filter(named).or_else(|| bundled_from(path).find(named));
         let emit = resolver.emit_of(program);
         let written: Vec<&Path> = [&emit.declaration_dir, &emit.out_dir].into_iter().flatten().filter_map(|dir| output.strip_prefix(dir).ok()).collect();
         if written.is_empty() {

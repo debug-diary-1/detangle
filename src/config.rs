@@ -33,6 +33,8 @@ cycles_ignore_type_only = true
 name = "no-circular"
 severity = "warn"
 comment = "Circular dependencies make code hard to reason about, test and tree-shake."
+# In a monorepo whose packages import each other's built `dist/`, cycles between
+# packages are found when each package's tsconfig sets `outDir` and `rootDir`.
 to = { circular = true }
 
 [[forbidden]]

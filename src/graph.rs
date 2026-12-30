@@ -438,6 +438,78 @@ impl Graph {
         found
     }
 
+    /// Imports of another package's build output that isn't scanned and
+    /// whose source isn't known (`Edge::source`), where a cycle could go on
+    /// unseen: by the output's folder (`packages/ui/dist/`), with their
+    /// number, most first. A cycle could when the other package's code, any
+    /// file of it but its tests, leads back to the importing file. An output
+    /// that `do_not_follow` matches is meant to end there and doesn't count.
+    pub fn untraced(&self, opts: &Options) -> Vec<(String, usize)> {
+        let script = |id: &str| [".js", ".mjs", ".cjs", ".jsx", ".d.ts", ".d.mts", ".d.cts"].iter().any(|e| id.ends_with(e));
+        let filter = PathFilter::new(opts);
+        let ends = |e: &Edge| {
+            let to = &self.modules[e.to];
+            e.source.is_none() && !to.scanned && script(&to.id) && self.counts_for_cycles(e, self.cycles_ignore_type_only) && !filter.unfollowed(&to.id)
+        };
+        let ending: Vec<usize> = (0..self.edges.len()).filter(|&i| ends(&self.edges[i])).collect();
+        if ending.is_empty() {
+            return vec![];
+        }
+        // The package a scanned file is in: the nearest package.json above it.
+        let mut look = Unbuilt::new(&self.root, self.workspaces.clone());
+        let mut known: HashMap<&str, Option<&str>> = HashMap::default();
+        let mut home = |id| {
+            let dir = dir_of(id);
+            *known.entry(dir).or_insert_with(|| ancestors(dir).chain([""]).find(|d| self.root.join(d).join("package.json").is_file()))
+        };
+        let homes: Vec<Option<&str>> = self.modules.iter().map(|m| if m.scanned { home(&m.id) } else { None }).collect();
+        let tests = regex::Regex::new(&format!(r"{}|\.(spec|test|stories)\.[^/]+$", crate::infer::LEFT_OUT)).expect("a valid pattern");
+        let mut code: HashMap<&str, Vec<usize>> = HashMap::default();
+        for (m, home) in homes.iter().enumerate() {
+            if let Some(home) = home {
+                let files = code.entry(home).or_default();
+                files.extend((!tests.is_match(&self.modules[m].id)).then_some(m));
+            }
+        }
+        // The output's package, and the folder in it that holds the output.
+        // One with a package.json of its own (`dist/package.json`) has no code.
+        let mut outputs: HashMap<usize, (&str, String)> = HashMap::default();
+        for &i in &ending {
+            let to = self.edges[i].to;
+            let id = &self.modules[to].id;
+            let Some(home) = ancestors(dir_of(id)).chain([""]).find(|d| code.contains_key(d)) else { continue };
+            let rest = if home.is_empty() { &id[..] } else { &id[home.len() + 1..] };
+            let folder = rest.find('/').map_or(rest, |at| &rest[..=at]);
+            if look.is_output(&self.root.join(home), &self.root.join(id), folder) {
+                outputs.insert(to, (home, if home.is_empty() { folder.to_string() } else { format!("{home}/{folder}") }));
+            }
+        }
+        // What each package's code leads to, through such output as well.
+        let mut reached: HashMap<&str, HashSet<usize>> = HashMap::default();
+        let mut found = std::collections::BTreeMap::new();
+        for &i in &ending {
+            let e = &self.edges[i];
+            let Some((home, folder)) = outputs.get(&e.to).filter(|(home, _)| homes[e.from] != Some(home)) else { continue };
+            let reached = reached.entry(home).or_insert_with(|| {
+                let mut seen: HashSet<usize> = code[home].iter().copied().collect();
+                let mut queue: Vec<usize> = code[home].clone();
+                while let Some(m) = queue.pop() {
+                    for e in self.out[m].iter().map(|&i| &self.edges[i]).filter(|e| self.counts_for_cycles(e, self.cycles_ignore_type_only)) {
+                        let behind = outputs.get(&e.to).filter(|_| e.source.is_none()).map_or(&[][..], |(home, _)| &code[home]);
+                        queue.extend(behind.iter().copied().chain([e.end()]).filter(|&next| seen.insert(next)));
+                    }
+                }
+                seen
+            });
+            if reached.contains(&e.from) {
+                *found.entry(folder.clone()).or_insert(0) += 1;
+            }
+        }
+        let mut found: Vec<(String, usize)> = found.into_iter().collect();
+        found.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        found
+    }
+
     /// The group graph (empty until `assign_groups`).
     pub fn groups(&self) -> &Graph {
         static EMPTY: std::sync::OnceLock<Graph> = std::sync::OnceLock::new();
@@ -1165,6 +1237,14 @@ impl Unbuilt {
             }
         }
         false
+    }
+
+    /// Whether `file`, in the package at `package`, is something a build
+    /// made: a `.gitignore` names it or a folder it is in, or an entry point
+    /// of the package is in the same `folder` of it (`dist/`).
+    fn is_output(&mut self, package: &Path, file: &Path, folder: &str) -> bool {
+        self.ignored(file, false, true)
+            || self.package(package).is_some_and(|json| Self::entries(json, None).iter().any(|entry| folder.ends_with('/') && entry.trim_start_matches("./").starts_with(folder)))
     }
 
     fn package(&mut self, dir: &Path) -> Option<&serde_json::Value> {
