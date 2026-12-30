@@ -26,13 +26,13 @@ detangle = { path = ".." }
 napi = { version = "3.17.0", default-features = false, features = ["napi8", "dyn-symbols"] }
 napi-derive = "3.8.0"
 dunce = "1.0.5"
-mimalloc = "0.1.52"
+mimalloc = "3.7.3"
 
 # musl's loader can't give a dlopen'ed library the initial-exec TLS that
 # mimalloc uses by default ("initial-exec TLS resolves to dynamic
 # definition"); the local-dynamic model works anywhere.
 [target.'cfg(target_env = "musl")'.dependencies]
-mimalloc = { version = "0.1.52", features = ["local_dynamic_tls"] }
+mimalloc = { version = "3.7.3", features = ["local_dynamic_tls"] }
 
 [build-dependencies]
 napi-build = "2.5.0"
